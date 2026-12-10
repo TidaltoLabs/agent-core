@@ -1,0 +1,445 @@
+"""工具注册表与本地/MCP/HTTP 三类标准化工具适配器。"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import httpx
+
+from tidaltolabs.agent_core.context import AgentContext, ToolResult
+from tidaltolabs.agent_core.errors import ToolExecutionError, ToolPolicyError
+from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel, ToolRiskPolicy
+
+ToolHandler = Callable[[dict[str, Any], AgentContext], Awaitable[ToolResult]]
+AuditHook = Callable[[str, dict[str, Any], AgentContext, ToolResult, int], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """工具注册契约（同时服务于模型 Schema 露出与控制平面调度）。"""
+
+    name: str
+    description: str
+    parameters_schema: dict[str, Any]
+    handler: ToolHandler
+    modes: frozenset[str] = field(default_factory=frozenset)
+    risk_level: ToolRiskLevel = ToolRiskLevel.READ
+    pack: str = "core"
+    stage: str = ""
+    cacheable: bool = False
+    allowed_roles: frozenset[str] | None = None
+    title: str = ""
+
+
+class ToolAdapter(Protocol):
+    """外部或本地工具来源适配器协议。"""
+
+    @property
+    def adapter_id(self) -> str: ...
+
+    async def discover_tools(self, ctx: AgentContext | None = None) -> list[ToolSpec]: ...
+
+    async def aclose(self) -> None: ...
+
+
+def local_tool(
+    *,
+    name: str,
+    description: str,
+    parameters_schema: dict[str, Any],
+    modes: Iterable[str] = (),
+    risk_level: ToolRiskLevel = ToolRiskLevel.READ,
+    pack: str = "core",
+    stage: str = "",
+    cacheable: bool = False,
+    allowed_roles: Iterable[str] | None = None,
+    title: str = "",
+) -> Callable[[ToolHandler], ToolSpec]:
+    """将异步处理函数声明式包装为 ToolSpec 的装饰器。"""
+
+    def _decorator(fn: ToolHandler) -> ToolSpec:
+        return ToolSpec(
+            name=name,
+            description=description,
+            parameters_schema=parameters_schema,
+            handler=fn,
+            modes=frozenset(modes),
+            risk_level=risk_level,
+            pack=pack,
+            stage=stage,
+            cacheable=cacheable,
+            allowed_roles=frozenset(allowed_roles) if allowed_roles is not None else None,
+            title=title or name,
+        )
+
+    return _decorator
+
+
+class LocalToolAdapter:
+    """本地 Python ToolSpec 集合适配器。"""
+
+    def __init__(self, adapter_id: str, tools: Iterable[ToolSpec] = ()) -> None:
+        self._adapter_id = adapter_id
+        self._tools = list(tools)
+
+    @property
+    def adapter_id(self) -> str:
+        return self._adapter_id
+
+    def add(self, spec: ToolSpec) -> None:
+        self._tools.append(spec)
+
+    async def discover_tools(self, ctx: AgentContext | None = None) -> list[ToolSpec]:
+        return list(self._tools)
+
+    async def aclose(self) -> None:
+        return None
+
+
+class McpToolAdapter:
+    """通用 Streamable HTTP MCP 客户端适配器（支持 tools/list 自动发现与 tools/call 代理）。"""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        url: str,
+        modes: Iterable[str] = (),
+        pack: str = "mcp",
+        tool_prefix: str = "",
+        risk_level: ToolRiskLevel = ToolRiskLevel.READ,
+        headers_provider: (
+            Callable[[AgentContext | None], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None
+        ) = None,
+        timeout_sec: float = 30.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._name = name
+        self._url = url
+        self._modes = frozenset(modes)
+        self._pack = pack
+        self._tool_prefix = tool_prefix
+        self._risk_level = risk_level
+        self._headers_provider = headers_provider
+        self._timeout_sec = timeout_sec
+        self._external_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
+        self._session_id: str | None = None
+
+    @property
+    def adapter_id(self) -> str:
+        return f"mcp:{self._name}"
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(timeout=self._timeout_sec)
+        return self._owned_client
+
+    async def _build_headers(self, ctx: AgentContext | None) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if self._headers_provider is not None:
+            extra = self._headers_provider(ctx)
+            if inspect.isawaitable(extra):
+                extra = await extra
+            headers.update({str(k): str(v) for k, v in extra.items()})
+        return headers
+
+    async def _rpc(self, method: str, params: dict[str, Any], ctx: AgentContext | None) -> dict[str, Any]:
+        client = self._get_client()
+        headers = await self._build_headers(ctx)
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        resp = await client.post(self._url, headers=headers, json=payload, timeout=self._timeout_sec)
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise ToolExecutionError(f"MCP {self._name} 返回 HTTP {resp.status_code}", error_code="MCP_HTTP_ERROR")
+        sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+        if sid:
+            self._session_id = sid
+
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "text/event-stream" in ctype:
+            data_obj: dict[str, Any] = {}
+            for line in resp.text.splitlines():
+                if line.startswith("data:"):
+                    raw = line[5:].strip()
+                    if raw and raw != "[DONE]":
+                        data_obj = json.loads(raw)
+        else:
+            data_obj = resp.json()
+        if isinstance(data_obj.get("error"), Mapping):
+            err = data_obj["error"]
+            raise ToolExecutionError(
+                f"MCP 错误: {err.get('message', 'unknown')}",
+                error_code="MCP_RPC_ERROR",
+            )
+        result = data_obj.get("result")
+        return dict(result) if isinstance(result, Mapping) else {}
+
+    async def discover_tools(self, ctx: AgentContext | None = None) -> list[ToolSpec]:
+        res = await self._rpc("tools/list", {}, ctx)
+        specs: list[ToolSpec] = []
+        for item in res.get("tools") or ():
+            if not isinstance(item, Mapping):
+                continue
+            remote_name = str(item.get("name") or "")
+            if not remote_name:
+                continue
+            local_name = f"{self._tool_prefix}{remote_name}"
+            desc = str(item.get("description") or remote_name)
+            schema = item.get("inputSchema") or {"type": "object", "properties": {}}
+
+            async def _invoke(
+                args: dict[str, Any],
+                call_ctx: AgentContext,
+                _rname: str = remote_name,
+            ) -> ToolResult:
+                call_res = await self._rpc("tools/call", {"name": _rname, "arguments": args}, call_ctx)
+                is_err = bool(call_res.get("isError", False))
+                contents = call_res.get("content") or ()
+                texts = [
+                    str(c.get("text") or "")
+                    for c in contents
+                    if isinstance(c, Mapping) and c.get("type") == "text"
+                ]
+                joined = "\n".join(t for t in texts if t) or json.dumps(call_res, ensure_ascii=False)
+                return ToolResult(
+                    ok=not is_err,
+                    data=call_res,
+                    text=joined,
+                    error_code="MCP_TOOL_ERROR" if is_err else None,
+                    error_message=joined if is_err else None,
+                )
+
+            specs.append(
+                ToolSpec(
+                    name=local_name,
+                    description=desc,
+                    parameters_schema=dict(schema),
+                    handler=_invoke,
+                    modes=self._modes,
+                    risk_level=self._risk_level,
+                    pack=self._pack,
+                    title=remote_name,
+                )
+            )
+        return specs
+
+    async def aclose(self) -> None:
+        if self._owned_client is not None and not self._owned_client.is_closed:
+            await self._owned_client.aclose()
+
+
+@dataclass(frozen=True)
+class HttpApiEndpoint:
+    """单条声明式 REST API 工具映射配置。"""
+
+    name: str
+    method: str
+    url: str
+    description: str
+    parameters_schema: dict[str, Any]
+    modes: frozenset[str] = field(default_factory=frozenset)
+    risk_level: ToolRiskLevel = ToolRiskLevel.READ
+    pack: str = "http"
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+class HttpApiToolAdapter:
+    """将 REST API 端点映射为标准 ToolSpec 的适配器。"""
+
+    def __init__(
+        self,
+        adapter_id: str,
+        endpoints: Iterable[HttpApiEndpoint],
+        *,
+        timeout_sec: float = 20.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._adapter_id = adapter_id
+        self._endpoints = list(endpoints)
+        self._timeout_sec = timeout_sec
+        self._external_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
+
+    @property
+    def adapter_id(self) -> str:
+        return self._adapter_id
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(timeout=self._timeout_sec)
+        return self._owned_client
+
+    async def discover_tools(self, ctx: AgentContext | None = None) -> list[ToolSpec]:
+        specs: list[ToolSpec] = []
+        for ep in self._endpoints:
+            async def _call(args: dict[str, Any], call_ctx: AgentContext, _ep: HttpApiEndpoint = ep) -> ToolResult:
+                client = self._get_client()
+                method = _ep.method.upper()
+                url = _ep.url.format(**args) if "{" in _ep.url else _ep.url
+                kwargs: dict[str, Any] = {"headers": _ep.headers, "timeout": self._timeout_sec}
+                if method in ("GET", "DELETE"):
+                    kwargs["params"] = args
+                else:
+                    kwargs["json"] = args
+                resp = await client.request(method, url, **kwargs)
+                ok = 200 <= resp.status_code < 300
+                return ToolResult(
+                    ok=ok,
+                    data=resp.text,
+                    text=resp.text,
+                    error_code=None if ok else f"HTTP_{resp.status_code}",
+                    error_message=None if ok else resp.text[:300],
+                )
+
+            specs.append(
+                ToolSpec(
+                    name=ep.name,
+                    description=ep.description,
+                    parameters_schema=ep.parameters_schema,
+                    handler=_call,
+                    modes=ep.modes,
+                    risk_level=ep.risk_level,
+                    pack=ep.pack,
+                )
+            )
+        return specs
+
+    async def aclose(self) -> None:
+        if self._owned_client is not None and not self._owned_client.is_closed:
+            await self._owned_client.aclose()
+
+
+class ToolRegistry:
+    """支持模式隔离、风险策略门禁、pack 筛选与审计回调的统一工具注册表。"""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, ToolSpec] = {}
+        self._audit_hook: AuditHook | None = None
+
+    def set_audit_hook(self, hook: AuditHook) -> None:
+        """设置每次工具调度的异步审计回调。"""
+        self._audit_hook = hook
+
+    def register(self, spec: ToolSpec, *, risk_policy: ToolRiskPolicy | None = None) -> None:
+        """注册工具并执行可选风险策略静态校验。"""
+        if risk_policy is not None:
+            risk_policy.validate_registration(spec)
+        self._tools[spec.name] = spec
+
+    def validate_against_mode(self, spec: ToolSpec, mode: ModeSpec) -> None:
+        """校验工具是否符合目标模式的 RiskPolicy。"""
+        mode.risk_policy.validate_registration(spec)
+
+    def get(self, name: str) -> ToolSpec | None:
+        return self._tools.get(name)
+
+    def list_tools(
+        self,
+        mode: ModeSpec,
+        ctx: AgentContext,
+        *,
+        packs: Iterable[str] | None = None,
+        exclude_names: Iterable[str] = (),
+    ) -> list[ToolSpec]:
+        """按模式归属、准入策略、风险策略与 ToolPack 返回可见工具清单。"""
+        pack_set = set(packs) if packs is not None else None
+        excluded = set(exclude_names)
+        out: list[ToolSpec] = []
+        for spec in self._tools.values():
+            if spec.name in excluded:
+                continue
+            if spec.modes and mode.name not in spec.modes:
+                continue
+            if pack_set is not None and spec.pack not in pack_set:
+                continue
+            if not mode.access_policy.can_use_tool(spec, ctx):
+                continue
+            if mode.risk_policy.check_execution(spec, {}, ctx) == "deny":
+                continue
+            out.append(spec)
+        return out
+
+    @staticmethod
+    def to_openai_tools(specs: Iterable[ToolSpec]) -> list[dict[str, Any]]:
+        """将 ToolSpec 列表转换为 OpenAI/Chat 兼容 tool schema。"""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": s.name,
+                    "description": s.description,
+                    "parameters": s.parameters_schema,
+                },
+            }
+            for s in specs
+        ]
+
+    async def dispatch(
+        self,
+        name: str,
+        args: dict[str, Any],
+        mode: ModeSpec,
+        ctx: AgentContext,
+        *,
+        excluded_names: Iterable[str] = (),
+    ) -> ToolResult:
+        """执行前二次校验（模式、准入、风险策略），调用工具处理器并触发审计回调。"""
+        started = time.monotonic()
+        spec = self._tools.get(name)
+        if spec is None or name in set(excluded_names):
+            res = ToolResult(ok=False, error_code="TOOL_NOT_FOUND", error_message=f"工具不存在或当前不可用: {name}")
+            return res
+
+        if spec.modes and mode.name not in spec.modes:
+            raise ToolPolicyError(
+                f"工具 {name} 禁止在模式 {mode.name!r} 下调用",
+                error_code="CROSS_MODE_TOOL_FORBIDDEN",
+            )
+
+        if not mode.access_policy.can_use_tool(spec, ctx):
+            res = ToolResult(ok=False, error_code="TOOL_ACCESS_DENIED", error_message=f"无权调用工具: {name}")
+            await self._emit_audit(name, args, ctx, res, started)
+            return res
+
+        verdict = mode.risk_policy.check_execution(spec, args, ctx)
+        if verdict == "deny":
+            res = ToolResult(ok=False, error_code="TOOL_RISK_DENIED", error_message=f"风险策略禁止执行工具: {name}")
+            await self._emit_audit(name, args, ctx, res, started)
+            return res
+
+        try:
+            res = await spec.handler(args, ctx)
+        except Exception as exc:
+            res = ToolResult(
+                ok=False,
+                error_code="TOOL_EXECUTION_ERROR",
+                error_message=f"工具执行失败: {exc}",
+            )
+        await self._emit_audit(name, args, ctx, res, started)
+        return res
+
+    async def _emit_audit(
+        self,
+        name: str,
+        args: dict[str, Any],
+        ctx: AgentContext,
+        res: ToolResult,
+        started: float,
+    ) -> None:
+        if self._audit_hook is not None:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            await self._audit_hook(name, args, ctx, res, latency_ms)

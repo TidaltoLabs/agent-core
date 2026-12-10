@@ -1,0 +1,13 @@
+tidaltolabs-agent-core
+Copyright 2026 TidaltoLabs
+
+This product includes software developed by TidaltoLabs and contributors.
+
+The original project code and documentation are licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+## 第三方与生态依赖
+
+- `tidaltolabs-agent-protocol` — Apache-2.0
+- `tidaltolabs-agent-llm` — Apache-2.0
+- `httpx` — BSD-3-Clause

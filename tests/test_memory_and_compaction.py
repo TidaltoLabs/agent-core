@@ -1,0 +1,149 @@
+"""工作记忆缓存、局部/全局熔断与三层上下文压缩单元测试。"""
+
+from __future__ import annotations
+
+import httpx
+from tidaltolabs.agent_llm import (
+    LlmContentBlock,
+    LlmKitConfig,
+    LlmMessage,
+    LlmRouter,
+    ModelSpec,
+    ProviderConfig,
+    SlotBinding,
+)
+
+from tidaltolabs.agent_core import (
+    CompactionConfig,
+    ContextGovernance,
+    LoopPolicy,
+    LoopWorkingMemory,
+)
+
+
+def test_working_memory_cache_dedup_and_breakers() -> None:
+    """验证读缓存命中、重复失败签名拦截、局部作用域熔断与全局熔断。"""
+    wm = LoopWorkingMemory(policy=LoopPolicy(scope_retry_limit=2, same_reason_limit=2, global_breaker_limit=4))
+    d_ok = wm.record_outcome(
+        "read_space",
+        {"space": " s1 "},
+        ok=True,
+        cacheable=True,
+        observation_text="空间A详情",
+    )
+    assert not d_ok.abort_loop
+    assert wm.check_read_cache("read_space", {"space": "s1"}) == "空间A详情"
+
+    # 连续两次同因失败触发局部熔断
+    d1 = wm.record_outcome(
+        "run_query",
+        {"q": "bad1"},
+        ok=False,
+        error_code="ERR_SYNTAX",
+        error_message="语法错",
+        scope_key="scope_a",
+    )
+    assert not d1.scope_tripped
+    assert wm.check_failed_signature("run_query", {"q": "bad1"}) == "语法错"
+
+    d2 = wm.record_outcome(
+        "run_query",
+        {"q": "bad2"},
+        ok=False,
+        error_code="ERR_SYNTAX",
+        error_message="还是语法错",
+        scope_key="scope_a",
+    )
+    assert d2.scope_tripped is True
+    assert wm.check_scope_tripped("scope_a") == "ERR_SYNTAX"
+    assert "scope_a" in wm.render_pinned_notes()
+
+
+async def test_three_layer_compaction_and_prefix_preservation() -> None:
+    """验证 KV 前缀消息构造、Layer 1b 微压缩、Layer 2 滚动摘要与 Layer 3 溢出保护。"""
+    gov = ContextGovernance(
+        CompactionConfig(
+            tool_output_max_chars=900,
+            micro_compact_trigger_tokens=150,
+            history_compact_trigger_tokens=50,
+            overflow_hard_limit_tokens=160,
+            keep_recent_tool_rounds=1,
+            keep_recent_history_messages=2,
+        )
+    )
+    msgs = gov.build_initial_messages(
+        system_prefix="STATIC_PREFIX",
+        history=[LlmMessage.text("user", "历史1"), LlmMessage.text("assistant", "回复1")],
+        user_message="新问题",
+        context_summary="前情摘要",
+        user_suffix_blocks=["【快车道】仅附在尾部"],
+    )
+    assert msgs[0].plain_text() == "STATIC_PREFIX"
+    assert "【快车道】" in msgs[-1].plain_text()
+
+    long_tool = "A" * 1200
+    assert "已自动折叠超长内容" in gov.compact_tool_output(long_tool)
+
+    # Layer 1b 微压缩早期 tool 输出
+    chain = [
+        LlmMessage.text("system", "SYS"),
+        LlmMessage(role="assistant", blocks=(LlmContentBlock(type="tool_call", call_id="c1", name="t"),)),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="c1", name="t", content="X" * 600),),
+        ),
+        LlmMessage(role="assistant", blocks=(LlmContentBlock(type="tool_call", call_id="c2", name="t"),)),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="c2", name="t", content="Y" * 100),),
+        ),
+    ]
+    compacted, cnt = gov.maybe_micro_compact(chain)
+    assert cnt == 1 and "[已微压缩早期结果" in compacted[2].blocks[0].content
+
+    # Layer 3 溢出熔断
+    guarded, trimmed = gov.enforce_overflow_guard(chain)
+    assert trimmed is True and "早期工具详情已压窄" in guarded[2].plain_text()
+
+    # Layer 2 滚动压缩（含正常模型摘要与失败兜底）
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "蒸馏摘要内容"}}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://llm.local/v1")},
+            models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
+            slots={"chat.compactor": SlotBinding(slot="chat.compactor", kind="chat", primary="p/c")},
+        ),
+        http_client=client,
+    )
+    hist = [
+        LlmMessage.text("user", "问题" * 20),
+        LlmMessage.text("assistant", "回答" * 20),
+        LlmMessage.text("user", "u2"),
+        LlmMessage.text("assistant", "a2"),
+    ]
+    outcome = await gov.maybe_compact_history(
+        llm=router,
+        compactor_slot="chat.compactor",
+        existing_summary="旧摘要",
+        history=hist,
+    )
+    assert outcome.compacted is True and outcome.summary == "蒸馏摘要内容"
+    assert len(outcome.kept_history) == 2
+
+    # 未配槽位触发确定性兜底摘要
+    fallback_router = LlmRouter(LlmKitConfig())
+    fb_out = await gov.maybe_compact_history(
+        llm=fallback_router,
+        compactor_slot="chat.compactor",
+        existing_summary="旧摘要",
+        history=hist,
+        force=True,
+    )
+    assert fb_out.compacted is True and "早期对话要点兜底归档" in (fb_out.summary or "")
+    await client.aclose()

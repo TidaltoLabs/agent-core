@@ -1,0 +1,175 @@
+"""策略矩阵、脱敏与 Local/MCP/HTTP 三类工具适配器单元测试。"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter
+
+from tidaltolabs.agent_core import (
+    AgentContext,
+    HttpApiEndpoint,
+    HttpApiToolAdapter,
+    LocalToolAdapter,
+    McpToolAdapter,
+    ModeAccessError,
+    ModeSpec,
+    ReadOnlyPolicy,
+    RoleBasedAccessPolicy,
+    StandardRiskPolicy,
+    TextSanitizer,
+    ToolPolicyError,
+    ToolRegistry,
+    ToolResult,
+    ToolRiskLevel,
+    ToolSpec,
+    local_tool,
+)
+
+
+def _dummy_ctx(principal: object = None, mode: str = "default") -> AgentContext:
+    return AgentContext(
+        user_id=1,
+        username="u1",
+        mode=mode,
+        principal=principal,
+        conversation_uid="c1",
+        run_id="r1",
+        llm=LlmRouter(LlmKitConfig()),
+    )
+
+
+def test_sanitizer_and_policies() -> None:
+    """验证脱敏规则、ReadOnlyPolicy 阻断写操作及 RoleBasedAccessPolicy 角色隔离。"""
+    san = TextSanitizer()
+    masked = san.sanitize_payload({
+        "msg": "Bearer eyJhbGciOi.abc.def and sk-1234567890abcd and postgres://user:pass123@host/db",
+        "kv": "password=mysecret",
+    })
+    assert "eyJhbGciOi" not in masked["msg"]
+    assert "sk-1234567890abcd" not in masked["msg"]
+    assert "pass123" not in masked["msg"]
+    assert "mysecret" not in masked["kv"]
+
+    ro = ReadOnlyPolicy()
+    bad_level = ToolSpec(
+        name="safe_op",
+        description="d",
+        parameters_schema={},
+        handler=_noop_tool,
+        risk_level=ToolRiskLevel.SAFE_WRITE,
+    )
+    with pytest.raises(ToolPolicyError):
+        ro.validate_registration(bad_level)
+
+    bad_name = ToolSpec(
+        name="delete_user",
+        description="d",
+        parameters_schema={},
+        handler=_noop_tool,
+        risk_level=ToolRiskLevel.READ,
+    )
+    with pytest.raises(ToolPolicyError):
+        ro.validate_registration(bad_name)
+
+    rbac = RoleBasedAccessPolicy(allowed_roles=frozenset({"OPS"}))
+    with pytest.raises(ModeAccessError):
+        rbac.check_mode_access("ops", {"role_codes": ["VIEWER"]})
+    rbac.check_mode_access("ops", {"role_codes": ["OPS"]})
+    rbac.check_mode_access("ops", {"role_codes": ["SUPER_ADMIN"]})
+
+
+async def test_local_mcp_and_http_adapters_and_registry() -> None:
+    """验证 LocalToolAdapter、McpToolAdapter（Streamable HTTP）与 HttpApiToolAdapter 发现和调用。"""
+    @local_tool(name="ping", description="探测", parameters_schema={"type": "object"})
+    async def ping(args: dict[str, object], ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="pong")
+
+    local = LocalToolAdapter("local", [ping])
+    assert len(await local.discover_tools()) == 1
+
+    def mcp_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        method = body["method"]
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                headers={"Mcp-Session-Id": "sess_1"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "lookup_crm",
+                                "description": "查CRM客户",
+                                "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                            }
+                        ]
+                    },
+                },
+            )
+        if method == "tools/call":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "客户A"}]}},
+            )
+        return httpx.Response(404)
+
+    mcp_client = httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler))
+    mcp = McpToolAdapter(
+        name="crm",
+        url="https://crm.local/mcp",
+        tool_prefix="crm_",
+        headers_provider=lambda _ctx: {"X-Tenant": "t1"},
+        http_client=mcp_client,
+    )
+    mcp_tools = await mcp.discover_tools(_dummy_ctx())
+    assert len(mcp_tools) == 1 and mcp_tools[0].name == "crm_lookup_crm"
+
+    def http_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"echo:{req.url.params.get('q', '')}")
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(http_handler))
+    http_adapter = HttpApiToolAdapter(
+        "rest",
+        [
+            HttpApiEndpoint(
+                name="search_rest",
+                method="GET",
+                url="https://api.local/search",
+                description="REST检索",
+                parameters_schema={"type": "object"},
+                risk_level=ToolRiskLevel.READ,
+            )
+        ],
+        http_client=http_client,
+    )
+    rest_tools = await http_adapter.discover_tools()
+
+    reg = ToolRegistry()
+    audits: list[str] = []
+
+    async def on_audit(name: str, args: dict[str, object], ctx: AgentContext, res: ToolResult, ms: int) -> None:
+        audits.append(f"{name}:{res.ok}")
+
+    reg.set_audit_hook(on_audit)
+    for t in (await local.discover_tools()) + mcp_tools + rest_tools:
+        reg.register(t, risk_policy=StandardRiskPolicy())
+
+    mode = ModeSpec(name="default", system_prompt="sys")
+    ctx = _dummy_ctx()
+    res1 = await reg.dispatch("crm_lookup_crm", {"id": "1"}, mode, ctx)
+    assert res1.ok and res1.text == "客户A"
+    res2 = await reg.dispatch("search_rest", {"q": "ok"}, mode, ctx)
+    assert res2.ok and res2.text == "echo:ok"
+    assert audits == ["crm_lookup_crm:True", "search_rest:True"]
+
+    await mcp_client.aclose()
+    await http_client.aclose()
+
+
+async def _noop_tool(args: dict[str, object], ctx: AgentContext) -> ToolResult:
+    return ToolResult(ok=True)

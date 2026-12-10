@@ -1,0 +1,180 @@
+"""单轮工作记忆、重复读缓存、失败签名去重与熔断控制器。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class LoopPolicy:
+    """Loop 纠偏与熔断策略配置。"""
+
+    scope_retry_limit: int = 3
+    global_breaker_limit: int = 5
+    max_tripped_scopes: int = 2
+    same_reason_limit: int = 2
+
+
+@dataclass(frozen=True)
+class CircuitBreakerDecision:
+    """单次工具调用后的策略判定结果。"""
+
+    scope_key: str
+    scope_attempt: int
+    scope_limit: int
+    global_consecutive_failures: int
+    global_limit: int
+    emit_retry_guidance: bool
+    scope_tripped: bool
+    abort_loop: bool
+    abort_reason: str | None
+    guidance_note: str
+
+
+def canonical_args_key(tool_name: str, args: dict[str, Any]) -> str:
+    """生成只读幂等工具的规范化缓存键。"""
+    norm: dict[str, Any] = {}
+    for k in sorted(args.keys()):
+        v = args[k]
+        if isinstance(v, str):
+            v = " ".join(v.strip().split())
+        norm[k] = v
+    return f"{tool_name}::{json.dumps(norm, sort_keys=True, ensure_ascii=False)}"
+
+
+def call_signature(tool_name: str, args: dict[str, Any]) -> str:
+    """生成工具名与参数的稳定哈希签名，用于拦截重复失败原样重试。"""
+    raw = canonical_args_key(tool_name, args).lower()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"{tool_name}::{digest}"
+
+
+@dataclass
+class LoopWorkingMemory:
+    """单轮 Loop 内确定性工作记忆、读缓存复用与局部/全局熔断器。"""
+
+    policy: LoopPolicy = field(default_factory=LoopPolicy)
+    read_cache: dict[str, str] = field(default_factory=dict)
+    failed_signatures: dict[str, str] = field(default_factory=dict)
+    scope_consecutive_failures: dict[str, int] = field(default_factory=dict)
+    scope_last_reason: dict[str, str] = field(default_factory=dict)
+    scope_same_reason_streak: dict[str, int] = field(default_factory=dict)
+    tripped_scopes: dict[str, str] = field(default_factory=dict)
+    global_consecutive_failures: int = 0
+    pinned_notes: list[str] = field(default_factory=list)
+    abort_reason: str | None = None
+
+    def pin_note(self, note: str) -> None:
+        """钉住关键工作记忆（去重保留），防止微压缩后遗忘。"""
+        clean = (note or "").strip()
+        if clean and clean not in self.pinned_notes:
+            self.pinned_notes.append(clean)
+
+    def render_pinned_notes(self, *, max_items: int = 12) -> str:
+        """渲染Append-Only用户后缀可用的钉住记忆区块。"""
+        if not self.pinned_notes:
+            return ""
+        items = self.pinned_notes[-max_items:]
+        return "【本轮已钉住工作记忆】\n" + "\n".join(f"- {n}" for n in items)
+
+    def check_read_cache(self, tool_name: str, args: dict[str, Any]) -> str | None:
+        """命中同参幂等读缓存时返回缓存内容。"""
+        return self.read_cache.get(canonical_args_key(tool_name, args))
+
+    def check_failed_signature(self, tool_name: str, args: dict[str, Any]) -> str | None:
+        """命中完全相同参数的失败调用签名时返回上次报错摘要。"""
+        return self.failed_signatures.get(call_signature(tool_name, args))
+
+    def check_scope_tripped(self, scope_key: str) -> str | None:
+        """若当前作用域已被局部熔断，返回熔断原因。"""
+        return self.tripped_scopes.get(scope_key or "default")
+
+    def record_outcome(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        ok: bool,
+        cacheable: bool = False,
+        observation_text: str = "",
+        error_code: str | None = None,
+        error_message: str | None = None,
+        scope_key: str = "default",
+    ) -> CircuitBreakerDecision:
+        """记录单次工具结果并评估是否触发局部或全局熔断。"""
+        scope = (scope_key or "default").strip() or "default"
+        if ok:
+            if cacheable and observation_text:
+                self.read_cache[canonical_args_key(tool_name, args)] = observation_text
+            self.global_consecutive_failures = 0
+            self.scope_consecutive_failures[scope] = 0
+            self.scope_same_reason_streak[scope] = 0
+            self.scope_last_reason.pop(scope, None)
+            return CircuitBreakerDecision(
+                scope_key=scope,
+                scope_attempt=0,
+                scope_limit=self.policy.scope_retry_limit,
+                global_consecutive_failures=0,
+                global_limit=self.policy.global_breaker_limit,
+                emit_retry_guidance=False,
+                scope_tripped=False,
+                abort_loop=False,
+                abort_reason=None,
+                guidance_note="",
+            )
+
+        err_reason = str(error_code or "TOOL_ERROR")
+        self.failed_signatures[call_signature(tool_name, args)] = str(error_message or err_reason)[:400]
+
+        self.global_consecutive_failures += 1
+        attempt = self.scope_consecutive_failures.get(scope, 0) + 1
+        self.scope_consecutive_failures[scope] = attempt
+
+        if self.scope_last_reason.get(scope) == err_reason:
+            same_streak = self.scope_same_reason_streak.get(scope, 0) + 1
+        else:
+            same_streak = 1
+        self.scope_last_reason[scope] = err_reason
+        self.scope_same_reason_streak[scope] = same_streak
+
+        scope_tripped = False
+        abort_loop = False
+        abort_reason: str | None = None
+        guidance = ""
+
+        if attempt >= self.policy.scope_retry_limit or same_streak >= self.policy.same_reason_limit:
+            scope_tripped = True
+            self.tripped_scopes[scope] = err_reason
+            guidance = (
+                f"作用域 `{scope}` 已触发局部熔断（原因: {err_reason}），"
+                "请勿继续在相同方向重试，建议切换策略或基于现有结果收口。"
+            )
+            self.pin_note(guidance)
+
+        if (
+            self.global_consecutive_failures >= self.policy.global_breaker_limit
+            or len(self.tripped_scopes) >= self.policy.max_tripped_scopes
+        ):
+            abort_loop = True
+            abort_reason = (
+                "GLOBAL_CONSECUTIVE_FAILURES"
+                if self.global_consecutive_failures >= self.policy.global_breaker_limit
+                else "MAX_TRIPPED_SCOPES_EXCEEDED"
+            )
+            self.abort_reason = abort_reason
+
+        return CircuitBreakerDecision(
+            scope_key=scope,
+            scope_attempt=attempt,
+            scope_limit=self.policy.scope_retry_limit,
+            global_consecutive_failures=self.global_consecutive_failures,
+            global_limit=self.policy.global_breaker_limit,
+            emit_retry_guidance=not abort_loop,
+            scope_tripped=scope_tripped,
+            abort_loop=abort_loop,
+            abort_reason=abort_reason,
+            guidance_note=guidance,
+        )
