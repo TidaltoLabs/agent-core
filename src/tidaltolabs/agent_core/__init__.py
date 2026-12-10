@@ -86,7 +86,10 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
+__version__ = "0.1.0"
+
 __all__ = [
+    "__version__",
     "DEFAULT_SANITIZER_RULES",
     "AccessPolicy",
     "AfterToolHook",

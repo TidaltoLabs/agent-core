@@ -101,9 +101,11 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
     compacted, cnt = gov.maybe_micro_compact(chain)
     assert cnt == 1 and "[已微压缩早期结果" in compacted[2].blocks[0].content
 
-    # Layer 3 溢出熔断
+    # Layer 3 溢出熔断（保留 tool_result 的 call_id 与 name）
     guarded, trimmed = gov.enforce_overflow_guard(chain)
-    assert trimmed is True and "早期工具详情已压窄" in guarded[2].plain_text()
+    assert trimmed is True
+    assert guarded[2].blocks[0].call_id == "c1"
+    assert "早期工具详情已压窄" in guarded[2].blocks[0].content
 
     # Layer 2 滚动压缩（含正常模型摘要与失败兜底）
     def handler(req: httpx.Request) -> httpx.Response:

@@ -457,7 +457,8 @@ class WorkingMemoryToolHook:
             obs = f"{obs}\n\n{decision.guidance_note}"
         return AfterToolOutcome(
             observation_text=obs,
-            extra_events=list(result.extra_events),
+            # 注意：result.extra_events 已由 DecisionPipeline.run_after_tool 初始化收录，此处不可重复返回
+            extra_events=[],
             abort_loop=decision.abort_loop,
             abort_reason=decision.abort_reason,
             guidance_note=decision.guidance_note or None,
@@ -486,10 +487,16 @@ class RiskApprovalBeforeToolHook:
             return ToolProceed()
 
         res = ctx.hitl_resolution
-        if res is not None and res.payload.get("approved_tool") == spec.name:
-            if res.approved:
-                return ToolProceed()
-            return ToolShortCircuitErr("HITL_REJECTED", f"用户已取消高风险操作 {spec.name}")
+        if res is not None and not ctx.extras.get("_hitl_approval_consumed"):
+            approved_tool = res.payload.get("approved_tool") if isinstance(res.payload, dict) else None
+            matched = (approved_tool == spec.name) or (
+                not approved_tool and res.request_id.startswith("approval_")
+            )
+            if matched:
+                ctx.extras["_hitl_approval_consumed"] = True
+                if res.approved:
+                    return ToolProceed()
+                return ToolShortCircuitErr("HITL_REJECTED", f"用户已取消高风险操作 {spec.name}")
 
         req = HitlRequestPayload(
             request_id=f"approval_{call.call_id}",

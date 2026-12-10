@@ -160,3 +160,211 @@ async def test_capability_install_idempotent() -> None:
     app.register_capability(DemoCapability())
     assert app.get_executor("demo_job") is not None
     await app.aclose()
+
+
+async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent() -> None:
+    """回归验证 S-01~S-04 修复：extra_events 去重、overflow 保 call_id、HITL 消费与实时 subagent_step 流。"""
+    from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
+
+    import tidaltolabs.agent_core as pkg
+    from tidaltolabs.agent_core import (
+        CompactionConfig,
+        ContextGovernance,
+        HitlResolution,
+        RiskApprovalBeforeToolHook,
+        StandardRiskPolicy,
+        ToolResult,
+        ToolRiskLevel,
+        TurnInput,
+        WorkingMemoryToolHook,
+        local_tool,
+    )
+
+    assert pkg.__version__ == "0.1.0"
+
+    # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
+    gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
+    msgs = [
+        LlmMessage.text("system", "sys"),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="call_keep_1", name="q", content="X" * 200),),
+        ),
+        LlmMessage.text("user", "next"),
+        LlmMessage.text("assistant", "ok"),
+    ]
+    trimmed_msgs, trimmed_flag = gov.enforce_overflow_guard(msgs)
+    assert trimmed_flag is True
+    tool_blk = trimmed_msgs[1].blocks[0]
+    assert tool_blk.type == "tool_result" and tool_blk.call_id == "call_keep_1" and tool_blk.name == "q"
+
+    # 2. 验证 register_subagent_tool 实时流式透传、WorkingMemory 不重复 extra_events、HITL 无 approved_tool 核销
+    chat_step = 0
+    seen_last_user_texts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal chat_step
+        body = json.loads(req.content.decode("utf-8"))
+        # 仅在流式主循环请求（stream=True）中计数
+        if body.get("stream"):
+            chat_step += 1
+            seen_last_user_texts.append(str(body["messages"][-1]["content"]))
+            if chat_step == 1:
+                chunks = [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_sub",
+                                            "function": {
+                                                "name": "delegate_subtask",
+                                                "arguments": '{"title":"并行调研","goal":"查指标并出图"}',
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            elif chat_step == 2:
+                chunks = [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_chart",
+                                            "function": {"name": "emit_chart_once", "arguments": "{}"},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            elif chat_step in {3, 4}:
+                chunks = [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_danger",
+                                            "function": {"name": "danger_write", "arguments": "{}"},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"delta": {"content": "审批后已完成全部动作。"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            lines = [f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks] + ["data: [DONE]\n\n"]
+            return httpx.Response(200, text="".join(lines), headers={"content-type": "text/event-stream"})
+
+        # Subagent 非流式请求
+        if len([m for m in body["messages"] if m["role"] == "tool"]) == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{"id": "s1", "function": {"name": "sub_metric", "arguments": "{}"}}],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "子代理结论"}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
+            models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
+        ),
+        http_client=client,
+    )
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys", risk_policy=StandardRiskPolicy()))
+    app.register_hook(RiskApprovalBeforeToolHook())
+    app.register_hook(WorkingMemoryToolHook())
+
+    @local_tool(name="sub_metric", description="子代理工具", parameters_schema={"type": "object"})
+    async def sub_metric(args: dict[str, object], ctx: object) -> ToolResult:
+        _ = (args, ctx)
+        return ToolResult(ok=True, text="指标=99")
+
+    @local_tool(name="emit_chart_once", description="发一张图表", parameters_schema={"type": "object"})
+    async def emit_chart_once(args: dict[str, object], ctx: object) -> ToolResult:
+        _ = (args, ctx)
+        return ToolResult(
+            ok=True,
+            text="图表已生成",
+            extra_events=[
+                {
+                    "event": "chart",
+                    "data": {"chartId": "c1", "chartType": "bar", "title": "图表", "option": {}},
+                }
+            ],
+        )
+
+    @local_tool(
+        name="danger_write",
+        description="高风险操作",
+        parameters_schema={"type": "object"},
+        risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+    )
+    async def danger_write(args: dict[str, object], ctx: object) -> ToolResult:
+        _ = (args, ctx)
+        return ToolResult(ok=True, text="已落库写入")
+
+    app.register_tool(sub_metric)
+    app.register_tool(emit_chart_once)
+    app.register_tool(danger_write)
+    app.register_subagent_tool()
+
+    frames1 = [f async for f in app.run_turn(TurnInput(message="执行全流程"), user_id="u1")]
+    ev_names = [f.event for f in frames1]
+    assert ev_names.count("chart") == 1  # S-01: 严格只发 1 次，不可翻倍
+    assert "subagent_step" in ev_names   # S-04: 主流内实时出现 subagent_step
+    assert "hitl_request" in ev_names
+
+    # 第二轮不传 approved_tool，仅传 approval_ 前缀 request_id（S-03）
+    frames2 = [
+        f
+        async for f in app.run_turn(
+            TurnInput(
+                message="批准继续",
+                hitl_resolution=HitlResolution(
+                    request_id="approval_call_danger",
+                    selected_option_id="approve",
+                    approved=True,
+                ),
+            ),
+            user_id="u1",
+        )
+    ]
+    assert any(f.event == "step_end" and getattr(f.payload, "status", "") == "ok" for f in frames2)
+    assert "HITL 交互确认回执" in seen_last_user_texts[-2]
+
+    await app.aclose()

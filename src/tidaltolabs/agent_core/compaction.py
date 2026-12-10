@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tidaltolabs.agent_llm import ChatOptions, LlmMessage, LlmRouter, coerce_llm_message
+from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, LlmRouter, coerce_llm_message
 
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 
@@ -255,6 +255,23 @@ class ContextGovernance:
                 break
             m = out[idx]
             if m.role == "tool":
-                out[idx] = LlmMessage.text("tool", "[因上下文接近硬上限，早期工具详情已压窄]")
+                new_blocks = []
+                for b in m.blocks:
+                    if b.type == "tool_result":
+                        new_blocks.append(
+                            LlmContentBlock(
+                                type="tool_result",
+                                call_id=b.call_id,
+                                name=b.name,
+                                content="[因上下文接近硬上限，早期工具详情已压窄]",
+                                is_error=b.is_error,
+                            )
+                        )
+                    else:
+                        new_blocks.append(b)
+                if new_blocks:
+                    out[idx] = LlmMessage(role="tool", blocks=tuple(new_blocks), metadata=m.metadata)
+                else:
+                    out[idx] = LlmMessage.text("tool", "[因上下文接近硬上限，早期工具详情已压窄]")
                 trimmed = True
         return out, trimmed

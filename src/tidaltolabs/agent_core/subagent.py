@@ -140,7 +140,11 @@ class SubagentRunner:
 
         visible_specs, picked_packs, routing_mode = await self._select_tools(spec, mode, child_ctx)
         tools_schema = self._registry.to_openai_tools(visible_specs)
-        chat = child_ctx.llm.chat(mode.model_slots.get("subagent", mode.model_slots.get("main", "chat.main")))
+        sub_slot = mode.model_slots.get("subagent", "chat.subagent")
+        main_slot = mode.model_slots.get("main", "chat.main")
+        if sub_slot not in child_ctx.llm.config.slots and main_slot in child_ctx.llm.config.slots:
+            sub_slot = main_slot
+        chat = child_ctx.llm.chat(sub_slot)
 
         messages: list[LlmMessage] = [
             LlmMessage.text("system", spec.system_prompt),

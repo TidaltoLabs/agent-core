@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -141,12 +143,21 @@ class AgentLoopEngine:
         system_prefix = mode.resolve_system_prompt(ctx)
         visible_tools = self._registry.list_tools(mode, ctx)
         openai_tools = self._registry.to_openai_tools(visible_tools)
+        suffix_blocks = list(route_verdict.user_directives)
+        if turn.hitl_resolution is not None:
+            h_res = turn.hitl_resolution
+            suffix_blocks.append(
+                f"[系统 HITL 交互确认回执] request_id={h_res.request_id}, "
+                f"selected_option_id={h_res.selected_option_id}, "
+                f"approved={h_res.approved}, "
+                f"payload={json.dumps(h_res.payload, ensure_ascii=False)}"
+            )
         messages = self._compaction.build_initial_messages(
             system_prefix=system_prefix,
             history=turn.history,
             user_message=turn.message,
             context_summary=turn.context_summary,
-            user_suffix_blocks=route_verdict.user_directives,
+            user_suffix_blocks=suffix_blocks,
         )
 
         chat_client = ctx.llm.chat(mode.model_slots.get("main", "chat.main"))
@@ -314,7 +325,43 @@ class AgentLoopEngine:
                     continue
 
                 eff_args = before_verdict.override_args if before_verdict.override_args is not None else tc.arguments
-                exec_res = await self._registry.dispatch(tc.name, eff_args, mode, ctx)
+                event_queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+                async def _sink(
+                    ev_name: str,
+                    ev_payload: dict[str, Any],
+                    _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = event_queue,
+                ) -> None:
+                    await _q.put((ev_name, ev_payload))
+
+                prev_step_id = ctx.current_step_id
+                prev_sink = ctx.event_sink
+                ctx.current_step_id = step_id
+                ctx.event_sink = _sink
+
+                async def _run_dispatch(
+                    _name: str = tc.name,
+                    _args: dict[str, Any] = eff_args,
+                    _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = event_queue,
+                ) -> Any:
+                    try:
+                        return await self._registry.dispatch(_name, _args, mode, ctx)
+                    finally:
+                        await _q.put(None)
+
+                dispatch_task = asyncio.create_task(_run_dispatch())
+                try:
+                    while True:
+                        item = await event_queue.get()
+                        if item is None:
+                            break
+                        ev_name, ev_data = item
+                        yield next_frame(ev_name, ev_data)
+                    exec_res = await dispatch_task
+                finally:
+                    ctx.current_step_id = prev_step_id
+                    ctx.event_sink = prev_sink
+
                 after_outcome = await self._pipeline.run_after_tool(
                     ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=exec_res.scope_key),
                     exec_res,

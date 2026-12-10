@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from tidaltolabs.agent_llm import LlmMessage, LlmRouter
 
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
+
+EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -73,3 +75,10 @@ class AgentContext:
     hitl_resolution: HitlResolution | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
+    current_step_id: str = ""
+    event_sink: EventSink | None = None
+
+    async def emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        """向当前活跃运行流推送实时嵌套事件（如 subagent_step），未绑定流时安全静默返回。"""
+        if self.event_sink is not None:
+            await self.event_sink(event_name, payload)

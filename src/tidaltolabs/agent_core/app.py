@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -11,13 +11,13 @@ from tidaltolabs.agent_llm import LlmRouter
 from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import CompactionConfig, ContextGovernance
-from tidaltolabs.agent_core.context import AgentContext, TurnInput
+from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnInput
 from tidaltolabs.agent_core.engine import AgentLoopEngine, LoopConfig
 from tidaltolabs.agent_core.errors import CoreError
 from tidaltolabs.agent_core.hooks import DecisionPipeline
-from tidaltolabs.agent_core.policy import ModeSpec
-from tidaltolabs.agent_core.subagent import SubagentRunner
-from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec
+from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
+from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentSpec
+from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec, local_tool
 
 
 @dataclass(frozen=True)
@@ -134,6 +134,70 @@ class AgentRuntimeApp:
             return
         cap.install(self)
         self._capabilities[cap.name] = cap
+
+    def register_subagent_tool(
+        self,
+        *,
+        name: str = "delegate_subtask",
+        pack_descriptions: Mapping[str, str] | None = None,
+        core_packs: Iterable[str] = ("core",),
+        max_steps: int = 8,
+        modes: Iterable[str] = (),
+    ) -> ToolSpec:
+        """一行装配受控深度=1 Subagent 委派工具，自动接入当前流实时 subagent_step 透传。"""
+        packs_map = dict(pack_descriptions or {})
+        core_set = frozenset(core_packs)
+        runner = self.subagent_runner
+        app_ref = self
+
+        @local_tool(
+            name=name,
+            description="将复杂独立子目标委派给隔离的子代理（depth=1，禁用递归委派）并实时返回进展与结论。",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "子任务简短标题"},
+                    "goal": {"type": "string", "description": "需要子代理完成的明确子目标描述"},
+                },
+                "required": ["goal"],
+            },
+            modes=modes,
+            risk_level=ToolRiskLevel.READ,
+            pack="core",
+            stage="子代理分析",
+            title="委派子代理分析",
+        )
+        async def _subagent_tool(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            title = str(args.get("title") or "专项子任务")
+            goal = str(args.get("goal") or "")
+            mode_spec = app_ref.get_mode(ctx.mode)
+            spec = SubagentSpec(
+                title=title,
+                goal=goal,
+                max_steps=max_steps,
+                pack_descriptions=packs_map,
+                core_packs=core_set,
+                delegate_tool_names=frozenset({name}),
+            )
+            res = await runner.run(
+                spec,
+                mode_spec,
+                ctx,
+                parent_step_id=ctx.current_step_id,
+                event_callback=ctx.emit_event,
+            )
+            return ToolResult(
+                ok=res.ok,
+                text=res.summary,
+                data={
+                    "steps": res.steps,
+                    "routedPacks": list(res.routed_packs),
+                    "routingMode": res.routing_mode,
+                },
+            )
+
+        self.register_tool(_subagent_tool)
+        return _subagent_tool
 
     def create_context(
         self,
