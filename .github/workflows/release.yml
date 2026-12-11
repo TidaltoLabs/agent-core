@@ -67,6 +67,9 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: false
+          skip-existing: true
 
   publish-testpypi:
     name: Publish to TestPyPI (OIDC)
@@ -84,6 +87,9 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: false
+          skip-existing: true
         with:
           repository-url: https://test.pypi.org/legacy/
 
