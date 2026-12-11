@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, overload
 
 from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, LlmRouter, coerce_llm_message
 
@@ -54,11 +54,9 @@ def estimate_text_tokens(text: str | None) -> int:
     return int(zh_count * 1.5 + other_count * 0.35) + 4
 
 
-def estimate_messages_tokens(messages: Sequence[LlmMessage]) -> int:
-    """估算 LlmMessage 序列总 Token 占用。"""
-    total = 0
-    for msg in messages:
-        total += 12
+def _estimate_single_message_tokens(msg: LlmMessage | Mapping[str, Any]) -> int:
+    if isinstance(msg, LlmMessage):
+        total = 12
         for b in msg.blocks:
             if b.type == "text":
                 total += estimate_text_tokens(b.text)
@@ -68,7 +66,105 @@ def estimate_messages_tokens(messages: Sequence[LlmMessage]) -> int:
                 total += estimate_text_tokens(f"{b.name}:{b.arguments}")
             elif b.type == "tool_result":
                 total += estimate_text_tokens(b.content)
+        return total
+
+    total = 12 + estimate_text_tokens(str(msg.get("content") or ""))
+    if msg.get("tool_calls"):
+        total += estimate_text_tokens(str(msg["tool_calls"]))
     return total
+
+
+def estimate_messages_tokens(messages: Sequence[LlmMessage | Mapping[str, Any]]) -> int:
+    """估算 LlmMessage 或 OpenAI dict 消息序列的总 Token 占用。"""
+    return sum(_estimate_single_message_tokens(msg) for msg in messages)
+
+
+def _has_tool_calls(msg: LlmMessage | Mapping[str, Any]) -> bool:
+    if isinstance(msg, LlmMessage):
+        return msg.role == "assistant" and any(b.type == "tool_call" for b in msg.blocks)
+    return msg.get("role") == "assistant" and bool(msg.get("tool_calls"))
+
+
+def _is_tool_role(msg: LlmMessage | Mapping[str, Any]) -> bool:
+    return (msg.role == "tool") if isinstance(msg, LlmMessage) else (msg.get("role") == "tool")
+
+
+@overload
+def micro_compact_messages(
+    messages: list[LlmMessage],
+    *,
+    keep_recent_tool_rounds: int = 3,
+    stub_threshold_chars: int = 400,
+) -> tuple[list[LlmMessage], int]: ...
+
+
+@overload
+def micro_compact_messages(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent_tool_rounds: int = 3,
+    stub_threshold_chars: int = 400,
+) -> tuple[list[dict[str, Any]], int]: ...
+
+
+def micro_compact_messages(
+    messages: list[Any],
+    *,
+    keep_recent_tool_rounds: int = 3,
+    stub_threshold_chars: int = 400,
+) -> tuple[list[Any], int]:
+    """Layer 1b：将较早轮次的大体积 tool 输出折叠为结构化短存根（兼容 LlmMessage 与 dict）。"""
+    assistant_tool_indices = [idx for idx, m in enumerate(messages) if _has_tool_calls(m)]
+    if len(assistant_tool_indices) <= keep_recent_tool_rounds:
+        return messages, 0
+
+    cutoff = assistant_tool_indices[-keep_recent_tool_rounds]
+    compacted_cnt = 0
+    out: list[Any] = []
+    for idx, msg in enumerate(messages):
+        if idx < cutoff and _is_tool_role(msg):
+            if isinstance(msg, LlmMessage):
+                new_blocks = []
+                changed = False
+                for b in msg.blocks:
+                    if (
+                        b.type == "tool_result"
+                        and len(b.content) > stub_threshold_chars
+                        and not b.content.startswith("[已微压缩")
+                    ):
+                        first_line = next((ln.strip() for ln in b.content.splitlines() if ln.strip()), "")[:120]
+                        stub = f"[已微压缩早期结果 · 原长 {len(b.content)} 字符 · 摘要: {first_line}]"
+                        new_blocks.append(
+                            type(b)(
+                                type="tool_result",
+                                call_id=b.call_id,
+                                name=b.name,
+                                content=stub,
+                                is_error=b.is_error,
+                            )
+                        )
+                        changed = True
+                        compacted_cnt += 1
+                    else:
+                        new_blocks.append(b)
+                if changed:
+                    out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=msg.metadata))
+                else:
+                    out.append(msg)
+            elif isinstance(msg, Mapping):
+                content = str(msg.get("content") or "")
+                if len(content) > stub_threshold_chars and not content.startswith("[已微压缩"):
+                    first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")[:120]
+                    stub = f"[已微压缩早期检索结果 · 原长 {len(content)} 字符 · 摘要: {first_line}]"
+                    out.append({**msg, "content": stub})
+                    compacted_cnt += 1
+                    continue
+                out.append(msg)
+            else:
+                out.append(msg)
+        else:
+            out.append(msg)
+    return out, compacted_cnt
 
 
 class ContextGovernance:
@@ -117,57 +213,36 @@ class ContextGovernance:
         msgs.append(LlmMessage.text("user", full_user))
         return msgs
 
+    @overload
     def maybe_micro_compact(
         self,
         messages: list[LlmMessage],
         *,
         trigger_tokens: int | None = None,
-    ) -> tuple[list[LlmMessage], int]:
+    ) -> tuple[list[LlmMessage], int]: ...
+
+    @overload
+    def maybe_micro_compact(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        trigger_tokens: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int]: ...
+
+    def maybe_micro_compact(
+        self,
+        messages: list[Any],
+        *,
+        trigger_tokens: int | None = None,
+    ) -> tuple[list[Any], int]:
         """Layer 1b：高水位微压缩，未超阈值前严格保持 Append-Only 前缀不变。"""
         threshold = max(64, int(trigger_tokens or self._cfg.micro_compact_trigger_tokens))
         if estimate_messages_tokens(messages) < threshold:
             return messages, 0
-
-        assistant_tool_indices = [
-            idx
-            for idx, m in enumerate(messages)
-            if m.role == "assistant" and any(b.type == "tool_call" for b in m.blocks)
-        ]
-        keep_rounds = self._cfg.keep_recent_tool_rounds
-        if len(assistant_tool_indices) <= keep_rounds:
-            return messages, 0
-
-        cutoff = assistant_tool_indices[-keep_rounds]
-        compacted_cnt = 0
-        out: list[LlmMessage] = []
-        for idx, msg in enumerate(messages):
-            if idx < cutoff and msg.role == "tool":
-                new_blocks = []
-                changed = False
-                for b in msg.blocks:
-                    if b.type == "tool_result" and len(b.content) > 400 and not b.content.startswith("[已微压缩"):
-                        first_line = next((ln.strip() for ln in b.content.splitlines() if ln.strip()), "")[:120]
-                        stub = f"[已微压缩早期结果 · 原长 {len(b.content)} 字符 · 摘要: {first_line}]"
-                        new_blocks.append(
-                            type(b)(
-                                type="tool_result",
-                                call_id=b.call_id,
-                                name=b.name,
-                                content=stub,
-                                is_error=b.is_error,
-                            )
-                        )
-                        changed = True
-                        compacted_cnt += 1
-                    else:
-                        new_blocks.append(b)
-                if changed:
-                    out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=msg.metadata))
-                else:
-                    out.append(msg)
-            else:
-                out.append(msg)
-        return out, compacted_cnt
+        return micro_compact_messages(
+            messages,
+            keep_recent_tool_rounds=self._cfg.keep_recent_tool_rounds,
+        )
 
     def _fallback_summary(self, existing_summary: str | None, delta_msgs: Sequence[LlmMessage]) -> str:
         lines: list[str] = []
@@ -241,20 +316,44 @@ class ContextGovernance:
             after_tokens=after_tokens,
         )
 
-    def enforce_overflow_guard(self, messages: list[LlmMessage]) -> tuple[list[LlmMessage], bool]:
-        """Layer 3：发送大模型前的防超窗硬熔断，压窄早期非系统消息防止请求报错。"""
-        limit = self._cfg.overflow_hard_limit_tokens
+    @overload
+    def enforce_overflow_guard(
+        self,
+        messages: list[LlmMessage],
+        *,
+        hard_limit_tokens: int | None = None,
+    ) -> tuple[list[LlmMessage], bool]: ...
+
+    @overload
+    def enforce_overflow_guard(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        hard_limit_tokens: int | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]: ...
+
+    def enforce_overflow_guard(
+        self,
+        messages: list[Any],
+        *,
+        hard_limit_tokens: int | None = None,
+    ) -> tuple[list[Any], bool]:
+        """Layer 3：发送大模型前的防超窗硬熔断，压窄早期非系统消息防止请求报错（兼容 LlmMessage 与 dict）。"""
+        limit = int(hard_limit_tokens if hard_limit_tokens is not None else self._cfg.overflow_hard_limit_tokens)
         if estimate_messages_tokens(messages) <= limit:
             return messages, False
 
-        out = list(messages)
+        out: list[Any] = [dict(m) if isinstance(m, Mapping) else m for m in messages]
         trimmed = False
-        # 优先压窄较早的工具返回值，保留 messages[0] 系统前缀与最后两条消息
-        for idx in range(1, max(1, len(out) - 2)):
+        keep_tail = min(2, max(0, len(out) - 1))
+        end_idx = max(1, len(out) - keep_tail)
+
+        # 第一步：优先压窄较早的 tool 返回值，保留 messages[0] 系统前缀与尾部最新交互
+        for idx in range(1, end_idx):
             if estimate_messages_tokens(out) <= limit:
                 break
             m = out[idx]
-            if m.role == "tool":
+            if isinstance(m, LlmMessage) and m.role == "tool":
                 new_blocks = []
                 for b in m.blocks:
                     if b.type == "tool_result":
@@ -269,9 +368,33 @@ class ContextGovernance:
                         )
                     else:
                         new_blocks.append(b)
-                if new_blocks:
-                    out[idx] = LlmMessage(role="tool", blocks=tuple(new_blocks), metadata=m.metadata)
-                else:
-                    out[idx] = LlmMessage.text("tool", "[因上下文接近硬上限，早期工具详情已压窄]")
+                out[idx] = (
+                    LlmMessage(role="tool", blocks=tuple(new_blocks), metadata=m.metadata)
+                    if new_blocks
+                    else LlmMessage.text("tool", "[因上下文接近硬上限，早期工具详情已压窄]")
+                )
                 trimmed = True
+            elif isinstance(m, dict) and m.get("role") == "tool":
+                content = str(m.get("content") or "")
+                if len(content) > 220:
+                    out[idx] = {**m, "content": "[因上下文接近硬上限，早期工具详情已压窄]"}
+                    trimmed = True
+
+        # 第二步：若仍超硬上限，按序裁短早期非系统 user/assistant 消息正文
+        if estimate_messages_tokens(out) > limit:
+            for idx in range(1, end_idx):
+                if estimate_messages_tokens(out) <= limit:
+                    break
+                m = out[idx]
+                if isinstance(m, LlmMessage) and m.role in ("user", "assistant"):
+                    plain = m.plain_text()
+                    if len(plain) > 600:
+                        out[idx] = LlmMessage.text(m.role, f"{plain[:480]}...\n[已截断]")
+                        trimmed = True
+                elif isinstance(m, dict) and m.get("role") in ("user", "assistant"):
+                    content = str(m.get("content") or "")
+                    if len(content) > 600:
+                        out[idx] = {**m, "content": f"{content[:480]}...\n[已截断]"}
+                        trimmed = True
+
         return out, trimmed

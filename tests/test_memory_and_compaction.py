@@ -149,3 +149,39 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
     )
     assert fb_out.compacted is True and "早期对话要点兜底归档" in (fb_out.summary or "")
     await client.aclose()
+
+
+def test_dict_messages_compaction_overflow_and_memory_hooks() -> None:
+    """验证 OpenAI dict 消息压缩、Layer 3 双步熔断以及 LoopWorkingMemory 扩展钩子。"""
+    from tidaltolabs.agent_core import estimate_messages_tokens, micro_compact_messages
+
+    gov = ContextGovernance(CompactionConfig(keep_recent_tool_rounds=1, overflow_hard_limit_tokens=120))
+    dict_msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "assistant", "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "content": "X" * 500},
+        {"role": "assistant", "content": "长历史回答 " * 200},
+        {"role": "assistant", "tool_calls": [{"id": "c2"}]},
+        {"role": "tool", "content": "Y" * 100},
+    ]
+    assert estimate_messages_tokens(dict_msgs) > 120
+    compacted, cnt = micro_compact_messages(dict_msgs, keep_recent_tool_rounds=1, stub_threshold_chars=400)
+    assert cnt == 1 and "[已微压缩早期检索结果" in str(compacted[2]["content"])
+
+    guarded, trimmed = gov.enforce_overflow_guard(dict_msgs)
+    assert trimmed is True
+    assert "早期工具详情已压窄" in str(guarded[2]["content"])
+    assert "[已截断]" in str(guarded[3]["content"])
+
+    wm = LoopWorkingMemory(
+        policy=LoopPolicy(scope_retry_limit=2, same_reason_limit=2, global_breaker_limit=4),
+        key_normalizer=lambda name, args: f"{name}::{' '.join(str(args.get('sql', '')).lower().split())}",
+    )
+    wm.record_outcome("ws_run_sql", {"sql": "SELECT  1"}, ok=True, cacheable=True, observation_text="rows=1")
+    assert wm.check_read_cache("ws_run_sql", {"sql": "select 1"}) == "rows=1"
+    wm.record_outcome("ws_run_sql", {"sql": "bad"}, ok=False, error_code="ERR", error_message="bad", scope_key="s1")
+    assert wm.check_failed_signature("ws_run_sql", {"sql": "BAD"}) == "bad"
+    wm.clear_failed_signature("ws_run_sql", {"sql": "BAD"})
+    assert wm.check_failed_signature("ws_run_sql", {"sql": "BAD"}) is None
+    wm.reset_scope("s1")
+    assert wm.scope_consecutive_failures.get("s1") is None

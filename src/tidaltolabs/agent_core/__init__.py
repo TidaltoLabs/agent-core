@@ -12,6 +12,7 @@ from tidaltolabs.agent_core.compaction import (
     ContextGovernance,
     estimate_messages_tokens,
     estimate_text_tokens,
+    micro_compact_messages,
 )
 from tidaltolabs.agent_core.context import (
     AgentContext,
@@ -73,7 +74,14 @@ from tidaltolabs.agent_core.policy import (
     ToolRiskLevel,
     ToolRiskPolicy,
 )
-from tidaltolabs.agent_core.sanitizer import DEFAULT_SANITIZER_RULES, SanitizerRule, TextSanitizer
+from tidaltolabs.agent_core.sanitizer import (
+    DEFAULT_NON_SECRET_KEYS,
+    DEFAULT_SANITIZER_RULES,
+    DEFAULT_SENSITIVE_KEY_EXACT,
+    DEFAULT_SENSITIVE_KEY_SUBSTRINGS,
+    SanitizerRule,
+    TextSanitizer,
+)
 from tidaltolabs.agent_core.subagent import SubagentResult, SubagentRunner, SubagentSpec
 from tidaltolabs.agent_core.tools import (
     HttpApiEndpoint,
@@ -86,11 +94,14 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
+    "DEFAULT_NON_SECRET_KEYS",
     "DEFAULT_SANITIZER_RULES",
+    "DEFAULT_SENSITIVE_KEY_EXACT",
+    "DEFAULT_SENSITIVE_KEY_SUBSTRINGS",
     "AccessPolicy",
     "AfterToolHook",
     "AfterToolOutcome",
@@ -164,4 +175,5 @@ __all__ = [
     "estimate_messages_tokens",
     "estimate_text_tokens",
     "local_tool",
+    "micro_compact_messages",
 ]

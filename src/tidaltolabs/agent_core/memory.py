@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,6 +67,19 @@ class LoopWorkingMemory:
     global_consecutive_failures: int = 0
     pinned_notes: list[str] = field(default_factory=list)
     abort_reason: str | None = None
+    key_normalizer: Callable[[str, dict[str, Any]], str] | None = None
+
+    def _make_read_key(self, tool_name: str, args: dict[str, Any]) -> str:
+        if self.key_normalizer is not None:
+            return self.key_normalizer(tool_name, args)
+        return canonical_args_key(tool_name, args)
+
+    def _make_signature(self, tool_name: str, args: dict[str, Any]) -> str:
+        if self.key_normalizer is not None:
+            raw = self.key_normalizer(tool_name, args).lower()
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+            return f"{tool_name}::{digest}"
+        return call_signature(tool_name, args)
 
     def pin_note(self, note: str) -> None:
         """钉住关键工作记忆（去重保留），防止微压缩后遗忘。"""
@@ -82,11 +96,23 @@ class LoopWorkingMemory:
 
     def check_read_cache(self, tool_name: str, args: dict[str, Any]) -> str | None:
         """命中同参幂等读缓存时返回缓存内容。"""
-        return self.read_cache.get(canonical_args_key(tool_name, args))
+        return self.read_cache.get(self._make_read_key(tool_name, args))
 
     def check_failed_signature(self, tool_name: str, args: dict[str, Any]) -> str | None:
         """命中完全相同参数的失败调用签名时返回上次报错摘要。"""
-        return self.failed_signatures.get(call_signature(tool_name, args))
+        return self.failed_signatures.get(self._make_signature(tool_name, args))
+
+    def clear_failed_signature(self, tool_name: str, args: dict[str, Any]) -> None:
+        """清除指定调用的失败签名记录（用于上下文策略变更后允许重新尝试）。"""
+        self.failed_signatures.pop(self._make_signature(tool_name, args), None)
+
+    def reset_scope(self, scope_key: str) -> None:
+        """重置指定作用域的连续失败与熔断状态。"""
+        scope = (scope_key or "default").strip() or "default"
+        self.scope_consecutive_failures.pop(scope, None)
+        self.scope_last_reason.pop(scope, None)
+        self.scope_same_reason_streak.pop(scope, None)
+        self.tripped_scopes.pop(scope, None)
 
     def check_scope_tripped(self, scope_key: str) -> str | None:
         """若当前作用域已被局部熔断，返回熔断原因。"""
@@ -108,7 +134,7 @@ class LoopWorkingMemory:
         scope = (scope_key or "default").strip() or "default"
         if ok:
             if cacheable and observation_text:
-                self.read_cache[canonical_args_key(tool_name, args)] = observation_text
+                self.read_cache[self._make_read_key(tool_name, args)] = observation_text
             self.global_consecutive_failures = 0
             self.scope_consecutive_failures[scope] = 0
             self.scope_same_reason_streak[scope] = 0
@@ -127,7 +153,7 @@ class LoopWorkingMemory:
             )
 
         err_reason = str(error_code or "TOOL_ERROR")
-        self.failed_signatures[call_signature(tool_name, args)] = str(error_message or err_reason)[:400]
+        self.failed_signatures[self._make_signature(tool_name, args)] = str(error_message or err_reason)[:400]
 
         self.global_consecutive_failures += 1
         attempt = self.scope_consecutive_failures.get(scope, 0) + 1

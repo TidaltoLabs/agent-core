@@ -173,3 +173,40 @@ async def test_local_mcp_and_http_adapters_and_registry() -> None:
 
 async def _noop_tool(args: dict[str, object], ctx: AgentContext) -> ToolResult:
     return ToolResult(ok=True)
+
+
+def test_enterprise_sanitizer_keys_webhooks_pem_and_limits() -> None:
+    """验证 PEM 私钥、Webhook、JSON 密钥、敏感键整值脱敏（及 ref_token/计数键豁免）与深度/条数限幅。"""
+    san = TextSanitizer()
+    raw = (
+        "-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----\n"
+        "https://hooks.feishu.cn/open-apis/bot/v2/hook/secret123 "
+        '{"api_key":"top-secret"} Basic dXNlcjpwYXNz '
+        "x-api-key=abc_xyz"
+    )
+    cleaned = san.sanitize_text(raw)
+    assert "[REDACTED_PRIVATE_KEY]" in cleaned
+    assert "[REDACTED_WEBHOOK]" in cleaned
+    assert '"api_key":"***"' in cleaned
+    assert "dXNlcjpwYXNz" not in cleaned
+    assert "abc_xyz" not in cleaned
+
+    payload = san.sanitize_payload(
+        {
+            "d3_api_key": "raw-val",
+            "ref_token": "per:emp:001",
+            "prompt_tokens": 120,
+            "items": list(range(10)),
+            "deep": {"a": {"b": {"c": "hidden"}}},
+        },
+        max_depth=3,
+        max_items=5,
+    )
+    assert payload["d3_api_key"] == "***"
+    assert payload["ref_token"] == "per:emp:001"
+    assert payload["prompt_tokens"] == 120
+    assert len(payload["items"]) == 6  # 5 items + truncation notice
+    assert payload["deep"]["a"]["b"] == "[...]"
+
+    dict_trunc = san.sanitize_payload({f"k{i}": i for i in range(6)}, max_items=3)
+    assert "_truncated" in dict_trunc
