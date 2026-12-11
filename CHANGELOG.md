@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.6.0] - 2026-12-11
+
+### 新增与优化
+- **新增通用输出守卫与防外溢兜底模块（`output_guard.py`）**：
+  - `DraftInspection` / `OutputRetryPolicy`：支持参数化开关（`enabled`、`max_retries`）识别空输出、未闭合工具调用标签（`<tool_call>`/`<function=`）与误输出的内部推理草稿（`[本轮执行摘要]`/`内部推理记录`/`非最终输出`），生成带取证状态区分的精准纠偏指令；
+  - `OutputSurfaceGuard`：支持可配置的 CoT 过渡前言剥离（`strip_cot_preamble`）、首行草稿标签清除、按模式替换内部工具/技术名词以及 `strip_dangling_placeholders()` 悬空占位符清理；
+  - `ModeFallbackProfile` / `StructuredFallbackBuilder`（内置 `DEFAULT_BUSINESS_FALLBACK_PROFILE` 与 `DEFAULT_TECHNICAL_FALLBACK_PROFILE`）：在 Loop 步数耗尽、熔断中断或收口总结 LLM 失败时，构建结合真实进展与受阻原因的收口总结指令及双模式防技术术语外溢兜底文本；
+- **执行引擎、Hook 与 Subagent 原生接线**：
+  - `LoopConfig` 新增 `output_retry_policy`、`surface_guard`、`fallback_builder`；`AgentLoopEngine` 与 `SubagentRunner` 支持内部草稿拦截重试、Step 5 总结调用异常保护与自动降级兜底；
+  - `OutputSanitizerExitGateHook` 新增可选 `retry_policy` 与 `surface_guard`，支持在 `PreExitGateHook` 链路直接拦回内部草稿并清洗输出表面；
+  - 顶层 `__init__.py` 完整导出 `contains_word_boundary_hint` 及全部 `output_guard` 组件（移除跨包访问私有符号需求）。
+
 ## [0.5.0] - 2026-12-11
 
 ### 新增与优化

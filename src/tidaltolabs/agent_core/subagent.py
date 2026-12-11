@@ -20,6 +20,7 @@ from tidaltolabs.agent_core.hooks import (
     ToolShortCircuitErr,
     ToolShortCircuitOk,
 )
+from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.tools import ToolRegistry, ToolSpec, local_tool
 
@@ -70,10 +71,14 @@ class SubagentRunner:
         registry: ToolRegistry,
         compaction: ContextGovernance | None = None,
         pipeline: DecisionPipeline | None = None,
+        retry_policy: OutputRetryPolicy | None = None,
+        surface_guard: OutputSurfaceGuard | None = None,
     ) -> None:
         self._registry = registry
         self._compaction = compaction or ContextGovernance()
         self._pipeline = pipeline
+        self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1)
+        self._surface_guard = surface_guard or OutputSurfaceGuard()
 
     async def _select_tools(
         self,
@@ -226,6 +231,9 @@ class SubagentRunner:
             usage_totals["cached_tokens"] += ca
 
         steps = 0
+        executed_tool_calls = 0
+        malformed_retries = 0
+        step_observations: list[str] = []
         final_text = ""
         for step_idx in range(1, max(1, spec.max_steps) + 1):
             if is_cancelled is not None and await is_cancelled():
@@ -252,8 +260,31 @@ class SubagentRunner:
             _acc_usage(resp)
 
             if not resp.tool_calls:
-                final_text = resp.content.strip()
+                cand_text = resp.content.strip()
+                inspection = self._retry_policy.inspect_draft(cand_text)
+                if inspection.is_malformed_draft:
+                    if self._retry_policy.should_retry(
+                        inspection,
+                        retry_count=malformed_retries,
+                        has_remaining_step_budget=(step_idx < max(1, spec.max_steps)),
+                    ):
+                        malformed_retries += 1
+                        messages.append(
+                            LlmMessage.text(
+                                "user",
+                                self._retry_policy.build_retry_instruction(
+                                    inspection,
+                                    executed_tool_steps=executed_tool_calls,
+                                ),
+                            )
+                        )
+                        continue
+                    final_text = ""
+                else:
+                    final_text = cand_text
                 break
+
+            executed_tool_calls += len(resp.tool_calls)
 
             tc_blocks = tuple(
                 LlmContentBlock(type="tool_call", call_id=tc.id, name=tc.name, arguments=tc.arguments)
@@ -327,6 +358,7 @@ class SubagentRunner:
                 else:
                     raw_obs = res.text if res.ok else (res.error_message or f"error:{res.error_code}")
                 obs = self._compaction.compact_tool_output(raw_obs or f"error:{res.error_code}")
+                step_observations.append(f"- {tc.name}: {obs.replace(chr(10), ' ')[:200]}")
                 if event_callback is not None:
                     await event_callback(
                         "subagent_step",
@@ -355,13 +387,30 @@ class SubagentRunner:
                     )
                 )
         else:
-            fallback = await chat.complete(
-                messages + [LlmMessage.text("user", "子任务步数已达上限，请直接总结已取得的结果。")],
-                tools=(),
-                options=ChatOptions(enable_thinking=False),
-            )
-            _acc_usage(fallback)
-            final_text = fallback.content.strip()
+            try:
+                fallback = await chat.complete(
+                    messages + [LlmMessage.text("user", "子任务步数已达上限，请直接总结已取得的结果。")],
+                    tools=(),
+                    options=ChatOptions(enable_thinking=False),
+                )
+                _acc_usage(fallback)
+                final_text = fallback.content.strip()
+            except Exception:
+                final_text = ""
+
+        if self._retry_policy.inspect_draft(final_text).is_malformed_draft:
+            final_text = ""
+        elif final_text:
+            final_text = self._surface_guard.clean(final_text, mode=mode.name)
+
+        if not final_text:
+            if step_observations:
+                final_text = (
+                    f"子任务「{spec.title}」已完成 {steps} 步取证，关键观测如下：\n"
+                    + "\n".join(step_observations[-5:])
+                )
+            else:
+                final_text = f"子任务「{spec.title}」本轮暂未获取到有效结果，请缩小范围后重试。"
 
         return SubagentResult(
             ok=True,

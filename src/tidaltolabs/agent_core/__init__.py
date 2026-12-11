@@ -64,6 +64,15 @@ from tidaltolabs.agent_core.memory import (
     LoopPolicy,
     LoopWorkingMemory,
 )
+from tidaltolabs.agent_core.output_guard import (
+    DEFAULT_BUSINESS_FALLBACK_PROFILE,
+    DEFAULT_TECHNICAL_FALLBACK_PROFILE,
+    DraftInspection,
+    ModeFallbackProfile,
+    OutputRetryPolicy,
+    OutputSurfaceGuard,
+    StructuredFallbackBuilder,
+)
 from tidaltolabs.agent_core.policy import (
     AccessPolicy,
     AllowAllAccessPolicy,
@@ -102,14 +111,16 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
+    "DEFAULT_BUSINESS_FALLBACK_PROFILE",
     "DEFAULT_NON_SECRET_KEYS",
     "DEFAULT_SANITIZER_RULES",
     "DEFAULT_SENSITIVE_KEY_EXACT",
     "DEFAULT_SENSITIVE_KEY_SUBSTRINGS",
+    "DEFAULT_TECHNICAL_FALLBACK_PROFILE",
     "AccessPolicy",
     "AfterToolHook",
     "AfterToolOutcome",
@@ -128,6 +139,7 @@ __all__ = [
     "ContextGovernance",
     "CoreError",
     "DecisionPipeline",
+    "DraftInspection",
     "ExitAccept",
     "ExitForceContinue",
     "ExitVerdict",
@@ -145,8 +157,11 @@ __all__ = [
     "LoopWorkingMemory",
     "McpToolAdapter",
     "ModeAccessError",
+    "ModeFallbackProfile",
     "ModeSpec",
+    "OutputRetryPolicy",
     "OutputSanitizerExitGateHook",
+    "OutputSurfaceGuard",
     "PolymorphicSubtaskDispatcher",
     "PreExitGateHook",
     "PreTurnGuardHook",
@@ -161,6 +176,7 @@ __all__ = [
     "RouteVerdict",
     "SanitizerRule",
     "StandardRiskPolicy",
+    "StructuredFallbackBuilder",
     "SubagentResult",
     "SubagentRunner",
     "SubagentSpec",

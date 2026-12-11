@@ -12,6 +12,7 @@ from tidaltolabs.agent_llm import DecisionQuestion
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload, strip_dangling_chart_placeholders
 
 from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult, TurnInput
+from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 from tidaltolabs.agent_core.tools import ToolSpec
@@ -626,14 +627,36 @@ class RiskApprovalBeforeToolHook:
 
 
 class OutputSanitizerExitGateHook:
-    """内置收口脱敏与悬空占位符清理 Hook。"""
+    """内置收口脱敏、伪摘要拦截与悬空占位符清理 Hook。"""
 
-    def __init__(self, *, order: int = 90, sanitizer: TextSanitizer | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        order: int = 90,
+        sanitizer: TextSanitizer | None = None,
+        retry_policy: OutputRetryPolicy | None = None,
+        surface_guard: OutputSurfaceGuard | None = None,
+    ) -> None:
         self.order = order
         self._sanitizer = sanitizer or TextSanitizer()
+        self._retry_policy = retry_policy
+        self._surface_guard = surface_guard
 
     async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
+        if self._retry_policy is not None:
+            inspection = self._retry_policy.inspect_draft(draft_text)
+            if inspection.is_malformed_draft:
+                nudge = self._retry_policy.build_retry_instruction(
+                    inspection,
+                    executed_tool_steps=1,
+                )
+                return ExitForceContinue(nudge_message=nudge)
         valid_charts = ctx.extras.get("emitted_chart_ids") or ()
-        cleaned = strip_dangling_chart_placeholders(draft_text, valid_charts)
+        cleaned = draft_text
+        if self._surface_guard is not None:
+            cleaned = self._surface_guard.clean(cleaned, mode=mode.name)
+            cleaned = self._surface_guard.strip_dangling_placeholders(cleaned, valid_charts)
+        else:
+            cleaned = strip_dangling_chart_placeholders(cleaned, valid_charts)
         cleaned = self._sanitizer.sanitize_text(cleaned)
         return ExitAccept(final_text=cleaned)

@@ -30,6 +30,11 @@ from tidaltolabs.agent_core.hooks import (
     ToolShortCircuitErr,
     ToolShortCircuitOk,
 )
+from tidaltolabs.agent_core.output_guard import (
+    OutputRetryPolicy,
+    OutputSurfaceGuard,
+    StructuredFallbackBuilder,
+)
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.tools import ToolAuditEvent, ToolRegistry, ToolSpec
 
@@ -83,7 +88,7 @@ def _normalize_tool_args(raw_args: Any) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class LoopConfig:
-    """主循环执行配置（支持按并发分组限流、思考降级与独白控制）。"""
+    """主循环执行配置（支持按并发分组限流、思考降级、输出守卫与独白控制）。"""
 
     budget_nudge_remaining_steps: int = 2
     budget_nudge_steps: tuple[int, ...] = ()
@@ -94,6 +99,9 @@ class LoopConfig:
     reset_monologue_before_tool_calls: bool = False
     concurrency_limits: Mapping[str, int] = field(default_factory=dict)
     max_parallel_tools: int = 8
+    output_retry_policy: OutputRetryPolicy = field(default_factory=OutputRetryPolicy)
+    surface_guard: OutputSurfaceGuard | None = None
+    fallback_builder: StructuredFallbackBuilder | None = None
 
 
 class AgentLoopEngine:
@@ -364,6 +372,9 @@ class AgentLoopEngine:
         max_steps = max(1, mode.default_max_steps)
         exit_nudge_count = 0
         empty_retry_count = 0
+        malformed_retry_count = 0
+        executed_tool_steps = 0
+        malformed_draft_exhausted = False
         finish_reason = "stop"
         abort_reason_detail: str | None = None
         final_answer_text = ""
@@ -479,10 +490,43 @@ class AgentLoopEngine:
             step_think = "".join(step_think_parts)
 
             if not step_tool_calls:
-                if not step_text.strip() and empty_retry_count < self._cfg.max_empty_retries and step < max_steps:
-                    empty_retry_count += 1
-                    messages.append(LlmMessage.text("user", "请给出明确结论或调用可用工具获取证据。"))
+                retry_policy = self._cfg.output_retry_policy
+                inspection = retry_policy.inspect_draft(step_text)
+                if inspection.is_malformed_draft and step_text:
+                    yield next_frame("content_reset", {"reason": "internal_draft_intercept"})
+
+                can_retry = False
+                if inspection.is_empty:
+                    eff_empty_cap = min(max(0, int(self._cfg.max_empty_retries)), max(0, int(retry_policy.max_retries)))
+                    can_retry = retry_policy.enabled and (step < max_steps) and empty_retry_count < eff_empty_cap
+                    if can_retry:
+                        empty_retry_count += 1
+                elif inspection.is_malformed_draft:
+                    can_retry = retry_policy.should_retry(
+                        inspection,
+                        retry_count=malformed_retry_count,
+                        has_remaining_step_budget=(step < max_steps),
+                    )
+                    if can_retry:
+                        malformed_retry_count += 1
+
+                if can_retry:
+                    messages.append(
+                        LlmMessage.text(
+                            "user",
+                            retry_policy.build_retry_instruction(
+                                inspection,
+                                executed_tool_steps=executed_tool_steps,
+                            ),
+                        )
+                    )
                     continue
+
+                if inspection.is_malformed_draft:
+                    malformed_draft_exhausted = True
+                    final_answer_text = ""
+                    break
+
                 gate_verdict = await self._pipeline.run_pre_exit_gates(step_text, mode, ctx)
                 if isinstance(gate_verdict, ExitForceContinue) and exit_nudge_count < self._cfg.max_exit_nudges:
                     exit_nudge_count += 1
@@ -492,11 +536,15 @@ class AgentLoopEngine:
                     messages.append(LlmMessage.text("user", gate_verdict.nudge_message))
                     continue
                 final_answer_text = gate_verdict.final_text if hasattr(gate_verdict, "final_text") else step_text
+                if self._cfg.surface_guard is not None:
+                    final_answer_text = self._cfg.surface_guard.clean(final_answer_text, mode=mode.name)
                 if step_text and final_answer_text != step_text:
                     yield next_frame("content_reset", {"reason": "exit_gate_rewrite"})
                     if final_answer_text:
                         yield next_frame("content_delta", {"delta": final_answer_text})
                 break
+
+            executed_tool_steps += len(step_tool_calls)
 
             if self._cfg.reset_monologue_before_tool_calls and step_text:
                 yield next_frame("content_reset", {"reason": "tool_call_monologue"})
@@ -969,22 +1017,64 @@ class AgentLoopEngine:
         else:
             finish_reason = "max_steps"
 
-        # 5. 达到最大步数或熔断中止但未形成总结时，触发无工具安全收口
-        if not final_answer_text and finish_reason in ("max_steps", "circuit_breaker"):
+        # 5. 达到最大步数、熔断中止或内部草稿纠偏耗尽仍未形成总结时，触发无工具安全收口与结构化兜底
+        if not final_answer_text and (
+            finish_reason in ("max_steps", "circuit_breaker")
+            or malformed_draft_exhausted
+            or empty_retry_count > 0
+        ):
+            retry_policy = self._cfg.output_retry_policy
+            surface_guard = self._cfg.surface_guard or OutputSurfaceGuard()
+            fallback_builder = self._cfg.fallback_builder or StructuredFallbackBuilder(surface_guard=surface_guard)
             notes = ctx.working_memory.render_pinned_notes()
-            summary_prompt = "推理步骤已达上限，请严格基于已取得的客观结果直接给出完整、清晰的最终总结。"
-            if notes:
-                summary_prompt = f"{summary_prompt}\n\n{notes}"
-            resp = await chat_client.complete(
-                messages + [LlmMessage.text("user", summary_prompt)],
-                tools=(),
-                options=ChatOptions(enable_thinking=False),
+            tripped = list(ctx.working_memory.tripped_scopes.keys())
+            failure_reasons = [f"{k}：{v}" for k, v in ctx.working_memory.tripped_scopes.items()]
+            chart_ids = list(ctx.extras.get("emitted_chart_ids") or ())
+            summary_prompt = fallback_builder.build_synthesis_prompt(
+                user_message=turn.message,
+                mode=mode.name,
+                stop_reason=(finish_reason if finish_reason in ("max_steps", "circuit_breaker") else "empty_reply"),
+                checked_scopes=tripped,
+                failure_reasons=failure_reasons,
+                chart_ids=chart_ids,
+                extra_hard_rules=[notes] if notes else (),
             )
-            total_prompt += resp.usage.prompt_tokens
-            total_completion += resp.usage.completion_tokens
-            total_cached += resp.usage.cached_tokens
-            gate_out = await self._pipeline.run_pre_exit_gates(resp.content, mode, ctx)
-            final_text = gate_out.final_text if hasattr(gate_out, "final_text") else resp.content
+            synth_raw = ""
+            try:
+                resp = await chat_client.complete(
+                    messages + [LlmMessage.text("user", summary_prompt)],
+                    tools=(),
+                    options=ChatOptions(enable_thinking=False),
+                )
+                total_prompt += resp.usage.prompt_tokens
+                total_completion += resp.usage.completion_tokens
+                total_cached += resp.usage.cached_tokens
+                synth_raw = resp.content
+            except Exception:
+                synth_raw = ""
+
+            synth_inspect = retry_policy.inspect_draft(synth_raw)
+            if synth_inspect.is_empty or synth_inspect.is_malformed_draft:
+                final_text = fallback_builder.build_fallback_text(
+                    user_message=turn.message,
+                    mode=mode.name,
+                    checked_scopes=tripped,
+                    failure_reasons=failure_reasons,
+                    chart_ids=chart_ids,
+                )
+            else:
+                gate_out = await self._pipeline.run_pre_exit_gates(synth_raw, mode, ctx)
+                cand_text = gate_out.final_text if hasattr(gate_out, "final_text") else synth_raw
+                final_text = surface_guard.clean(cand_text, mode=mode.name)
+                cand_inspect = retry_policy.inspect_draft(final_text)
+                if cand_inspect.is_empty or cand_inspect.is_malformed_draft:
+                    final_text = fallback_builder.build_fallback_text(
+                        user_message=turn.message,
+                        mode=mode.name,
+                        checked_scopes=tripped,
+                        failure_reasons=failure_reasons,
+                        chart_ids=chart_ids,
+                    )
             if final_text:
                 yield next_frame("content_delta", {"delta": final_text})
 
