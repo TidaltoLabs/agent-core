@@ -13,9 +13,15 @@ from typing import Any
 from tidaltolabs.agent_llm import ChatOptions, DecisionQuestion, LlmContentBlock, LlmMessage
 
 from tidaltolabs.agent_core.compaction import ContextGovernance
-from tidaltolabs.agent_core.context import AgentContext
-from tidaltolabs.agent_core.policy import ModeSpec
-from tidaltolabs.agent_core.tools import ToolRegistry, ToolSpec
+from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult
+from tidaltolabs.agent_core.hooks import (
+    DecisionPipeline,
+    ToolPauseHitl,
+    ToolShortCircuitErr,
+    ToolShortCircuitOk,
+)
+from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
+from tidaltolabs.agent_core.tools import ToolRegistry, ToolSpec, local_tool
 
 SubagentEventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -63,9 +69,11 @@ class SubagentRunner:
         *,
         registry: ToolRegistry,
         compaction: ContextGovernance | None = None,
+        pipeline: DecisionPipeline | None = None,
     ) -> None:
         self._registry = registry
         self._compaction = compaction or ContextGovernance()
+        self._pipeline = pipeline
 
     async def _select_tools(
         self,
@@ -249,7 +257,7 @@ class SubagentRunner:
             )
             messages.append(LlmMessage(role="assistant", blocks=tc_blocks))
 
-            for tc in resp.tool_calls:
+            for tc_idx, tc in enumerate(resp.tool_calls, start=1):
                 if is_cancelled is not None and await is_cancelled():
                     return SubagentResult(
                         ok=False,
@@ -262,7 +270,7 @@ class SubagentRunner:
                         cancelled=True,
                     )
 
-                step_id = f"{subagent_id}_s{step_idx}"
+                step_id = f"{subagent_id}_s{step_idx}_{tc_idx}"
                 if event_callback is not None:
                     await event_callback(
                         "subagent_step",
@@ -275,16 +283,46 @@ class SubagentRunner:
                             "title": f"执行 {tc.name}",
                         },
                     )
-                res = await self._registry.dispatch(
-                    tc.name,
-                    tc.arguments,
-                    mode,
-                    child_ctx,
-                    excluded_names=spec.delegate_tool_names,
-                )
-                obs = self._compaction.compact_tool_output(
-                    res.text if res.ok else (res.error_message or f"error:{res.error_code}")
-                )
+                tool_spec = self._registry.get(tc.name)
+                call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=tc.arguments)
+                eff_args = tc.arguments
+                res: ToolResult | None = None
+                obs = ""
+                if self._pipeline is not None:
+                    before_v = await self._pipeline.run_before_tool(call_req, tool_spec, mode, child_ctx)
+                    if isinstance(before_v, ToolPauseHitl):
+                        res = ToolResult(
+                            ok=False,
+                            error_code="SUBAGENT_HITL_BLOCKED",
+                            error_message="子代理内部禁止触发交互阻断审批",
+                        )
+                    elif isinstance(before_v, ToolShortCircuitOk):
+                        res = ToolResult(ok=True, text=before_v.observation)
+                    elif isinstance(before_v, ToolShortCircuitErr):
+                        res = ToolResult(ok=False, error_code=before_v.error_code, error_message=before_v.hint)
+                    elif before_v.override_args is not None:
+                        eff_args = before_v.override_args
+
+                if res is None:
+                    res = await self._registry.dispatch(
+                        tc.name,
+                        eff_args,
+                        mode,
+                        child_ctx,
+                        excluded_names=spec.delegate_tool_names,
+                    )
+                if self._pipeline is not None:
+                    after_v = await self._pipeline.run_after_tool(
+                        ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=res.scope_key),
+                        res,
+                        tool_spec,
+                        mode,
+                        child_ctx,
+                    )
+                    raw_obs = after_v.observation_text if res.ok else (res.error_message or after_v.observation_text)
+                else:
+                    raw_obs = res.text if res.ok else (res.error_message or f"error:{res.error_code}")
+                obs = self._compaction.compact_tool_output(raw_obs or f"error:{res.error_code}")
                 if event_callback is not None:
                     await event_callback(
                         "subagent_step",
@@ -330,3 +368,121 @@ class SubagentRunner:
             latency_ms=int((time.monotonic() - started) * 1000),
             usage=usage_totals,
         )
+
+
+SubtaskCustomHandler = Callable[[str, str, dict[str, Any], ModeSpec, AgentContext], Awaitable[SubagentResult]]
+
+
+class PolymorphicSubtaskDispatcher:
+    """多态子任务调度器：按 `subagent_type` 路由到专用 `SubagentSpec` 模板或自定义异步处理函数。"""
+
+    def __init__(self, runner: SubagentRunner) -> None:
+        self._runner = runner
+        self._specs: dict[str, SubagentSpec] = {}
+        self._handlers: dict[str, SubtaskCustomHandler] = {}
+
+    def register_spec(self, subagent_type: str, spec: SubagentSpec) -> None:
+        """注册指定类型的预设子代理模板。"""
+        self._specs[subagent_type] = spec
+
+    def register_handler(self, subagent_type: str, handler: SubtaskCustomHandler) -> None:
+        """注册指定类型的自定义子任务执行器（可绕开通用 ReAct 子代理循环）。"""
+        self._handlers[subagent_type] = handler
+
+    async def dispatch(
+        self,
+        *,
+        subagent_type: str,
+        title: str,
+        goal: str,
+        mode: ModeSpec,
+        ctx: AgentContext,
+        payload: dict[str, Any] | None = None,
+        parent_step_id: str = "",
+        event_callback: SubagentEventCallback | None = None,
+    ) -> SubagentResult:
+        if subagent_type in self._handlers:
+            return await self._handlers[subagent_type](title, goal, dict(payload or {}), mode, ctx)
+        tpl = self._specs.get(subagent_type)
+        spec = (
+            SubagentSpec(
+                title=title or tpl.title,
+                goal=goal,
+                system_prompt=tpl.system_prompt,
+                max_steps=tpl.max_steps,
+                pack_descriptions=tpl.pack_descriptions,
+                core_packs=tpl.core_packs,
+                delegate_tool_names=tpl.delegate_tool_names,
+                enable_thinking=tpl.enable_thinking,
+                timeout_sec=tpl.timeout_sec,
+                enable_decision_quality_guard=tpl.enable_decision_quality_guard,
+            )
+            if tpl is not None
+            else SubagentSpec(title=title or subagent_type, goal=goal)
+        )
+        return await self._runner.run(
+            spec,
+            mode,
+            ctx,
+            parent_step_id=parent_step_id,
+            event_callback=event_callback,
+        )
+
+    def build_tool(
+        self,
+        modes: dict[str, ModeSpec],
+        *,
+        name: str = "dispatch_subtask",
+        pack: str = "core",
+    ) -> ToolSpec:
+        """生成面向大模型暴露的多态子任务委派工具。"""
+        dispatcher = self
+
+        @local_tool(
+            name=name,
+            description="按 subagent_type 将复杂专项子任务路由至对应子代理或专职执行器处理。",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "subagent_type": {"type": "string", "description": "子任务类型标识"},
+                    "title": {"type": "string", "description": "子任务简短标题"},
+                    "goal": {"type": "string", "description": "需要子任务完成的明确目标"},
+                    "payload": {"type": "object", "description": "可选附加结构化参数"},
+                },
+                "required": ["subagent_type", "goal"],
+            },
+            risk_level=ToolRiskLevel.READ,
+            pack=pack,
+            stage="子代理调度",
+            title="多态子任务调度",
+        )
+        async def _dispatch_tool(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            st = str(args.get("subagent_type") or "general")
+            title = str(args.get("title") or st)
+            goal = str(args.get("goal") or "")
+            raw_pl = args.get("payload")
+            pl = dict(raw_pl) if isinstance(raw_pl, dict) else {}
+            mode_spec = modes[ctx.mode]
+            res = await dispatcher.dispatch(
+                subagent_type=st,
+                title=title,
+                goal=goal,
+                mode=mode_spec,
+                ctx=ctx,
+                payload=pl,
+                parent_step_id=ctx.current_step_id,
+                event_callback=ctx.emit_event,
+            )
+            return ToolResult(
+                ok=res.ok,
+                text=res.summary,
+                data={
+                    "subagentType": st,
+                    "steps": res.steps,
+                    "routedPacks": list(res.routed_packs),
+                    "routingMode": res.routing_mode,
+                    "usage": dict(res.usage),
+                },
+            )
+
+        return _dispatch_tool

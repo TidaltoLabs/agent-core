@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.4.0] - 2026-12-11
+
+### 新增与优化
+- 升级依赖 `tidaltolabs-agent-protocol>=0.3.0`，`AgentLoopEngine._make_frame` 改用零往返 `build_sse_frame()`；
+- `AgentLoopEngine` 新增只读幂等工具并发批次调度（隔离拷贝上下文实时汇流 + 按原序后检）、`ThinkingDowngradePolicy` 思考渐进降级、`thinking_delta(done=true, elapsedMs=...)` 收口帧、畸形工具参数容错归一化、空响应轻量重试 `max_empty_retries`、`reset_monologue_before_tool_calls` 与 `circuit_breaker` + `reasonDetail` 熔断透传；
+- `ToolSpec` / `local_tool` 新增 `concurrency_safe` 与 `is_concurrency_safe`；`McpToolAdapter` 补全 `initialize` + `notifications/initialized` 握手（兼容无状态 MCP 端点）与 HTTP 404/410 会话过期自动重握手重放；
+- `IntentGuardHook` 导出 `contains_word_boundary_hint`，并新增 `extra_questions` 与 `conflict_arbitrator` 冲突仲裁回调；
+- `SubagentRunner` 新增 `tc_idx` 唯一 `step_id` 与可选 `pipeline` 前后检闭环，新增并导出 `PolymorphicSubtaskDispatcher`。
+
 ## [0.3.0] - 2026-12-11
 
 ### 新增与优化

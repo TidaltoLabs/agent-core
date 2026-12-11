@@ -7,14 +7,14 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, TokenUsage, ToolCall
-from tidaltolabs.agent_protocol import SseEventFrame, format_sse_frame, parse_sse_frame
+from tidaltolabs.agent_protocol import SseEventFrame, build_sse_frame
 
-from tidaltolabs.agent_core.compaction import ContextGovernance
-from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, TurnInput
+from tidaltolabs.agent_core.compaction import ContextGovernance, estimate_messages_tokens
+from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult, TurnInput
 from tidaltolabs.agent_core.hooks import (
     DecisionPipeline,
     ExitForceContinue,
@@ -32,13 +32,64 @@ from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.tools import ToolRegistry
 
 
+def _make_queue_sink(
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None],
+) -> Callable[[str, dict[str, Any]], Awaitable[None]]:
+    """构造绑定独立异步队列的事件推送回调。"""
+
+    async def _sink(ev_name: str, ev_payload: dict[str, Any]) -> None:
+        await queue.put((ev_name, ev_payload))
+
+    return _sink
+
+
+@dataclass(frozen=True)
+class ThinkingDowngradePolicy:
+    """推理过程渐进降级策略（按步数阈值或上下文占比动态关闭 Thinking）。"""
+
+    downgrade_after_step: int | None = None
+    downgrade_on_context_ratio: float | None = None
+    max_context_tokens: int = 32000
+
+    def should_enable_thinking(self, *, base_enable: bool, step: int, estimated_tokens: int) -> bool:
+        if not base_enable:
+            return False
+        if self.downgrade_after_step is not None and step > self.downgrade_after_step:
+            return False
+        if (
+            self.downgrade_on_context_ratio is not None
+            and self.max_context_tokens > 0
+            and (estimated_tokens / self.max_context_tokens) >= self.downgrade_on_context_ratio
+        ):
+            return False
+        return True
+
+
+def _normalize_tool_args(raw_args: Any) -> dict[str, Any]:
+    """将畸形或字符串形式的工具参数统一归一化为 dict。"""
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return {}
+    return {}
+
+
 @dataclass(frozen=True)
 class LoopConfig:
     """主循环执行配置。"""
 
     budget_nudge_remaining_steps: int = 2
+    budget_nudge_steps: tuple[int, ...] = ()
     max_exit_nudges: int = 1
+    max_empty_retries: int = 1
     enable_thinking: bool = True
+    thinking_policy: ThinkingDowngradePolicy | None = None
+    reset_monologue_before_tool_calls: bool = False
 
 
 class AgentLoopEngine:
@@ -59,10 +110,7 @@ class AgentLoopEngine:
 
     @staticmethod
     def _make_frame(seq: int, event_name: str, payload: dict[str, Any]) -> SseEventFrame:
-        data = dict(payload)
-        data["seq"] = seq
-        raw = format_sse_frame(event_name, data)
-        return parse_sse_frame(raw)
+        return build_sse_frame(seq, event_name, payload)
 
     async def stream_turn(
         self,
@@ -171,8 +219,13 @@ class AgentLoopEngine:
         total_cached = 0
         max_steps = max(1, mode.default_max_steps)
         exit_nudge_count = 0
+        empty_retry_count = 0
         finish_reason = "stop"
+        abort_reason_detail: str | None = None
         final_answer_text = ""
+        nudge_thresholds = set(self._cfg.budget_nudge_steps)
+        if self._cfg.budget_nudge_remaining_steps > 0:
+            nudge_thresholds.add(self._cfg.budget_nudge_remaining_steps)
 
         def _usage_dict() -> dict[str, int]:
             return {
@@ -194,7 +247,7 @@ class AgentLoopEngine:
             messages, _ = self._compaction.enforce_overflow_guard(messages)
 
             remaining = max_steps - step + 1
-            if remaining == self._cfg.budget_nudge_remaining_steps and step > 1:
+            if remaining in nudge_thresholds and step > 1:
                 notes = ctx.working_memory.render_pinned_notes()
                 nudge = f"[系统预算提示] 仅剩约 {remaining} 步预算，请尽快收敛结论。"
                 if notes:
@@ -206,19 +259,35 @@ class AgentLoopEngine:
             step_tool_calls: tuple[ToolCall, ...] = ()
             step_usage = TokenUsage()
             cancelled_mid_stream = False
+            think_started_at: float | None = None
+            think_done_emitted = False
+
+            eff_enable_thinking = self._cfg.enable_thinking
+            if self._cfg.thinking_policy is not None:
+                eff_enable_thinking = self._cfg.thinking_policy.should_enable_thinking(
+                    base_enable=self._cfg.enable_thinking,
+                    step=step,
+                    estimated_tokens=estimate_messages_tokens(messages),
+                )
 
             async for chunk in chat_client.stream(
                 messages,
                 tools=openai_tools,
-                options=ChatOptions(enable_thinking=self._cfg.enable_thinking),
+                options=ChatOptions(enable_thinking=eff_enable_thinking),
             ):
                 if await _cancelled():
                     cancelled_mid_stream = True
                     break
                 if chunk.kind == "thinking_delta" and chunk.delta:
+                    if think_started_at is None:
+                        think_started_at = time.monotonic()
                     step_think_parts.append(chunk.delta)
                     yield next_frame("thinking_delta", {"delta": chunk.delta})
                 elif chunk.kind == "content_delta" and chunk.delta:
+                    if step_think_parts and not think_done_emitted:
+                        elapsed_ms = int((time.monotonic() - (think_started_at or time.monotonic())) * 1000)
+                        yield next_frame("thinking_delta", {"delta": "", "done": True, "elapsedMs": elapsed_ms})
+                        think_done_emitted = True
                     step_text_parts.append(chunk.delta)
                     yield next_frame("content_delta", {"delta": chunk.delta})
                 elif chunk.kind == "done":
@@ -234,10 +303,18 @@ class AgentLoopEngine:
                 finish_reason = "cancelled"
                 break
 
+            if step_think_parts and not think_done_emitted:
+                elapsed_ms = int((time.monotonic() - (think_started_at or time.monotonic())) * 1000)
+                yield next_frame("thinking_delta", {"delta": "", "done": True, "elapsedMs": elapsed_ms})
+
             step_text = "".join(step_text_parts)
             step_think = "".join(step_think_parts)
 
             if not step_tool_calls:
+                if not step_text.strip() and empty_retry_count < self._cfg.max_empty_retries and step < max_steps:
+                    empty_retry_count += 1
+                    messages.append(LlmMessage.text("user", "请给出明确结论或调用可用工具获取证据。"))
+                    continue
                 gate_verdict = await self._pipeline.run_pre_exit_gates(step_text, mode, ctx)
                 if isinstance(gate_verdict, ExitForceContinue) and exit_nudge_count < self._cfg.max_exit_nudges:
                     exit_nudge_count += 1
@@ -253,96 +330,196 @@ class AgentLoopEngine:
                         yield next_frame("content_delta", {"delta": final_answer_text})
                 break
 
-            # 记录 assistant 工具调用消息
+            if self._cfg.reset_monologue_before_tool_calls and step_text:
+                yield next_frame("content_reset", {"reason": "tool_call_monologue"})
+
+            # 记录 assistant 工具调用消息（归一化畸形工具参数为 dict）
+            norm_calls: list[tuple[ToolCall, dict[str, Any]]] = [
+                (tc, _normalize_tool_args(tc.arguments)) for tc in step_tool_calls
+            ]
             asst_blocks: list[LlmContentBlock] = []
             if step_think:
                 asst_blocks.append(LlmContentBlock(type="thinking", thinking=step_think))
             if step_text:
                 asst_blocks.append(LlmContentBlock(type="text", text=step_text))
-            for tc in step_tool_calls:
+            for tc, norm_args in norm_calls:
                 asst_blocks.append(
-                    LlmContentBlock(type="tool_call", call_id=tc.id, name=tc.name, arguments=tc.arguments)
+                    LlmContentBlock(type="tool_call", call_id=tc.id, name=tc.name, arguments=norm_args)
                 )
             messages.append(LlmMessage(role="assistant", blocks=tuple(asst_blocks)))
 
+            # 将连续且无重复签名的 concurrency_safe 工具聚合成并发批次；写工具/重复签名保持严格串行
+            batches: list[tuple[bool, list[tuple[ToolCall, dict[str, Any], Any]]]] = []
+            cur_sigs: set[tuple[str, str]] = set()
+            for tc, norm_args in norm_calls:
+                spec = self._registry.get(tc.name)
+                safe = bool(spec is not None and spec.is_concurrency_safe)
+                sig = (tc.name, json.dumps(norm_args, ensure_ascii=False, sort_keys=True, default=str))
+                if safe and batches and batches[-1][0] and sig not in cur_sigs:
+                    batches[-1][1].append((tc, norm_args, spec))
+                    cur_sigs.add(sig)
+                elif safe:
+                    batches.append((True, [(tc, norm_args, spec)]))
+                    cur_sigs = {sig}
+                else:
+                    batches.append((False, [(tc, norm_args, spec)]))
+                    cur_sigs = set()
+
             abort_triggered = False
-            for tc in step_tool_calls:
+            for is_concurrent_batch, items in batches:
                 if await _cancelled():
                     abort_triggered = True
                     finish_reason = "cancelled"
                     break
-                step_id = f"step_{step}_{tc.id or uuid.uuid4().hex[:6]}"
-                spec = self._registry.get(tc.name)
-                yield next_frame(
-                    "step_start",
-                    {
-                        "stepId": step_id,
-                        "toolName": tc.name,
-                        "title": (spec.title or spec.name) if spec else tc.name,
-                        "stage": spec.stage if spec else "",
-                    },
-                )
 
-                call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=tc.arguments)
-                t0 = time.monotonic()
-                before_verdict = await self._pipeline.run_before_tool(call_req, spec, mode, ctx)
-
-                if isinstance(before_verdict, ToolPauseHitl):
+                if not is_concurrent_batch or len(items) < 2:
+                    tc, norm_args, spec = items[0]
+                    step_id = f"step_{step}_{tc.id or uuid.uuid4().hex[:6]}"
                     yield next_frame(
-                        "step_end",
+                        "step_start",
                         {
                             "stepId": step_id,
-                            "status": "blocked",
-                            "latencyMs": int((time.monotonic() - t0) * 1000),
-                            "summary": "等待用户交互确认",
+                            "toolName": tc.name,
+                            "title": (spec.title or spec.name) if spec else tc.name,
+                            "stage": spec.stage if spec else "",
                         },
                     )
-                    yield next_frame(
-                        "hitl_request",
-                        before_verdict.request.model_dump(by_alias=True, exclude_none=True),
-                    )
-                    yield next_frame(
-                        "done",
-                        {
-                            "finishReason": "hitl_paused",
-                            "usage": {
-                                "promptTokens": total_prompt,
-                                "completionTokens": total_completion,
-                                "totalTokens": total_prompt + total_completion,
-                                "cachedTokens": total_cached,
+
+                    call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=norm_args)
+                    t0 = time.monotonic()
+                    before_verdict = await self._pipeline.run_before_tool(call_req, spec, mode, ctx)
+
+                    if isinstance(before_verdict, ToolPauseHitl):
+                        yield next_frame(
+                            "step_end",
+                            {
+                                "stepId": step_id,
+                                "status": "blocked",
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "summary": "等待用户交互确认",
                             },
-                        },
-                    )
-                    return
+                        )
+                        yield next_frame(
+                            "hitl_request",
+                            before_verdict.request.model_dump(by_alias=True, exclude_none=True),
+                        )
+                        yield next_frame(
+                            "done",
+                            {
+                                "finishReason": "hitl_paused",
+                                "usage": _usage_dict(),
+                            },
+                        )
+                        return
 
-                if isinstance(before_verdict, ToolShortCircuitOk):
-                    obs_text = before_verdict.observation
+                    if isinstance(before_verdict, ToolShortCircuitOk):
+                        obs_text = before_verdict.observation
+                        yield next_frame(
+                            "step_end",
+                            {
+                                "stepId": step_id,
+                                "status": "cached",
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "summary": "命中本轮工作记忆缓存",
+                            },
+                        )
+                        blocks = (
+                            LlmContentBlock(type="tool_result", call_id=tc.id, name=tc.name, content=obs_text),
+                        )
+                        messages.append(LlmMessage(role="tool", blocks=blocks))
+                        continue
+
+                    if isinstance(before_verdict, ToolShortCircuitErr):
+                        obs_text = before_verdict.hint
+                        yield next_frame(
+                            "step_end",
+                            {
+                                "stepId": step_id,
+                                "status": "blocked",
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "errorCode": before_verdict.error_code,
+                            },
+                        )
+                        messages.append(
+                            LlmMessage(
+                                role="tool",
+                                blocks=(
+                                    LlmContentBlock(
+                                        type="tool_result",
+                                        call_id=tc.id,
+                                        name=tc.name,
+                                        content=obs_text,
+                                        is_error=True,
+                                    ),
+                                ),
+                            )
+                        )
+                        continue
+
+                    eff_args = before_verdict.override_args if before_verdict.override_args is not None else norm_args
+                    event_queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+                    async def _sink(
+                        ev_name: str,
+                        ev_payload: dict[str, Any],
+                        _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = event_queue,
+                    ) -> None:
+                        await _q.put((ev_name, ev_payload))
+
+                    prev_step_id = ctx.current_step_id
+                    prev_sink = ctx.event_sink
+                    ctx.current_step_id = step_id
+                    ctx.event_sink = _sink
+
+                    async def _run_dispatch(
+                        _name: str = tc.name,
+                        _args: dict[str, Any] = eff_args,
+                        _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = event_queue,
+                    ) -> Any:
+                        try:
+                            return await self._registry.dispatch(_name, _args, mode, ctx)
+                        finally:
+                            await _q.put(None)
+
+                    dispatch_task = asyncio.create_task(_run_dispatch())
+                    try:
+                        while True:
+                            item = await event_queue.get()
+                            if item is None:
+                                break
+                            ev_name, ev_data = item
+                            yield next_frame(ev_name, ev_data)
+                        exec_res = await dispatch_task
+                    finally:
+                        ctx.current_step_id = prev_step_id
+                        ctx.event_sink = prev_sink
+
+                    after_outcome = await self._pipeline.run_after_tool(
+                        ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=exec_res.scope_key),
+                        exec_res,
+                        spec,
+                        mode,
+                        ctx,
+                    )
+
+                    for extra_ev in after_outcome.extra_events:
+                        ev_type = str(extra_ev.get("event") or "chart")
+                        ev_payload = dict(extra_ev.get("data") or extra_ev)
+                        if ev_type == "chart" and ev_payload.get("chartId"):
+                            ctx.extras.setdefault("emitted_chart_ids", set()).add(str(ev_payload["chartId"]))
+                        yield next_frame(ev_type, ev_payload)
+
                     yield next_frame(
                         "step_end",
                         {
                             "stepId": step_id,
-                            "status": "cached",
+                            "status": "ok" if exec_res.ok else "error",
                             "latencyMs": int((time.monotonic() - t0) * 1000),
-                            "summary": "命中本轮工作记忆缓存",
+                            "errorCode": None if exec_res.ok else exec_res.error_code,
                         },
                     )
-                    blocks = (
-                        LlmContentBlock(type="tool_result", call_id=tc.id, name=tc.name, content=obs_text),
-                    )
-                    messages.append(LlmMessage(role="tool", blocks=blocks))
-                    continue
 
-                if isinstance(before_verdict, ToolShortCircuitErr):
-                    obs_text = before_verdict.hint
-                    yield next_frame(
-                        "step_end",
-                        {
-                            "stepId": step_id,
-                            "status": "blocked",
-                            "latencyMs": int((time.monotonic() - t0) * 1000),
-                            "errorCode": before_verdict.error_code,
-                        },
-                    )
+                    compact_obs = self._compaction.compact_tool_output(after_outcome.observation_text)
                     messages.append(
                         LlmMessage(
                             role="tool",
@@ -351,95 +528,208 @@ class AgentLoopEngine:
                                     type="tool_result",
                                     call_id=tc.id,
                                     name=tc.name,
-                                    content=obs_text,
-                                    is_error=True,
+                                    content=compact_obs,
+                                    is_error=not exec_res.ok,
                                 ),
                             ),
                         )
                     )
+                    if after_outcome.abort_loop:
+                        abort_triggered = True
+                        if after_outcome.abort_reason:
+                            finish_reason = "circuit_breaker"
+                            abort_reason_detail = after_outcome.abort_reason
+                        else:
+                            finish_reason = "max_steps"
+                        break
                     continue
 
-                eff_args = before_verdict.override_args if before_verdict.override_args is not None else tc.arguments
-                event_queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+                # >=2 并发只读工具安全批次：串行前检 -> 隔离拷贝上下文并发 dispatch -> 按原序后检与发帧
+                batch_entries: list[dict[str, Any]] = []
+                for tc, norm_args, spec in items:
+                    step_id = f"step_{step}_{tc.id or uuid.uuid4().hex[:6]}"
+                    yield next_frame(
+                        "step_start",
+                        {
+                            "stepId": step_id,
+                            "toolName": tc.name,
+                            "title": (spec.title or spec.name) if spec else tc.name,
+                            "stage": spec.stage if spec else "",
+                        },
+                    )
+                    t0 = time.monotonic()
+                    call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=norm_args)
+                    before_verdict = await self._pipeline.run_before_tool(call_req, spec, mode, ctx)
+                    if isinstance(before_verdict, ToolPauseHitl):
+                        yield next_frame(
+                            "step_end",
+                            {
+                                "stepId": step_id,
+                                "status": "blocked",
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "summary": "等待用户交互确认",
+                            },
+                        )
+                        yield next_frame(
+                            "hitl_request",
+                            before_verdict.request.model_dump(by_alias=True, exclude_none=True),
+                        )
+                        yield next_frame("done", {"finishReason": "hitl_paused", "usage": _usage_dict()})
+                        return
+                    batch_entries.append(
+                        {
+                            "tc": tc,
+                            "norm_args": norm_args,
+                            "spec": spec,
+                            "step_id": step_id,
+                            "t0": t0,
+                            "verdict": before_verdict,
+                        }
+                    )
 
-                async def _sink(
-                    ev_name: str,
-                    ev_payload: dict[str, Any],
-                    _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = event_queue,
+                shared_queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+                runnable_indices: list[int] = [
+                    idx
+                    for idx, ent in enumerate(batch_entries)
+                    if not isinstance(ent["verdict"], (ToolShortCircuitOk, ToolShortCircuitErr))
+                ]
+                pending_completions = len(runnable_indices)
+                concurrent_results: dict[int, ToolResult] = {}
+
+                async def _exec_one(
+                    idx: int,
+                    ent: dict[str, Any],
+                    _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = shared_queue,
+                    _out: dict[int, ToolResult] = concurrent_results,
                 ) -> None:
-                    await _q.put((ev_name, ev_payload))
+                    tc_obj = ent["tc"]
+                    bv = ent["verdict"]
+                    eff = bv.override_args if bv.override_args is not None else ent["norm_args"]
 
-                prev_step_id = ctx.current_step_id
-                prev_sink = ctx.event_sink
-                ctx.current_step_id = step_id
-                ctx.event_sink = _sink
-
-                async def _run_dispatch(
-                    _name: str = tc.name,
-                    _args: dict[str, Any] = eff_args,
-                    _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = event_queue,
-                ) -> Any:
+                    iso_ctx = replace(ctx, current_step_id=ent["step_id"], event_sink=_make_queue_sink(_q))
                     try:
-                        return await self._registry.dispatch(_name, _args, mode, ctx)
+                        res = await self._registry.dispatch(tc_obj.name, eff, mode, iso_ctx)
+                        _out[idx] = res
                     finally:
                         await _q.put(None)
 
-                dispatch_task = asyncio.create_task(_run_dispatch())
-                try:
-                    while True:
-                        item = await event_queue.get()
-                        if item is None:
-                            break
-                        ev_name, ev_data = item
-                        yield next_frame(ev_name, ev_data)
-                    exec_res = await dispatch_task
-                finally:
-                    ctx.current_step_id = prev_step_id
-                    ctx.event_sink = prev_sink
+                tasks = [asyncio.create_task(_exec_one(idx, batch_entries[idx])) for idx in runnable_indices]
+                while pending_completions > 0:
+                    item = await shared_queue.get()
+                    if item is None:
+                        pending_completions -= 1
+                        continue
+                    yield next_frame(item[0], item[1])
+                if tasks:
+                    await asyncio.gather(*tasks)
 
-                after_outcome = await self._pipeline.run_after_tool(
-                    ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=exec_res.scope_key),
-                    exec_res,
-                    spec,
-                    mode,
-                    ctx,
-                )
+                for idx, ent in enumerate(batch_entries):
+                    tc = ent["tc"]
+                    norm_args = ent["norm_args"]
+                    spec = ent["spec"]
+                    step_id = ent["step_id"]
+                    t0 = ent["t0"]
+                    bv = ent["verdict"]
 
-                for extra_ev in after_outcome.extra_events:
-                    ev_type = str(extra_ev.get("event") or "chart")
-                    ev_payload = dict(extra_ev.get("data") or extra_ev)
-                    if ev_type == "chart" and ev_payload.get("chartId"):
-                        ctx.extras.setdefault("emitted_chart_ids", set()).add(str(ev_payload["chartId"]))
-                    yield next_frame(ev_type, ev_payload)
+                    if isinstance(bv, ToolShortCircuitOk):
+                        yield next_frame(
+                            "step_end",
+                            {
+                                "stepId": step_id,
+                                "status": "cached",
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "summary": "命中本轮工作记忆缓存",
+                            },
+                        )
+                        messages.append(
+                            LlmMessage(
+                                role="tool",
+                                blocks=(
+                                    LlmContentBlock(
+                                        type="tool_result",
+                                        call_id=tc.id,
+                                        name=tc.name,
+                                        content=bv.observation,
+                                    ),
+                                ),
+                            )
+                        )
+                        continue
+                    if isinstance(bv, ToolShortCircuitErr):
+                        yield next_frame(
+                            "step_end",
+                            {
+                                "stepId": step_id,
+                                "status": "blocked",
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "errorCode": bv.error_code,
+                            },
+                        )
+                        messages.append(
+                            LlmMessage(
+                                role="tool",
+                                blocks=(
+                                    LlmContentBlock(
+                                        type="tool_result",
+                                        call_id=tc.id,
+                                        name=tc.name,
+                                        content=bv.hint,
+                                        is_error=True,
+                                    ),
+                                ),
+                            )
+                        )
+                        continue
 
-                yield next_frame(
-                    "step_end",
-                    {
-                        "stepId": step_id,
-                        "status": "ok" if exec_res.ok else "error",
-                        "latencyMs": int((time.monotonic() - t0) * 1000),
-                        "errorCode": None if exec_res.ok else exec_res.error_code,
-                    },
-                )
-
-                compact_obs = self._compaction.compact_tool_output(after_outcome.observation_text)
-                messages.append(
-                    LlmMessage(
-                        role="tool",
-                        blocks=(
-                            LlmContentBlock(
-                                type="tool_result",
-                                call_id=tc.id,
-                                name=tc.name,
-                                content=compact_obs,
-                                is_error=not exec_res.ok,
-                            ),
-                        ),
+                    eff_args = bv.override_args if bv.override_args is not None else norm_args
+                    exec_res = concurrent_results[idx]
+                    after_outcome = await self._pipeline.run_after_tool(
+                        ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=exec_res.scope_key),
+                        exec_res,
+                        spec,
+                        mode,
+                        ctx,
                     )
-                )
-                if after_outcome.abort_loop:
-                    abort_triggered = True
-                    finish_reason = "max_steps"
+                    for extra_ev in after_outcome.extra_events:
+                        ev_type = str(extra_ev.get("event") or "chart")
+                        ev_payload = dict(extra_ev.get("data") or extra_ev)
+                        if ev_type == "chart" and ev_payload.get("chartId"):
+                            ctx.extras.setdefault("emitted_chart_ids", set()).add(str(ev_payload["chartId"]))
+                        yield next_frame(ev_type, ev_payload)
+                    yield next_frame(
+                        "step_end",
+                        {
+                            "stepId": step_id,
+                            "status": "ok" if exec_res.ok else "error",
+                            "latencyMs": int((time.monotonic() - t0) * 1000),
+                            "errorCode": None if exec_res.ok else exec_res.error_code,
+                        },
+                    )
+                    compact_obs = self._compaction.compact_tool_output(after_outcome.observation_text)
+                    messages.append(
+                        LlmMessage(
+                            role="tool",
+                            blocks=(
+                                LlmContentBlock(
+                                    type="tool_result",
+                                    call_id=tc.id,
+                                    name=tc.name,
+                                    content=compact_obs,
+                                    is_error=not exec_res.ok,
+                                ),
+                            ),
+                        )
+                    )
+                    if after_outcome.abort_loop:
+                        abort_triggered = True
+                        if after_outcome.abort_reason:
+                            finish_reason = "circuit_breaker"
+                            abort_reason_detail = after_outcome.abort_reason
+                        else:
+                            finish_reason = "max_steps"
+                        break
+
+                if abort_triggered:
                     break
 
             if abort_triggered:
@@ -448,7 +738,7 @@ class AgentLoopEngine:
             finish_reason = "max_steps"
 
         # 5. 达到最大步数或熔断中止但未形成总结时，触发无工具安全收口
-        if not final_answer_text and finish_reason == "max_steps":
+        if not final_answer_text and finish_reason in ("max_steps", "circuit_breaker"):
             notes = ctx.working_memory.render_pinned_notes()
             summary_prompt = "推理步骤已达上限，请严格基于已取得的客观结果直接给出完整、清晰的最终总结。"
             if notes:
@@ -466,11 +756,11 @@ class AgentLoopEngine:
             if final_text:
                 yield next_frame("content_delta", {"delta": final_text})
 
-        yield next_frame(
-            "done",
-            {
-                "finishReason": finish_reason,
-                "usage": _usage_dict(),
-                "telemetry": guard_verdict.enriched_signals,
-            },
-        )
+        done_payload: dict[str, Any] = {
+            "finishReason": finish_reason,
+            "usage": _usage_dict(),
+            "telemetry": guard_verdict.enriched_signals,
+        }
+        if abort_reason_detail:
+            done_payload["reasonDetail"] = abort_reason_detail
+        yield next_frame("done", done_payload)

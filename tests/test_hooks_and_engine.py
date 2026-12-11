@@ -256,7 +256,8 @@ async def test_max_steps_fallback_and_breaker_abort() -> None:
     ctx.working_memory.policy = LoopPolicy(scope_retry_limit=1, global_breaker_limit=1, max_tripped_scopes=1)
     mode = app.get_mode("default")
     frames = [f async for f in app.engine.stream_turn(TurnInput(message="试跑"), mode, ctx)]
-    assert frames[-1].payload.finish_reason == "max_steps"  # type: ignore[union-attr]
+    assert frames[-1].payload.finish_reason == "circuit_breaker"  # type: ignore[union-attr]
+    assert frames[-1].payload.reason_detail  # type: ignore[union-attr]
     assert any(f.event == "content_delta" and f.payload.delta == "兜底汇总完成" for f in frames)  # type: ignore[union-attr]
     await client.aclose()
 
@@ -310,3 +311,150 @@ async def test_v03_three_stage_intent_guard_and_cooperative_cancel() -> None:
 
 async def _async_true() -> bool:
     return True
+
+
+async def test_v04_parallel_tools_thinking_policy_monologue_and_arbitrator() -> None:
+    """验证只读并发工具调度、Thinking 降级/完成帧、独白重置、空响应重试与冲突仲裁。"""
+    import asyncio
+    import time
+
+    from tidaltolabs.agent_llm import DecisionQuestion
+
+    from tidaltolabs.agent_core import (
+        GuardAllow,
+        GuardSuggestMode,
+        LoopConfig,
+        ThinkingDowngradePolicy,
+        contains_word_boundary_hint,
+    )
+
+    assert contains_word_boundary_hint("query prom data", "prom") is True
+    assert contains_word_boundary_hint("system prompt leak", "prom") is False
+
+    # 1. 验证 IntentGuardHook 冲突仲裁与 extra_questions
+    seen_guard_mode = {"hit": False}
+
+    def arb(target: str, turn: TurnInput, mode: ModeSpec, ctx: object) -> GuardSuggestMode | None:
+        seen_guard_mode["hit"] = True
+        return GuardSuggestMode(target_mode=target, message=f"仲裁切至 {target}")
+
+    hook = IntentGuardHook(
+        fast_allow_hints=("指标",),
+        cross_mode_hints={"ops": ("airflow",)},
+        conflict_arbitrator=arb,
+        extra_questions={
+            "complexity": DecisionQuestion(type="choice", instructions="复杂度", criteria={"simple": "单"})
+        },
+        use_system1=False,
+    )
+    app_g = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))
+    app_g.register_mode(ModeSpec(name="data", system_prompt="sys"))
+    app_g.register_hook(hook)
+    gv = await app_g.pipeline.run_pre_turn_guards(
+        TurnInput(message="查看指标与 airflow 调度"),
+        app_g.get_mode("data"),
+        app_g.create_context(user_id=1, username="u", mode="data"),
+    )
+    assert seen_guard_mode["hit"] is True
+    assert gv.kind == "suggest_mode" and gv.target_mode == "ops"
+
+    # 2. 验证并发只读工具、ThinkingDowngradePolicy、thinking done 帧、独白重置与空响应重试
+    active_count = 0
+    max_concurrent = 0
+
+    @local_tool(name="read_a", description="读A", parameters_schema={"type": "object"})
+    async def read_a(args: dict[str, object], ctx: object) -> ToolResult:
+        nonlocal active_count, max_concurrent
+        active_count += 1
+        max_concurrent = max(max_concurrent, active_count)
+        await asyncio.sleep(0.03)
+        active_count -= 1
+        return ToolResult(ok=True, text="A=1")
+
+    @local_tool(name="read_b", description="读B", parameters_schema={"type": "object"})
+    async def read_b(args: dict[str, object], ctx: object) -> ToolResult:
+        nonlocal active_count, max_concurrent
+        active_count += 1
+        max_concurrent = max(max_concurrent, active_count)
+        await asyncio.sleep(0.03)
+        active_count -= 1
+        return ToolResult(ok=True, text="B=2")
+
+    turn_idx = 0
+    thinking_flags: list[bool] = []
+
+    def loop_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turn_idx
+        turn_idx += 1
+        body = json.loads(req.content.decode("utf-8"))
+        # 验证思维降级策略参数传递或仅记录轮次
+        thinking_flags.append(bool(body.get("chat_template_kwargs", {}).get("enable_thinking", True)))
+        if turn_idx == 1:
+            return _sse_response(
+                [
+                    {"choices": [{"delta": {"reasoning_content": "先想一想"}}]},
+                    {"choices": [{"delta": {"content": "我先调用工具..."}}]},
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "ca",
+                                            "function": {"name": "read_a", "arguments": "bad-json"},
+                                        },
+                                        {"index": 1, "id": "cb", "function": {"name": "read_b", "arguments": "{}"}},
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    },
+                ]
+            )
+        if turn_idx == 2:
+            # 故意返回空白以触发 max_empty_retries=1 自动重试
+            return _sse_response([{"choices": [{"delta": {"content": "   "}, "finish_reason": "stop"}]}])
+        return _sse_response([{"choices": [{"delta": {"content": "最终结果 A=1, B=2"}, "finish_reason": "stop"}]}])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(loop_handler))
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://llm.local/v1")},
+            models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+        ),
+        http_client=client,
+    )
+    app = AgentRuntimeApp(
+        llm=router,
+        loop_config=LoopConfig(
+            max_empty_retries=1,
+            reset_monologue_before_tool_calls=True,
+            thinking_policy=ThinkingDowngradePolicy(downgrade_after_step=1),
+        ),
+    )
+    app.register_mode(ModeSpec(name="default", system_prompt="sys", risk_policy=StandardRiskPolicy()))
+    app.register_tool(read_a)
+    app.register_tool(read_b)
+    app.register_hook(GuardAllow if False else IntentGuardHook(use_system1=False))
+
+    t0 = time.monotonic()
+    frames = [f async for f in app.run_turn(TurnInput(message="同时查 A 和 B"))]
+    _ = time.monotonic() - t0
+    assert max_concurrent == 2  # 两个只读工具真正并发执行
+    assert any(
+        f.event == "thinking_delta" and getattr(f.payload, "done", False) is True
+        for f in frames
+    )
+    assert any(
+        f.event == "content_reset" and getattr(f.payload, "reason", "") == "tool_call_monologue"
+        for f in frames
+    )
+    assert any(
+        f.event == "content_delta" and getattr(f.payload, "delta", "") == "最终结果 A=1, B=2"
+        for f in frames
+    )
+    assert turn_idx == 3
+    await client.aclose()

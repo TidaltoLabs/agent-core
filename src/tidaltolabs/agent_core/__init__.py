@@ -21,7 +21,7 @@ from tidaltolabs.agent_core.context import (
     ToolResult,
     TurnInput,
 )
-from tidaltolabs.agent_core.engine import AgentLoopEngine, LoopConfig
+from tidaltolabs.agent_core.engine import AgentLoopEngine, LoopConfig, ThinkingDowngradePolicy
 from tidaltolabs.agent_core.errors import (
     CoreError,
     ModeAccessError,
@@ -57,6 +57,7 @@ from tidaltolabs.agent_core.hooks import (
     ToolShortCircuitOk,
     TurnRouterHook,
     WorkingMemoryToolHook,
+    contains_word_boundary_hint,
 )
 from tidaltolabs.agent_core.memory import (
     CircuitBreakerDecision,
@@ -82,7 +83,12 @@ from tidaltolabs.agent_core.sanitizer import (
     SanitizerRule,
     TextSanitizer,
 )
-from tidaltolabs.agent_core.subagent import SubagentResult, SubagentRunner, SubagentSpec
+from tidaltolabs.agent_core.subagent import (
+    PolymorphicSubtaskDispatcher,
+    SubagentResult,
+    SubagentRunner,
+    SubagentSpec,
+)
 from tidaltolabs.agent_core.tools import (
     HttpApiEndpoint,
     HttpApiToolAdapter,
@@ -94,7 +100,7 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -139,6 +145,7 @@ __all__ = [
     "ModeAccessError",
     "ModeSpec",
     "OutputSanitizerExitGateHook",
+    "PolymorphicSubtaskDispatcher",
     "PreExitGateHook",
     "PreTurnGuardHook",
     "ReadOnlyPolicy",
@@ -156,6 +163,7 @@ __all__ = [
     "SubagentRunner",
     "SubagentSpec",
     "TextSanitizer",
+    "ThinkingDowngradePolicy",
     "ToolAdapter",
     "ToolCallRequest",
     "ToolExecutionError",
@@ -172,6 +180,7 @@ __all__ = [
     "TurnInput",
     "TurnRouterHook",
     "WorkingMemoryToolHook",
+    "contains_word_boundary_hint",
     "estimate_messages_tokens",
     "estimate_text_tokens",
     "local_tool",

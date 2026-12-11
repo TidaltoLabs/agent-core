@@ -180,7 +180,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "0.3.0"
+    assert pkg.__version__ == "0.4.0"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
@@ -381,4 +381,74 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
     )
     assert cancelled_res.ok is False and cancelled_res.cancelled is True
 
+    # 验证 PolymorphicSubtaskDispatcher 与多工具同轮 step_id 唯一性（含 _tc_idx）
+    from tidaltolabs.agent_core import PolymorphicSubtaskDispatcher, SubagentResult
+
+    sub_step_ids: list[str] = []
+    step_req_count = 0
+
+    def poly_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal step_req_count
+        step_req_count += 1
+        if step_req_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "p1", "function": {"name": "sub_metric", "arguments": "{}"}},
+                                    {"id": "p2", "function": {"name": "sub_metric", "arguments": "{}"}},
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "完成汇总"}}]})
+
+    poly_client = httpx.AsyncClient(transport=httpx.MockTransport(poly_handler))
+    poly_app = AgentRuntimeApp(llm=LlmRouter(router.config, http_client=poly_client))
+    poly_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    poly_app.register_tool(sub_metric)
+
+    dispatcher = PolymorphicSubtaskDispatcher(poly_app.subagent_runner)
+    dispatcher.register_spec("metrics", SubagentSpec(title="指标子代理", goal="g"))
+
+    async def _custom_handler(
+        title: str,
+        goal: str,
+        payload: dict[str, object],
+        mode: ModeSpec,
+        ctx: object,
+    ) -> SubagentResult:
+        _ = (mode, ctx)
+        return SubagentResult(ok=True, summary=f"custom:{title}:{goal}:{payload.get('k', '')}", steps=1)
+
+    dispatcher.register_handler("fast_sql", _custom_handler)
+    poly_tool = dispatcher.build_tool({"default": poly_app.get_mode("default")})
+    poly_app.register_tool(poly_tool)
+
+    p_ctx = poly_app.create_context(user_id=1, username="u1", mode="default")
+
+    async def _cap_ev(ev: str, pl: dict[str, object]) -> None:
+        if ev == "subagent_step" and pl.get("status") == "running":
+            sub_step_ids.append(str(pl["stepId"]))
+
+    r_custom = await poly_tool.handler(
+        {"subagent_type": "fast_sql", "title": "快查", "goal": "算总数", "payload": {"k": "v"}},
+        p_ctx,
+    )
+    assert r_custom.ok and "custom:快查:算总数:v" in r_custom.text
+
+    p_ctx.event_sink = _cap_ev
+    r_spec = await poly_tool.handler({"subagent_type": "metrics", "title": "指标", "goal": "查两个"}, p_ctx)
+    assert r_spec.ok and r_spec.text == "完成汇总"
+    assert len(sub_step_ids) == 2 and len(set(sub_step_ids)) == 2
+    assert sub_step_ids[0].endswith("_s1_1") and sub_step_ids[1].endswith("_s1_2")
+
+    await poly_app.aclose()
     await app.aclose()

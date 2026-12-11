@@ -254,3 +254,79 @@ async def test_v03_mid_write_stage_filter_and_tool_suggestions() -> None:
     missing = await reg.dispatch("ws_serch_asset", {}, mode, ctx)
     assert not missing.ok and missing.error_code == "TOOL_NOT_FOUND"
     assert "ws_search_assets" in missing.summary["suggested_tools"]
+
+
+async def test_v04_concurrency_safe_and_mcp_stateful_rehandshake() -> None:
+    """验证 is_concurrency_safe 默认/显式开关与有状态 MCP 握手及 404/410 会话过期自动重握手重放。"""
+
+    @local_tool(name="ro_auto", description="只读", parameters_schema={})
+    async def ro_auto(args: dict[str, object], ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True)
+
+    @local_tool(name="ro_serial", description="禁并发读", parameters_schema={}, concurrency_safe=False)
+    async def ro_serial(args: dict[str, object], ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True)
+
+    @local_tool(
+        name="safe_write_concurrent",
+        description="显式幂等并发写",
+        parameters_schema={},
+        risk_level=ToolRiskLevel.SAFE_WRITE,
+        concurrency_safe=True,
+    )
+    async def safe_write_concurrent(args: dict[str, object], ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True)
+
+    assert ro_auto.is_concurrency_safe is True
+    assert ro_serial.is_concurrency_safe is False
+    assert safe_write_concurrent.is_concurrency_safe is True
+
+    calls: list[tuple[str, str | None]] = []
+    call_phase = {"expired_once": False}
+
+    def stateful_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        method = body["method"]
+        sid = req.headers.get("Mcp-Session-Id")
+        calls.append((method, sid))
+        if method == "initialize":
+            next_sid = "sess_v2" if call_phase["expired_once"] else "sess_v1"
+            return httpx.Response(
+                200,
+                headers={"Mcp-Session-Id": next_sid},
+                json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"protocolVersion": "2025-03-26"}},
+            )
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {"tools": [{"name": "ping", "description": "p", "inputSchema": {"type": "object"}}]},
+                },
+            )
+        if method == "tools/call":
+            if sid == "sess_v1" and not call_phase["expired_once"]:
+                call_phase["expired_once"] = True
+                return httpx.Response(410, text="session expired")
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"pong-v2"}]}}\r\n\r\n',
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(stateful_handler))
+    mcp = McpToolAdapter(name="stateful", url="https://mcp.local/rpc", http_client=client)
+    ctx = _dummy_ctx()
+    specs = await mcp.discover_tools(ctx)
+    assert len(specs) == 1
+    res = await specs[0].handler({}, ctx)
+    assert res.ok and res.text == "pong-v2"
+    assert ("initialize", None) in calls
+    assert ("notifications/initialized", "sess_v1") in calls
+    assert ("tools/call", "sess_v2") in calls
+    await mcp.aclose()
+    await client.aclose()

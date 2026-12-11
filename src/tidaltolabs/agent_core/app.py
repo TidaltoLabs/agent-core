@@ -77,7 +77,11 @@ class AgentRuntimeApp:
             compaction=self.compaction,
             config=loop_config,
         )
-        self.subagent_runner = SubagentRunner(registry=self.registry, compaction=self.compaction)
+        self.subagent_runner = SubagentRunner(
+            registry=self.registry,
+            compaction=self.compaction,
+            pipeline=self.pipeline,
+        )
         self._modes: dict[str, ModeSpec] = {}
         self._adapters: list[ToolAdapter] = []
         self._executors: dict[str, AsyncExecutionHandler] = {}

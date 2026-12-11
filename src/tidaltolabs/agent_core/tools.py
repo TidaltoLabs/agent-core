@@ -35,6 +35,14 @@ class ToolSpec:
     cacheable: bool = False
     allowed_roles: frozenset[str] | None = None
     title: str = ""
+    concurrency_safe: bool | None = None
+
+    @property
+    def is_concurrency_safe(self) -> bool:
+        """判断是否可与其他只读/幂等工具并发执行（未显式声明时仅对 READ 级别启用并发）。"""
+        if self.concurrency_safe is not None:
+            return self.concurrency_safe
+        return self.risk_level == ToolRiskLevel.READ
 
 
 class ToolAdapter(Protocol):
@@ -60,6 +68,7 @@ def local_tool(
     cacheable: bool = False,
     allowed_roles: Iterable[str] | None = None,
     title: str = "",
+    concurrency_safe: bool | None = None,
 ) -> Callable[[ToolHandler], ToolSpec]:
     """将异步处理函数声明式包装为 ToolSpec 的装饰器。"""
 
@@ -76,6 +85,7 @@ def local_tool(
             cacheable=cacheable,
             allowed_roles=frozenset(allowed_roles) if allowed_roles is not None else None,
             title=title or name,
+            concurrency_safe=concurrency_safe,
         )
 
     return _decorator
@@ -131,6 +141,7 @@ class McpToolAdapter:
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
         self._session_id: str | None = None
+        self._initialized: bool = False
 
     @property
     def adapter_id(self) -> str:
@@ -157,27 +168,88 @@ class McpToolAdapter:
             headers.update({str(k): str(v) for k, v in extra.items()})
         return headers
 
-    async def _rpc(self, method: str, params: dict[str, Any], ctx: AgentContext | None) -> dict[str, Any]:
+    async def _post_jsonrpc(
+        self,
+        payload: dict[str, Any],
+        ctx: AgentContext | None,
+    ) -> tuple[httpx.Response, dict[str, Any]]:
         client = self._get_client()
         headers = await self._build_headers(ctx)
-        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         resp = await client.post(self._url, headers=headers, json=payload, timeout=self._timeout_sec)
-        if resp.status_code < 200 or resp.status_code >= 300:
-            raise ToolExecutionError(f"MCP {self._name} 返回 HTTP {resp.status_code}", error_code="MCP_HTTP_ERROR")
         sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
         if sid:
             self._session_id = sid
-
+        if resp.status_code < 200 or resp.status_code >= 300:
+            return resp, {}
+        if not resp.text.strip():
+            return resp, {}
         ctype = (resp.headers.get("content-type") or "").lower()
+        data_obj: dict[str, Any] = {}
         if "text/event-stream" in ctype:
-            data_obj: dict[str, Any] = {}
-            for line in resp.text.splitlines():
+            for line in resp.text.replace("\r\n", "\n").split("\n"):
                 if line.startswith("data:"):
                     raw = line[5:].strip()
                     if raw and raw != "[DONE]":
                         data_obj = json.loads(raw)
         else:
             data_obj = resp.json()
+        return resp, data_obj
+
+    async def _ensure_initialized(self, ctx: AgentContext | None) -> None:
+        if self._initialized:
+            return
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "tidaltolabs-agent-core", "version": "0.4.0"},
+            },
+        }
+        resp, data_obj = await self._post_jsonrpc(init_payload, ctx)
+        if resp.status_code in (404, 405, 501) and self._session_id is None:
+            # 兼容无状态且未实现 initialize 握手的轻量 JSON-RPC MCP 服务端
+            self._initialized = True
+            return
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise ToolExecutionError(
+                f"MCP {self._name} initialize 返回 HTTP {resp.status_code}",
+                error_code="MCP_HTTP_ERROR",
+            )
+        err = data_obj.get("error")
+        if isinstance(err, Mapping):
+            if err.get("code") == -32601 and self._session_id is None:
+                self._initialized = True
+                return
+            raise ToolExecutionError(
+                f"MCP initialize 错误: {err.get('message', 'unknown')}",
+                error_code="MCP_RPC_ERROR",
+            )
+        self._initialized = True
+        client = self._get_client()
+        headers = await self._build_headers(ctx)
+        await client.post(
+            self._url,
+            headers=headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            timeout=self._timeout_sec,
+        )
+
+    async def _rpc(self, method: str, params: dict[str, Any], ctx: AgentContext | None) -> dict[str, Any]:
+        await self._ensure_initialized(ctx)
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        had_session = self._session_id is not None
+        resp, data_obj = await self._post_jsonrpc(payload, ctx)
+        if resp.status_code in (404, 410) and had_session:
+            # 会话过期自动清空 session_id、重新握手并重试 1 次
+            self._session_id = None
+            self._initialized = False
+            await self._ensure_initialized(ctx)
+            resp, data_obj = await self._post_jsonrpc(payload, ctx)
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise ToolExecutionError(f"MCP {self._name} 返回 HTTP {resp.status_code}", error_code="MCP_HTTP_ERROR")
         if isinstance(data_obj.get("error"), Mapping):
             err = data_obj["error"]
             raise ToolExecutionError(
