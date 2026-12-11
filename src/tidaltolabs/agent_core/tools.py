@@ -8,16 +8,43 @@ import json
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 
 from tidaltolabs.agent_core.context import AgentContext, ToolResult
 from tidaltolabs.agent_core.errors import ToolExecutionError, ToolPolicyError
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel, ToolRiskPolicy
+from tidaltolabs.agent_core.sanitizer import TextSanitizer
 
 ToolHandler = Callable[[dict[str, Any], AgentContext], Awaitable[ToolResult]]
 AuditHook = Callable[[str, dict[str, Any], AgentContext, ToolResult, int], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class ToolAuditEvent:
+    """工具调用或拦截后发出的标准结构化审计事件载体。"""
+
+    tool_name: str
+    pack: str = "core"
+    risk_level: str = "read"
+    status: Literal["ok", "warn", "error", "cached", "blocked"] = "ok"
+    ok: bool = True
+    masked: bool = False
+    guard_passed: bool | None = None
+    retry_count: int = 0
+    latency_ms: int = 0
+    error_code: str | None = None
+    reject_reason: str | None = None
+    args_summary: dict[str, Any] = field(default_factory=dict)
+    result_summary: dict[str, Any] = field(default_factory=dict)
+    step_id: str = ""
+    parent_step_id: str | None = None
+    subagent_id: str | None = None
+    phase: str = ""
+
+
+ToolAuditListener = Callable[[ToolAuditEvent, AgentContext], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -36,6 +63,7 @@ class ToolSpec:
     allowed_roles: frozenset[str] | None = None
     title: str = ""
     concurrency_safe: bool | None = None
+    concurrency_group: str | None = None
 
     @property
     def is_concurrency_safe(self) -> bool:
@@ -69,6 +97,7 @@ def local_tool(
     allowed_roles: Iterable[str] | None = None,
     title: str = "",
     concurrency_safe: bool | None = None,
+    concurrency_group: str | None = None,
 ) -> Callable[[ToolHandler], ToolSpec]:
     """将异步处理函数声明式包装为 ToolSpec 的装饰器。"""
 
@@ -86,6 +115,7 @@ def local_tool(
             allowed_roles=frozenset(allowed_roles) if allowed_roles is not None else None,
             title=title or name,
             concurrency_safe=concurrency_safe,
+            concurrency_group=concurrency_group,
         )
 
     return _decorator
@@ -205,7 +235,7 @@ class McpToolAdapter:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "tidaltolabs-agent-core", "version": "0.4.0"},
+                "clientInfo": {"name": "tidaltolabs-agent-core", "version": "0.5.0"},
             },
         }
         resp, data_obj = await self._post_jsonrpc(init_payload, ctx)
@@ -397,15 +427,27 @@ class HttpApiToolAdapter:
 
 
 class ToolRegistry:
-    """支持模式隔离、风险策略门禁、pack 筛选与审计回调的统一工具注册表。"""
+    """支持模式隔离、风险策略门禁、pack 筛选与全路径结构化审计回调的统一工具注册表。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, sanitizer: TextSanitizer | None = None) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self._audit_hook: AuditHook | None = None
+        self._audit_listeners: list[ToolAuditListener] = []
+        self._sanitizer = sanitizer or TextSanitizer()
 
     def set_audit_hook(self, hook: AuditHook) -> None:
-        """设置每次工具调度的异步审计回调。"""
+        """设置每次工具调度的异步审计回调（保留 5 参旧签名向后兼容）。"""
         self._audit_hook = hook
+
+    def add_audit_listener(self, listener: ToolAuditListener) -> None:
+        """注册结构化 `ToolAuditEvent` 异步审计监听器（幂等去重）。"""
+        if listener not in self._audit_listeners:
+            self._audit_listeners.append(listener)
+
+    def remove_audit_listener(self, listener: ToolAuditListener) -> None:
+        """移除已注册的结构化审计监听器。"""
+        if listener in self._audit_listeners:
+            self._audit_listeners.remove(listener)
 
     def register(self, spec: ToolSpec, *, risk_policy: ToolRiskPolicy | None = None) -> None:
         """注册工具并执行可选风险策略静态校验。"""
@@ -514,7 +556,7 @@ class ToolRegistry:
         *,
         excluded_names: Iterable[str] = (),
     ) -> ToolResult:
-        """执行前二次校验（模式、准入、风险策略），调用工具处理器并触发审计回调。"""
+        """执行前二次校验（模式、准入、风险策略），调用工具处理器并全路径触发结构化审计回调。"""
         started = time.monotonic()
         spec = self._tools.get(name)
         if spec is None or name in set(excluded_names):
@@ -535,9 +577,35 @@ class ToolRegistry:
                     "available_tools": allowed_names,
                 },
             )
+            await self._emit_audit(
+                name,
+                args,
+                ctx,
+                res,
+                started,
+                spec=spec,
+                status_override="blocked",
+                reject_reason="TOOL_NOT_FOUND",
+                emit_legacy_hook=False,
+            )
             return res
 
         if spec.modes and mode.name not in spec.modes:
+            err_res = ToolResult(
+                ok=False,
+                error_code="CROSS_MODE_TOOL_FORBIDDEN",
+                error_message=f"工具 {name} 禁止在模式 {mode.name!r} 下调用",
+            )
+            await self._emit_audit(
+                name,
+                args,
+                ctx,
+                err_res,
+                started,
+                spec=spec,
+                status_override="blocked",
+                reject_reason="CROSS_MODE_TOOL_FORBIDDEN",
+            )
             raise ToolPolicyError(
                 f"工具 {name} 禁止在模式 {mode.name!r} 下调用",
                 error_code="CROSS_MODE_TOOL_FORBIDDEN",
@@ -545,13 +613,31 @@ class ToolRegistry:
 
         if not mode.access_policy.can_use_tool(spec, ctx):
             res = ToolResult(ok=False, error_code="TOOL_ACCESS_DENIED", error_message=f"无权调用工具: {name}")
-            await self._emit_audit(name, args, ctx, res, started)
+            await self._emit_audit(
+                name,
+                args,
+                ctx,
+                res,
+                started,
+                spec=spec,
+                status_override="blocked",
+                reject_reason="TOOL_ACCESS_DENIED",
+            )
             return res
 
         verdict = mode.risk_policy.check_execution(spec, args, ctx)
         if verdict == "deny":
             res = ToolResult(ok=False, error_code="TOOL_RISK_DENIED", error_message=f"风险策略禁止执行工具: {name}")
-            await self._emit_audit(name, args, ctx, res, started)
+            await self._emit_audit(
+                name,
+                args,
+                ctx,
+                res,
+                started,
+                spec=spec,
+                status_override="blocked",
+                reject_reason="TOOL_RISK_DENIED",
+            )
             return res
 
         try:
@@ -562,8 +648,13 @@ class ToolRegistry:
                 error_code="TOOL_EXECUTION_ERROR",
                 error_message=f"工具执行失败: {exc}",
             )
-        await self._emit_audit(name, args, ctx, res, started)
+        await self._emit_audit(name, args, ctx, res, started, spec=spec)
         return res
+
+    async def emit_audit_event(self, event: ToolAuditEvent, ctx: AgentContext) -> None:
+        """向全部结构化审计监听器广播标准 `ToolAuditEvent`。"""
+        for listener in list(self._audit_listeners):
+            await listener(event, ctx)
 
     async def _emit_audit(
         self,
@@ -572,7 +663,39 @@ class ToolRegistry:
         ctx: AgentContext,
         res: ToolResult,
         started: float,
+        *,
+        spec: ToolSpec | None = None,
+        status_override: Literal["ok", "warn", "error", "cached", "blocked"] | None = None,
+        reject_reason: str | None = None,
+        emit_legacy_hook: bool = True,
     ) -> None:
-        if self._audit_hook is not None:
-            latency_ms = int((time.monotonic() - started) * 1000)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if emit_legacy_hook and self._audit_hook is not None:
             await self._audit_hook(name, args, ctx, res, latency_ms)
+        if not self._audit_listeners:
+            return
+        clean_args = self._sanitizer.sanitize_payload(args or {}, max_depth=4, max_items=40, max_str_len=500)
+        clean_summary = self._sanitizer.sanitize_payload(res.summary or {}, max_depth=4, max_items=40, max_str_len=500)
+        resolved_status: Literal["ok", "warn", "error", "cached", "blocked"] = status_override or (
+            "ok" if res.ok else "error"
+        )
+        ev = ToolAuditEvent(
+            tool_name=name,
+            pack=spec.pack if spec is not None else "core",
+            risk_level=spec.risk_level.value if spec is not None else "read",
+            status=resolved_status,
+            ok=res.ok,
+            masked=bool(res.summary.get("masked", False)) if isinstance(res.summary, Mapping) else False,
+            guard_passed=res.summary.get("guard_passed") if isinstance(res.summary, Mapping) else None,
+            retry_count=int(res.summary.get("retry_count", 0) or 0) if isinstance(res.summary, Mapping) else 0,
+            latency_ms=latency_ms,
+            error_code=res.error_code,
+            reject_reason=reject_reason,
+            args_summary=clean_args if isinstance(clean_args, dict) else {},
+            result_summary=clean_summary if isinstance(clean_summary, dict) else {},
+            step_id=ctx.current_step_id,
+            parent_step_id=ctx.parent_step_id,
+            subagent_id=ctx.subagent_id,
+            phase=ctx.phase or (spec.stage if spec is not None else ""),
+        )
+        await self.emit_audit_event(ev, ctx)

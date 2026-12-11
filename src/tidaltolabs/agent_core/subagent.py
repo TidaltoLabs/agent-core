@@ -187,6 +187,10 @@ class SubagentRunner:
             llm=parent_ctx.llm,
             depth=parent_ctx.depth + 1,
             metadata=dict(parent_ctx.metadata),
+            extras=parent_ctx.extras,
+            parent_step_id=parent_step_id or parent_ctx.current_step_id or None,
+            subagent_id=subagent_id,
+            phase="subagent",
         )
 
         visible_specs, picked_packs, routing_mode = await self._select_tools(spec, mode, child_ctx)

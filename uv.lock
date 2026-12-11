@@ -1020,7 +1020,7 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-core"
-version = "0.4.0"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -1046,7 +1046,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "tidaltolabs-agent-llm", specifier = ">=0.2.0" },
-    { name = "tidaltolabs-agent-protocol", specifier = ">=0.3.0" },
+    { name = "tidaltolabs-agent-protocol", specifier = ">=0.4.0" },
 ]
 provides-extras = ["dev"]
 
@@ -1065,14 +1065,14 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-protocol"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/58/84/f9d299a6637709efba1b84f07280f3f425c5c12b0e5cfa5f18d31f6343b0/tidaltolabs_agent_protocol-0.3.0.tar.gz", hash = "sha256:c209581576b25f0d45e8b9fcd55a9a12a4840b1177eaaa95162c5ff63a8094e3", size = 91902, upload-time = "2026-12-11T06:26:24.844Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1b/08/6233337e6adb4a4c2c36573e8e102a5b5516462f8c2345f1c9c5bca4e0d8/tidaltolabs_agent_protocol-0.4.0.tar.gz", hash = "sha256:ea3978fb281e5f501a8c3a9a2daa63b1bab3f83eb9af0fe8eeac78b3d9449d56", size = 98429, upload-time = "2026-12-11T08:36:17.457Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6a/54/ffec4e4549d174c5a246e64eccaf6393be663cb17f9e1a442526c713c7c7/tidaltolabs_agent_protocol-0.3.0-py3-none-any.whl", hash = "sha256:e103b2759e0cb8393302b654cd8f4a9f5eed11b4ffe5ca257a50a22b188cf6ea", size = 17686, upload-time = "2026-12-11T06:26:23.389Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/5e/e29e7979b5075d8792a9492d340e4152e97b1f72d6dcf35ee208f7805af5/tidaltolabs_agent_protocol-0.4.0-py3-none-any.whl", hash = "sha256:fc54cc47b3c9cff6a549327f96ee53bac12ddb14278b086f6e86d1a54d7cf59b", size = 24317, upload-time = "2026-12-11T08:36:16.348Z" },
 ]
 
 [[package]]

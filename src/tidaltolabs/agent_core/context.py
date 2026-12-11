@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from tidaltolabs.agent_llm import LlmMessage, LlmRouter
 
@@ -15,7 +15,7 @@ EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 @dataclass(frozen=True)
 class HitlResolution:
-    """用户对 HITL 暂停卡做出的点选或审批回执。"""
+    """用户对 HITL 暂停卡做出的点选、动态表单或审批回执。"""
 
     request_id: str
     selected_option_id: str
@@ -76,9 +76,37 @@ class AgentContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
     current_step_id: str = ""
+    parent_step_id: str | None = None
+    subagent_id: str | None = None
+    phase: str = ""
     event_sink: EventSink | None = None
 
     async def emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
-        """向当前活跃运行流推送实时嵌套事件（如 subagent_step），未绑定流时安全静默返回。"""
+        """向当前活跃运行流推送实时嵌套事件（如 subagent_step / custom_artifact），未绑定流时安全静默返回。"""
         if self.event_sink is not None:
             await self.event_sink(event_name, payload)
+
+    async def emit_custom_artifact(
+        self,
+        *,
+        artifact_id: str,
+        artifact_type: str,
+        title: str = "",
+        mode: Literal["replace", "merge", "append"] = "replace",
+        data: dict[str, Any] | None = None,
+        schema_version: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """便捷向当前运行流实时推送开放式自定义交付物事件（第 18 类事件 custom_artifact）。"""
+        payload: dict[str, Any] = {
+            "artifactId": artifact_id,
+            "artifactType": artifact_type,
+            "title": title,
+            "mode": mode,
+            "data": dict(data or {}),
+        }
+        if schema_version is not None:
+            payload["schemaVersion"] = schema_version
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+        await self.emit_event("custom_artifact", payload)

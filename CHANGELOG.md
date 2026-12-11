@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.5.0] - 2026-12-11
+
+### 新增与优化
+- 升级依赖 `tidaltolabs-agent-protocol>=0.4.0`（支持 18 类标准 SSE v1 事件）；
+- **工具并发分组限流**：`ToolSpec` / `@local_tool` 新增 `concurrency_group`，`LoopConfig` 新增 `concurrency_limits` 与 `max_parallel_tools`，支持单步多只读工具内按连接池/资源组（如 `{"db_session": 1}`）精准排队串行而其他组并行执行；
+- **工具后置 Hook 增强接缝**：`AfterToolOutcome` 新增 `step_retries`、`step_status_override`（支持 `"warn"` 软告警）、`result_summary`、`masked`、`max_observation_chars` 与 `pause_hitl` / `pause_finish_reason`（支持工具执行后即时触发 `disambiguation_required` 暂停）；
+- **开放交付物与子代理溯源上下文**：`AgentContext` 新增 `emit_custom_artifact()`、`parent_step_id`、`subagent_id`，`SubagentRunner` 派生子上下文自动注入父步骤链路；
+- **全路径结构化工具审计**：新增 `ToolAuditEvent` 与 `ToolRegistry.add_audit_listener()`，`dispatch()` 在 `TOOL_NOT_FOUND`、`CROSS_MODE_TOOL_FORBIDDEN`、`TOOL_ACCESS_DENIED`、`TOOL_RISK_DENIED` 与正常执行全路径自动脱敏触发审计事件。
+
 ## [0.4.0] - 2026-12-11
 
 ### 新增与优化

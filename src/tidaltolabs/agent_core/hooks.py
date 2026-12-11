@@ -150,6 +150,13 @@ class AfterToolOutcome:
     abort_loop: bool = False
     abort_reason: str | None = None
     guidance_note: str | None = None
+    step_retries: list[dict[str, Any]] = field(default_factory=list)
+    step_status_override: Literal["ok", "warn", "error", "cached", "blocked"] | None = None
+    result_summary: dict[str, Any] | None = None
+    masked: bool = False
+    max_observation_chars: int | None = None
+    pause_hitl: HitlRequestPayload | None = None
+    pause_finish_reason: Literal["hitl_paused", "disambiguation_required"] = "hitl_paused"
 
 
 class AfterToolHook(Protocol):
@@ -295,8 +302,22 @@ class DecisionPipeline:
             part = await hook.after_tool(call, cur_result, spec, mode, ctx)
             outcome.observation_text = part.observation_text
             outcome.extra_events.extend(part.extra_events)
+            if part.step_retries:
+                outcome.step_retries.extend(part.step_retries)
+            if part.step_status_override is not None:
+                outcome.step_status_override = part.step_status_override
+            if part.result_summary is not None:
+                outcome.result_summary = {**(outcome.result_summary or {}), **part.result_summary}
+            if part.masked:
+                outcome.masked = True
+            if part.max_observation_chars is not None:
+                outcome.max_observation_chars = part.max_observation_chars
             if part.guidance_note:
                 outcome.guidance_note = part.guidance_note
+            if part.pause_hitl is not None:
+                outcome.pause_hitl = part.pause_hitl
+                outcome.pause_finish_reason = part.pause_finish_reason
+                break
             if part.abort_loop:
                 outcome.abort_loop = True
                 outcome.abort_reason = part.abort_reason

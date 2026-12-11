@@ -95,12 +95,14 @@ from tidaltolabs.agent_core.tools import (
     LocalToolAdapter,
     McpToolAdapter,
     ToolAdapter,
+    ToolAuditEvent,
+    ToolAuditListener,
     ToolRegistry,
     ToolSpec,
     local_tool,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -165,6 +167,8 @@ __all__ = [
     "TextSanitizer",
     "ThinkingDowngradePolicy",
     "ToolAdapter",
+    "ToolAuditEvent",
+    "ToolAuditListener",
     "ToolCallRequest",
     "ToolExecutionError",
     "ToolPauseHitl",
