@@ -110,6 +110,7 @@ async def test_engine_react_cache_hitl_and_exit_nudge() -> None:
     step_ends = [f for f in frames if f.event == "step_end"]
     assert step_ends[0].payload.status == "ok"  # type: ignore[union-attr]
     assert step_ends[1].payload.status == "cached"  # type: ignore[union-attr]
+    assert any(f.event == "content_reset" for f in frames)
     assert frames[-1].payload.finish_reason == "stop"  # type: ignore[union-attr]
 
     # 高风险工具触发 HITL 暂停
@@ -258,3 +259,54 @@ async def test_max_steps_fallback_and_breaker_abort() -> None:
     assert frames[-1].payload.finish_reason == "max_steps"  # type: ignore[union-attr]
     assert any(f.event == "content_delta" and f.payload.delta == "兜底汇总完成" for f in frames)  # type: ignore[union-attr]
     await client.aclose()
+
+
+async def test_v03_three_stage_intent_guard_and_cooperative_cancel() -> None:
+    """验证三段式 IntentGuardHook（词边界快通/跨模式/LLM 兜底）与 Loop 协作取消。"""
+    from tidaltolabs.agent_core import GuardRefuse
+
+    async def fallback_fn(turn: TurnInput, mode: ModeSpec, ctx: object) -> GuardRefuse | None:
+        if "闲聊" in turn.message:
+            return GuardRefuse("OUT_OF_SCOPE", "请提问业务问题")
+        return None
+
+    app = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))
+    app.register_mode(ModeSpec(name="data", system_prompt="sys"))
+    app.register_hook(
+        IntentGuardHook(
+            fast_allow_hints=("prom", "体检"),
+            cross_mode_hints={"ops": ("airflow", "k8s")},
+            llm_fallback=fallback_fn,
+            use_system1=False,
+        )
+    )
+
+    ctx_fast = app.create_context(user_id=1, username="u1", mode="data")
+    # "prom" 词边界匹配成功，而 "prompt" 不会误命中 fast_allow
+    g_prom = await app.pipeline.run_pre_turn_guards(TurnInput(message="查 prom 指标"), app.get_mode("data"), ctx_fast)
+    assert g_prom.kind == "allow" and g_prom.enriched_signals.get("guard_source") == "rule_fast_allow"
+
+    g_cross = await app.pipeline.run_pre_turn_guards(
+        TurnInput(message="看下 airflow prompt"), app.get_mode("data"), ctx_fast
+    )
+    assert g_cross.kind == "suggest_mode" and g_cross.target_mode == "ops"
+
+    g_fb = await app.pipeline.run_pre_turn_guards(TurnInput(message="你好闲聊一下"), app.get_mode("data"), ctx_fast)
+    assert g_fb.kind == "refuse"
+
+    # 协作取消：第一步前直接中止
+    cancel_frames = [
+        f
+        async for f in app.engine.stream_turn(
+            TurnInput(message="查体检人数"),
+            app.get_mode("data"),
+            ctx_fast,
+            is_cancelled=lambda: _async_true(),
+        )
+    ]
+    assert cancel_frames[-1].event == "done"
+    assert cancel_frames[-1].payload.finish_reason == "cancelled"  # type: ignore[union-attr]
+
+
+async def _async_true() -> bool:
+    return True

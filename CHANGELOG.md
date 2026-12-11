@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.3.0] - 2026-12-11
+
+### 新增与优化
+- 升级依赖 `tidaltolabs-agent-protocol>=0.2.0`（支持 17 类标准 SSE v1 事件）；
+- `ReadOnlyPolicy` 补齐中缀写动词拦截（默认阻断 `delete|drop|alter|insert|upsert|trigger|restart|modify|write|edit|revoke` 并兼容合法审计动词），`ToolRegistry` 新增 `list_tools_by_stage()` 与未知工具 `difflib` + 分词近似候选纠错提示 `suggest_tool_names()`；
+- `IntentGuardHook` 升级为三段式前置护栏：支持 `fast_allow_hints` 词边界零耗时快通、`cross_mode_hints` 跨模式引导及 `llm_fallback` 兜底（100% Fail-Open）；
+- `SubagentRunner` 新增协作取消回调 `is_cancelled`、`timeout_sec` 整体超时保护、`SubagentResult.usage` Token 累计与 System 1 低质健康度 Fail-Open 回退全量；
+- `AgentLoopEngine.stream_turn` 新增协作取消回调 `is_cancelled`，并在 `PreExitGateHook` 改写已流式正文或触发返工重试时自动发射 `content_reset` 事件。
+
 ## [0.2.0] - 2026-12-11
 
 ### 新增与优化

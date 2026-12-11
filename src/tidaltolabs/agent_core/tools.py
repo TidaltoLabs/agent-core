@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import inspect
 import json
 import time
@@ -373,6 +374,50 @@ class ToolRegistry:
             out.append(spec)
         return out
 
+    def list_tools_by_stage(
+        self,
+        mode: ModeSpec,
+        ctx: AgentContext,
+        stage: str,
+        *,
+        exclude_names: Iterable[str] = (),
+    ) -> list[ToolSpec]:
+        """按阶段标识筛选当前模式与角色可见工具清单。"""
+        target = str(stage or "").strip()
+        if not target:
+            return []
+        return [
+            spec
+            for spec in self.list_tools(mode, ctx, exclude_names=exclude_names)
+            if spec.stage == target
+        ]
+
+    @staticmethod
+    def suggest_tool_names(
+        unknown_name: str,
+        allowed_names: Iterable[str],
+        *,
+        limit: int = 3,
+    ) -> list[str]:
+        """针对未知工具名生成近似候选建议（编辑距离优先，下划线词元重合度兜底）。"""
+        candidates = list(allowed_names)
+        if not candidates or not unknown_name:
+            return []
+        suggested = difflib.get_close_matches(unknown_name, candidates, n=limit, cutoff=0.35)
+        if not suggested:
+            req_tokens = {tok for tok in unknown_name.lower().split("_") if tok}
+            if req_tokens:
+                scored = sorted(
+                    (
+                        (len(req_tokens & {t for t in cand.lower().split("_") if t}), cand)
+                        for cand in candidates
+                    ),
+                    key=lambda item: item[0],
+                    reverse=True,
+                )
+                suggested = [cand for score, cand in scored if score > 0][:limit]
+        return suggested
+
     @staticmethod
     def to_openai_tools(specs: Iterable[ToolSpec]) -> list[dict[str, Any]]:
         """将 ToolSpec 列表转换为 OpenAI/Chat 兼容 tool schema。"""
@@ -401,7 +446,23 @@ class ToolRegistry:
         started = time.monotonic()
         spec = self._tools.get(name)
         if spec is None or name in set(excluded_names):
-            res = ToolResult(ok=False, error_code="TOOL_NOT_FOUND", error_message=f"工具不存在或当前不可用: {name}")
+            allowed_names = [
+                s.name for s in self.list_tools(mode, ctx, exclude_names=excluded_names)
+            ]
+            suggested = self.suggest_tool_names(name, allowed_names)
+            suggest_part = f"最接近候选工具：{', '.join(suggested)}。" if suggested else ""
+            avail_part = f"当前模式合法工具：{', '.join(allowed_names)}" if allowed_names else ""
+            err_msg = f"未知工具：{name}。{suggest_part}{avail_part}".strip()
+            res = ToolResult(
+                ok=False,
+                error_code="TOOL_NOT_FOUND",
+                error_message=err_msg,
+                summary={
+                    "unknown_tool": name,
+                    "suggested_tools": suggested,
+                    "available_tools": allowed_names,
+                },
+            )
             return res
 
         if spec.modes and mode.name not in spec.modes:

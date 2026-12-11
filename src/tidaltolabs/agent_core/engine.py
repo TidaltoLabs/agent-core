@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,6 +69,8 @@ class AgentLoopEngine:
         turn: TurnInput,
         mode: ModeSpec,
         ctx: AgentContext,
+        *,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """执行单轮对话控制流并持续产出强类型 SSE v1 事件帧。"""
         seq = 0
@@ -77,6 +79,9 @@ class AgentLoopEngine:
             nonlocal seq
             seq += 1
             return self._make_frame(seq, event_name, payload)
+
+        async def _cancelled() -> bool:
+            return bool(is_cancelled is not None and await is_cancelled())
 
         # 模式准入检查
         mode.access_policy.check_mode_access(mode.name, ctx.principal)
@@ -169,9 +174,21 @@ class AgentLoopEngine:
         finish_reason = "stop"
         final_answer_text = ""
 
+        def _usage_dict() -> dict[str, int]:
+            return {
+                "promptTokens": total_prompt,
+                "completionTokens": total_completion,
+                "totalTokens": total_prompt + total_completion,
+                "cachedTokens": total_cached,
+            }
+
         # 4. System 2 ReAct 循环
         step = 0
         while step < max_steps:
+            if await _cancelled():
+                finish_reason = "cancelled"
+                break
+
             step += 1
             messages, _ = self._compaction.maybe_micro_compact(messages)
             messages, _ = self._compaction.enforce_overflow_guard(messages)
@@ -188,12 +205,16 @@ class AgentLoopEngine:
             step_think_parts: list[str] = []
             step_tool_calls: tuple[ToolCall, ...] = ()
             step_usage = TokenUsage()
+            cancelled_mid_stream = False
 
             async for chunk in chat_client.stream(
                 messages,
                 tools=openai_tools,
                 options=ChatOptions(enable_thinking=self._cfg.enable_thinking),
             ):
+                if await _cancelled():
+                    cancelled_mid_stream = True
+                    break
                 if chunk.kind == "thinking_delta" and chunk.delta:
                     step_think_parts.append(chunk.delta)
                     yield next_frame("thinking_delta", {"delta": chunk.delta})
@@ -209,6 +230,10 @@ class AgentLoopEngine:
             total_completion += step_usage.completion_tokens
             total_cached += step_usage.cached_tokens
 
+            if cancelled_mid_stream:
+                finish_reason = "cancelled"
+                break
+
             step_text = "".join(step_text_parts)
             step_think = "".join(step_think_parts)
 
@@ -216,10 +241,16 @@ class AgentLoopEngine:
                 gate_verdict = await self._pipeline.run_pre_exit_gates(step_text, mode, ctx)
                 if isinstance(gate_verdict, ExitForceContinue) and exit_nudge_count < self._cfg.max_exit_nudges:
                     exit_nudge_count += 1
+                    if step_text:
+                        yield next_frame("content_reset", {"reason": "exit_nudge_retry"})
                     messages.append(LlmMessage.text("assistant", step_text))
                     messages.append(LlmMessage.text("user", gate_verdict.nudge_message))
                     continue
                 final_answer_text = gate_verdict.final_text if hasattr(gate_verdict, "final_text") else step_text
+                if step_text and final_answer_text != step_text:
+                    yield next_frame("content_reset", {"reason": "exit_gate_rewrite"})
+                    if final_answer_text:
+                        yield next_frame("content_delta", {"delta": final_answer_text})
                 break
 
             # 记录 assistant 工具调用消息
@@ -236,6 +267,10 @@ class AgentLoopEngine:
 
             abort_triggered = False
             for tc in step_tool_calls:
+                if await _cancelled():
+                    abort_triggered = True
+                    finish_reason = "cancelled"
+                    break
                 step_id = f"step_{step}_{tc.id or uuid.uuid4().hex[:6]}"
                 spec = self._registry.get(tc.name)
                 yield next_frame(
@@ -435,12 +470,7 @@ class AgentLoopEngine:
             "done",
             {
                 "finishReason": finish_reason,
-                "usage": {
-                    "promptTokens": total_prompt,
-                    "completionTokens": total_completion,
-                    "totalTokens": total_prompt + total_completion,
-                    "cachedTokens": total_cached,
-                },
+                "usage": _usage_dict(),
                 "telemetry": guard_verdict.enriched_signals,
             },
         )

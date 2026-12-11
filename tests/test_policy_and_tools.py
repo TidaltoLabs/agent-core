@@ -210,3 +210,47 @@ def test_enterprise_sanitizer_keys_webhooks_pem_and_limits() -> None:
 
     dict_trunc = san.sanitize_payload({f"k{i}": i for i in range(6)}, max_items=3)
     assert "_truncated" in dict_trunc
+
+
+async def test_v03_mid_write_stage_filter_and_tool_suggestions() -> None:
+    """验证 ReadOnlyPolicy 中缀写拦截、list_tools_by_stage 与未知工具近似纠错。"""
+    ro = ReadOnlyPolicy()
+    grant_audit = ToolSpec(
+        name="ops_client_grant_governance_audit",
+        description="审计授权",
+        parameters_schema={},
+        handler=_noop_tool,
+        risk_level=ToolRiskLevel.READ,
+    )
+    ro.validate_registration(grant_audit)  # 合法名词前缀授权审计工具允许通过
+
+    mid_write = ToolSpec(
+        name="ops_safe_drop_table",
+        description="危险中缀",
+        parameters_schema={},
+        handler=_noop_tool,
+        risk_level=ToolRiskLevel.READ,
+    )
+    with pytest.raises(ToolPolicyError):
+        ro.validate_registration(mid_write)
+
+    @local_tool(name="ws_search_assets", description="检索资产", parameters_schema={"type": "object"}, stage="discover")
+    async def ws_search(args: dict[str, object], ctx: object) -> ToolResult:
+        return ToolResult(ok=True, text="ok")
+
+    @local_tool(name="ws_run_sql", description="执行SQL", parameters_schema={"type": "object"}, stage="execute")
+    async def ws_sql(args: dict[str, object], ctx: object) -> ToolResult:
+        return ToolResult(ok=True, text="ok")
+
+    reg = ToolRegistry()
+    reg.register(ws_search)
+    reg.register(ws_sql)
+    mode = ModeSpec(name="default", system_prompt="sys")
+    ctx = _dummy_ctx()
+
+    assert [s.name for s in reg.list_tools_by_stage(mode, ctx, "discover")] == ["ws_search_assets"]
+    assert reg.list_tools_by_stage(mode, ctx, "") == []
+
+    missing = await reg.dispatch("ws_serch_asset", {}, mode, ctx)
+    assert not missing.ok and missing.error_code == "TOOL_NOT_FOUND"
+    assert "ws_search_assets" in missing.summary["suggested_tools"]

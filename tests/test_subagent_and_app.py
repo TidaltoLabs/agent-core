@@ -180,7 +180,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "0.2.0"
+    assert pkg.__version__ == "0.3.0"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
@@ -366,5 +366,19 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
     ]
     assert any(f.event == "step_end" and getattr(f.payload, "status", "") == "ok" for f in frames2)
     assert "HITL 交互确认回执" in seen_last_user_texts[-2]
+
+    # 验证 Subagent 协作取消与空结果优雅返回
+    cancelled_ctx = app.create_context(user_id=1, username="u1", mode="default")
+
+    async def _always_cancel() -> bool:
+        return True
+
+    cancelled_res = await app.subagent_runner.run(
+        SubagentSpec(title="取消测试", goal="g"),
+        app.get_mode("default"),
+        cancelled_ctx,
+        is_cancelled=_always_cancel,
+    )
+    assert cancelled_res.ok is False and cancelled_res.cancelled is True
 
     await app.aclose()

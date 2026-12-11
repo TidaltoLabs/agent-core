@@ -30,6 +30,10 @@ _DEFAULT_WRITE_VERB_RE = re.compile(
     r"^(?:[a-z]+_)?(create|update|delete|remove|drop|alter|insert|upsert|trigger|start|stop|restart|modify|write|edit|grant|revoke)(?:_|$)",
     re.IGNORECASE,
 )
+_DEFAULT_MID_WRITE_VERB_RE = re.compile(
+    r"(?:^|_)(delete|drop|alter|insert|upsert|trigger|restart|modify|write|edit|revoke)(?:_|$)",
+    re.IGNORECASE,
+)
 
 
 class ToolRiskPolicy(Protocol):
@@ -56,19 +60,31 @@ class StandardRiskPolicy:
 
 
 class ReadOnlyPolicy:
-    """严格只读策略：物理拦截非 READ 级别工具及含写入动词命名的工具。"""
+    """严格只读策略：物理拦截非 READ 级别工具及含写入动词（前缀与中缀）命名的工具。"""
 
-    def __init__(self, forbidden_name_pattern: re.Pattern[str] = _DEFAULT_WRITE_VERB_RE) -> None:
+    def __init__(
+        self,
+        forbidden_name_pattern: re.Pattern[str] = _DEFAULT_WRITE_VERB_RE,
+        forbidden_mid_pattern: re.Pattern[str] | None = _DEFAULT_MID_WRITE_VERB_RE,
+    ) -> None:
         self._pattern = forbidden_name_pattern
+        self._mid_pattern = forbidden_mid_pattern
+
+    def _is_forbidden_name(self, name: str) -> bool:
+        if self._pattern.search(name):
+            return True
+        if self._mid_pattern is not None and self._mid_pattern.search(name):
+            return True
+        return False
 
     def validate_registration(self, spec: ToolSpec) -> None:
         if spec.risk_level != ToolRiskLevel.READ:
             raise ToolPolicyError(f"只读模式禁止注册非 READ 工具: {spec.name} ({spec.risk_level.value})")
-        if self._pattern.search(spec.name):
+        if self._is_forbidden_name(spec.name):
             raise ToolPolicyError(f"只读模式禁止注册包含写入动词的工具: {spec.name}")
 
     def check_execution(self, spec: ToolSpec, args: dict[str, Any], ctx: AgentContext) -> RiskVerdict:
-        if spec.risk_level != ToolRiskLevel.READ or self._pattern.search(spec.name):
+        if spec.risk_level != ToolRiskLevel.READ or self._is_forbidden_name(spec.name):
             return "deny"
         return "allow"
 

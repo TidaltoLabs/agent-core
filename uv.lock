@@ -1020,7 +1020,7 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-core"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -1046,7 +1046,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "tidaltolabs-agent-llm", specifier = ">=0.2.0" },
-    { name = "tidaltolabs-agent-protocol", specifier = ">=0.1.0" },
+    { name = "tidaltolabs-agent-protocol", specifier = ">=0.2.0" },
 ]
 provides-extras = ["dev"]
 
@@ -1065,14 +1065,14 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-protocol"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/24/e4/38b993b323335dad985e2b7b33f50eafb98abd7f7ac85142a156fc53bab4/tidaltolabs_agent_protocol-0.1.0.tar.gz", hash = "sha256:5a1d6cebfba9611f3683b51b57a03315fb395983cd37653b7d3c89d0aa2a2700", size = 88164, upload-time = "2026-12-10T08:04:34.612Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/26/7d5ef8adeb4706fc924d214a598c681c5b841b212b7965b938b5f624e6cb/tidaltolabs_agent_protocol-0.2.0.tar.gz", hash = "sha256:2dc5cba87b52932860cdab4d956079c161fec1b7a145d7f958012ea37300bfe9", size = 89093, upload-time = "2026-12-11T03:55:20.148Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/db/212e538424f2f6821963a5c6bcdb0d9512bd9f0140868de2514e7d26ba37/tidaltolabs_agent_protocol-0.1.0-py3-none-any.whl", hash = "sha256:185a54240f43beebd5b1bc2e506a74032da8612dea0e2567636cb8c6d51f7869", size = 14802, upload-time = "2026-12-10T08:04:33.44Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/b1/a8d8ad56845e69af89063243fe7b01c68e52cbf02997b7b33db704be02e9/tidaltolabs_agent_protocol-0.2.0-py3-none-any.whl", hash = "sha256:02eb93931c6d9336f84177deb2791cbc8d809cd3f0ba8f598c88e40e460aecbe", size = 15401, upload-time = "2026-12-11T03:55:18.879Z" },
 ]
 
 [[package]]

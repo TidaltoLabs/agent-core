@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -34,6 +35,8 @@ class SubagentSpec:
     core_packs: frozenset[str] = field(default_factory=lambda: frozenset({"core"}))
     delegate_tool_names: frozenset[str] = field(default_factory=lambda: frozenset({"delegate_subtask"}))
     enable_thinking: bool = False
+    timeout_sec: float = 60.0
+    enable_decision_quality_guard: bool = True
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,8 @@ class SubagentResult:
     routed_packs: tuple[str, ...] = ()
     routing_mode: str = "full_default"
     latency_ms: int = 0
+    usage: dict[str, int] = field(default_factory=dict)
+    cancelled: bool = False
 
 
 class SubagentRunner:
@@ -89,6 +94,11 @@ class SubagentRunner:
         if not res.ok:
             return full_specs, (), "fallback_all"
 
+        if spec.enable_decision_quality_guard and any(
+            not ans.diagnostics.healthy for ans in res.answers.values()
+        ):
+            return full_specs, (), "fallback_all"
+
         picked = tuple(
             k.removeprefix("pack::")
             for k, ans in res.answers.items()
@@ -116,6 +126,7 @@ class SubagentRunner:
         *,
         parent_step_id: str = "",
         event_callback: SubagentEventCallback | None = None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> SubagentResult:
         started = time.monotonic()
         if parent_ctx.depth >= self.max_depth:
@@ -125,6 +136,38 @@ class SubagentRunner:
                 steps=0,
             )
 
+        try:
+            return await asyncio.wait_for(
+                self._run_inner(
+                    spec,
+                    mode,
+                    parent_ctx,
+                    started=started,
+                    parent_step_id=parent_step_id,
+                    event_callback=event_callback,
+                    is_cancelled=is_cancelled,
+                ),
+                timeout=max(1.0, float(spec.timeout_sec)),
+            )
+        except asyncio.TimeoutError:
+            return SubagentResult(
+                ok=False,
+                summary="子任务执行超时，请缩小查询范围或拆分子问题后重试。",
+                steps=0,
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+
+    async def _run_inner(
+        self,
+        spec: SubagentSpec,
+        mode: ModeSpec,
+        parent_ctx: AgentContext,
+        *,
+        started: float,
+        parent_step_id: str,
+        event_callback: SubagentEventCallback | None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None,
+    ) -> SubagentResult:
         subagent_id = f"sub_{uuid.uuid4().hex[:8]}"
         child_ctx = AgentContext(
             user_id=parent_ctx.user_id,
@@ -151,9 +194,40 @@ class SubagentRunner:
             LlmMessage.text("user", f"子任务标题：{spec.title}\n子任务目标：{spec.goal}"),
         ]
 
+        usage_totals: dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "cached_tokens": 0,
+        }
+
+        def _acc_usage(resp_obj: Any) -> None:
+            u = getattr(resp_obj, "usage", None)
+            if u is None:
+                return
+            p = int(getattr(u, "prompt_tokens", 0) or 0)
+            c = int(getattr(u, "completion_tokens", 0) or 0)
+            ca = int(getattr(u, "cached_tokens", 0) or 0)
+            usage_totals["prompt_tokens"] += p
+            usage_totals["completion_tokens"] += c
+            usage_totals["total_tokens"] += p + c
+            usage_totals["cached_tokens"] += ca
+
         steps = 0
         final_text = ""
         for step_idx in range(1, max(1, spec.max_steps) + 1):
+            if is_cancelled is not None and await is_cancelled():
+                return SubagentResult(
+                    ok=False,
+                    summary="子任务已按用户请求中止。",
+                    steps=steps,
+                    routed_packs=picked_packs,
+                    routing_mode=routing_mode,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    usage=usage_totals,
+                    cancelled=True,
+                )
+
             steps = step_idx
             messages, _ = self._compaction.maybe_micro_compact(messages)
             messages, _ = self._compaction.enforce_overflow_guard(messages)
@@ -163,6 +237,7 @@ class SubagentRunner:
                 tools=tools_schema,
                 options=ChatOptions(enable_thinking=spec.enable_thinking),
             )
+            _acc_usage(resp)
 
             if not resp.tool_calls:
                 final_text = resp.content.strip()
@@ -175,6 +250,18 @@ class SubagentRunner:
             messages.append(LlmMessage(role="assistant", blocks=tc_blocks))
 
             for tc in resp.tool_calls:
+                if is_cancelled is not None and await is_cancelled():
+                    return SubagentResult(
+                        ok=False,
+                        summary="子任务已按用户请求中止。",
+                        steps=steps,
+                        routed_packs=picked_packs,
+                        routing_mode=routing_mode,
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                        usage=usage_totals,
+                        cancelled=True,
+                    )
+
                 step_id = f"{subagent_id}_s{step_idx}"
                 if event_callback is not None:
                     await event_callback(
@@ -226,12 +313,12 @@ class SubagentRunner:
                     )
                 )
         else:
-            # 步数耗尽无工具收口
             fallback = await chat.complete(
                 messages + [LlmMessage.text("user", "子任务步数已达上限，请直接总结已取得的结果。")],
                 tools=(),
                 options=ChatOptions(enable_thinking=False),
             )
+            _acc_usage(fallback)
             final_text = fallback.content.strip()
 
         return SubagentResult(
@@ -241,4 +328,5 @@ class SubagentRunner:
             routed_packs=picked_packs,
             routing_mode=routing_mode,
             latency_ms=int((time.monotonic() - started) * 1000),
+            usage=usage_totals,
         )
