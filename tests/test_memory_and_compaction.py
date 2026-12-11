@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 from tidaltolabs.agent_llm import (
     LlmContentBlock,
@@ -156,7 +158,7 @@ def test_dict_messages_compaction_overflow_and_memory_hooks() -> None:
     from tidaltolabs.agent_core import estimate_messages_tokens, micro_compact_messages
 
     gov = ContextGovernance(CompactionConfig(keep_recent_tool_rounds=1, overflow_hard_limit_tokens=120))
-    dict_msgs = [
+    dict_msgs: list[dict[str, Any]] = [
         {"role": "system", "content": "SYS"},
         {"role": "assistant", "tool_calls": [{"id": "c1"}]},
         {"role": "tool", "content": "X" * 500},
