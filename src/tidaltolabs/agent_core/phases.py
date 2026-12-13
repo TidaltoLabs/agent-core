@@ -404,14 +404,30 @@ class RoutePhaseHandler:
             if isinstance(route_verdict, RouteDispatchAsync):
                 import uuid
 
+                task_uid = str(route_verdict.payload.get("taskUid") or f"tsk_{uuid.uuid4().hex[:10]}")
+                public_summary = (
+                    dict(route_verdict.summary_payload)
+                    if route_verdict.summary_payload is not None
+                    else dict(route_verdict.payload)
+                )
+                # 将完整执行载荷（可含受保护内部字段）暂存于服务端内部通道，绝不通过 SSE 明文外泄
+                ctx.extras.setdefault("_async_dispatch_payloads", {})[task_uid] = dict(route_verdict.payload)
+                stash_fn = ctx.extras.get("_stash_dispatch_payload")
+                if callable(stash_fn):
+                    stash_fn(task_uid, dict(route_verdict.payload))
+
                 yield run.next_frame(
                     "async_task_created",
                     {
-                        "taskUid": str(route_verdict.payload.get("taskUid") or f"tsk_{uuid.uuid4().hex[:10]}"),
+                        "taskUid": task_uid,
                         "taskType": route_verdict.task_kind,
-                        "title": str(route_verdict.payload.get("title") or route_verdict.task_kind),
+                        "title": str(
+                            public_summary.get("title")
+                            or route_verdict.payload.get("title")
+                            or route_verdict.task_kind
+                        ),
                         "status": "queued",
-                        "summaryPayload": route_verdict.payload,
+                        "summaryPayload": public_summary,
                     },
                 )
                 yield run.next_frame("content_delta", {"delta": route_verdict.immediate_reply})

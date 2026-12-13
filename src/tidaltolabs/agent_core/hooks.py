@@ -83,6 +83,8 @@ class RouteDispatchAsync:
     payload: dict[str, Any]
     immediate_reply: str
     kind: Literal["dispatch_async"] = "dispatch_async"
+    # 可选的脱敏公开摘要载荷；非 None 时仅将此字段通过 SSE 与任务账本暴露给前端，完整 payload 仅限服务端执行
+    summary_payload: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

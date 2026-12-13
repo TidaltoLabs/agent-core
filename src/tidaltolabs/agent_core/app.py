@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -111,6 +112,22 @@ class AgentRuntimeApp:
         self._adapters: list[ToolAdapter] = []
         self._executors: dict[str, AsyncExecutionHandler] = {}
         self._capabilities: dict[str, Capability] = {}
+        self._pending_dispatch_payloads: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def stash_dispatch_payload(self, task_uid: str, payload: dict[str, Any]) -> None:
+        """在服务端进程内临时保存异步任务的完整执行载荷（含受保护内部字段），避免经 SSE/账本外泄。"""
+        if not task_uid:
+            return
+        self._pending_dispatch_payloads[task_uid] = dict(payload)
+        self._pending_dispatch_payloads.move_to_end(task_uid)
+        while len(self._pending_dispatch_payloads) > 512:
+            self._pending_dispatch_payloads.popitem(last=False)
+
+    def pop_dispatch_payload(self, task_uid: str) -> dict[str, Any] | None:
+        """一次性消费并返回已暂存的异步任务完整执行载荷。"""
+        if not task_uid:
+            return None
+        return self._pending_dispatch_payloads.pop(task_uid, None)
 
     def register_mode(self, mode: ModeSpec) -> None:
         """注册或更新模式规格。"""
@@ -314,6 +331,7 @@ class AgentRuntimeApp:
             llm=self.llm,
             hitl_resolution=turn.hitl_resolution if turn else None,
             metadata=metadata,
+            extras={"_stash_dispatch_payload": self.stash_dispatch_payload},
         )
 
     async def run_turn(

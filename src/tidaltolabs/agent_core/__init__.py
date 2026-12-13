@@ -191,7 +191,7 @@ from tidaltolabs.agent_core.validation import (
     validate_tool_arguments,
 )
 
-__version__ = "1.0.0b3"
+__version__ = "1.0.0b4"
 
 __all__ = [
     "__version__",

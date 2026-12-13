@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [1.0.0-beta.4] - 2026-12-13
+
+### 新增与加固
+- **80K KV 前缀缓存保护与窗口推断**：`CompactionConfig` 新增 `enable_tier1_pruning` / `enable_tier2_summary`，`ContextBudgetReconciler` 严格守护 0～80K 区间不破坏 vLLM 前缀缓存、修复未知/显式小窗口推断并引入 `tier2_compaction_failed` 单轮防抖锁；
+- **多轮 HITL 与异步派发安全隔离（C17/C18）**：`HitlResolution` 新增 `action` / `custom_input`（`cancel` 强制 `approved=False`），`RoutePhaseHandler` 注入多轮修订提示；`RouteDispatchAsync` 新增公开 `summary_payload` 字段并与 `AgentRuntimeApp` 进程内暂存通道配合，确保受保护敏感字段绝不经 SSE 外泄；
+- **LT 控制平面与子代理修复**：`TurnSummary` 透传终态 `phase`/`transitions`/`compacted_layers`；`ExitGate`/`Synthesis` 统一 `iter_with_sink`；`RuleAndDecisionGuardHook` 规范上报 `"rule"` 与保留前序 `enriched_signals`；`SubagentRunner` 继承 `_is_cancelled`、透传 `"warn"` 并支持 `emit_phase_changed`。
+
 ## [1.0.0-beta.3] - 2026-12-13
 
 ### 发布与工程基线
