@@ -186,9 +186,9 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
         pruned_count: int,
         _step: int,
         _ctx: AgentContext,
-    ) -> list[str]:
+    ) -> None:
         micro_events.append(pruned_count)
-        return []
+        return None
 
     router2 = _build_router(handler)
     app2 = AgentRuntimeApp(
@@ -346,12 +346,14 @@ async def test_turn_finalize_summary_phase_exit_gate_sink_and_guard_signals() ->
     assert recorded_summaries[-1].phase == "done"
     assert len(recorded_summaries[-1].transitions) >= 2
     done_telem = frames_ok[-1].payload.telemetry  # type: ignore[union-attr]
+    assert isinstance(done_telem, dict)
     assert done_telem["finalObservedPhase"] == "done"
     assert done_telem["trace_tag"] == "from_first_guard"
 
     # 2. 拒答路径：保留前序 hook 的 enriched_signals 且合入 GuardRefuse 自身的 enriched_signals
     frames_refuse = [f async for f in app.run_turn(TurnInput(message="禁止内容"), user_id="u1")]
     refuse_telem = frames_refuse[-1].payload.telemetry  # type: ignore[union-attr]
+    assert isinstance(refuse_telem, dict)
     assert refuse_telem["trace_tag"] == "from_first_guard"
     assert refuse_telem["guard_source"] == "safety"
 
