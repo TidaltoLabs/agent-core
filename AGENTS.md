@@ -1,8 +1,11 @@
 # AGENTS.md
 
-本文件规定 `TidaltoLabs/agent-core`（L1 三层控制平面骨架）的开发约定。
+本文件规定 `TidaltoLabs/agent-core`（L1 水平触发控制平面与执行内核）的开发约定。
 
 - 所有代码注释、文档与提交说明统一使用 **简体中文**。
 - 采用 PEP 420 原生命名空间包（`src/tidaltolabs/` 下严禁放置 `__init__.py`）。
 - 严禁耦合 Web 框架（如 FastAPI）、ORM 模型或具体业务领域词表/数据库方言。
-- 严格守护 KV 前缀不变性（`messages[0]` 与静态 `tools` 在单轮内字节不变，易变控制信息仅走 `Append-Only` user 后缀）。
+- **同构内核不变量**：主代理（`AgentLoopEngine`）与子代理（`SubagentRunner`）必须共享同一 `ReconcileLoopKernel` + `TurnSpec` 驱动（子代理仅通过 `SubagentFrameProjector` 映射嵌套事件），严禁再维护平行循环。
+- **水平触发与故障隔离约定**：每步模型调用前的状态收敛必须通过按 `order` 排序的 `StateReconciler` 实施；决策点 Hook 异常隔离必须严格遵循 `failure_policy`（默认 `fail_open`）。
+- **KV 前缀与协议配对不变量**：`messages[0]` 与当前披露的静态 `tools` 在未触发 `refresh_tools` 时必须保持字节不变；`ProtocolPairingReconciler` 必须保证唯一头部 `system` 及 `tool_call ↔ tool_result` 严格配对；`done.telemetry` 必须稳定携带 `phase` 与 `transitions`。
+- **预发布版本号映射**：Git Tag `vX.Y.Z-beta.N` 对应 `pyproject.toml` 与 `__init__.__version__` 中的 PEP 440 格式 `X.Y.ZbN`（如 `1.0.0b1`）。
