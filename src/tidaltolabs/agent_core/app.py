@@ -121,6 +121,14 @@ class AgentRuntimeApp:
             raise CoreError("MODE_NOT_FOUND", f"未注册的模式: {name!r}", status_code=404)
         return self._modes[name]
 
+    def list_modes(self) -> dict[str, ModeSpec]:
+        """返回已注册模式规格的只读浅拷贝快照。"""
+        return dict(self._modes)
+
+    def list_capabilities(self) -> dict[str, Capability]:
+        """返回已装配能力插件的只读浅拷贝快照。"""
+        return dict(self._capabilities)
+
     def register_tool(self, spec: ToolSpec) -> None:
         """注册单个工具并校验关联模式的风险策略。"""
         if spec.modes:
@@ -170,8 +178,6 @@ class AgentRuntimeApp:
         modes: Iterable[str] = (),
     ) -> ToolGraph:
         """一行装配渐进式工具披露闭环（结果预算裁剪 + 披露 Hook + search/expand 元工具）并返回 ToolGraph。"""
-        all_specs = list(self.registry._tools.values())
-        graph = build_tool_graph(all_specs)
         if include_result_budget:
             self.register_hook(ToolResultBudgetHook(max_chars=max_result_chars))
         eff_packs = (
@@ -179,12 +185,14 @@ class AgentRuntimeApp:
             if allowed_packs is not None
             else (list(pack_descriptions.keys()) if pack_descriptions else None)
         )
-        self.register_hook(ProgressiveDisclosureHook(allowed_packs=eff_packs))
+        self.register_hook(ProgressiveDisclosureHook(allowed_packs=eff_packs, registry=self.registry))
         if include_search:
             self.register_tool(
                 create_search_tools_spec(
                     self.registry,
-                    graph_provider=lambda: build_tool_graph(list(self.registry._tools.values())),
+                    graph_provider=lambda: build_tool_graph(self.registry.list_all_specs()),
+                    mode_resolver=self.get_mode,
+                    allowed_packs=eff_packs,
                     modes=modes,
                 )
             )
@@ -194,9 +202,12 @@ class AgentRuntimeApp:
                     self.registry,
                     pack_descriptions=pack_descriptions,
                     allowed_packs=eff_packs,
+                    mode_resolver=self.get_mode,
                     modes=modes,
                 )
             )
+        graph = build_tool_graph(self.registry.list_all_specs())
+        self.kernel.set_tool_graph(graph)
         return graph
 
     def register_executor(self, handler: AsyncExecutionHandler) -> None:
@@ -263,6 +274,7 @@ class AgentRuntimeApp:
                 ctx,
                 parent_step_id=ctx.current_step_id,
                 event_callback=ctx.emit_event,
+                is_cancelled=ctx.extras.get("_is_cancelled"),
             )
             return ToolResult(
                 ok=res.ok,
@@ -289,6 +301,9 @@ class AgentRuntimeApp:
         turn: TurnInput | None = None,
     ) -> AgentContext:
         """构造单轮运行时 AgentContext。"""
+        metadata = dict(turn.metadata) if turn else {}
+        if turn is not None and turn.message and "latest_user_text" not in metadata:
+            metadata["latest_user_text"] = turn.message
         return AgentContext(
             user_id=user_id,
             username=username,
@@ -298,7 +313,7 @@ class AgentRuntimeApp:
             run_id=run_id or f"run_{uuid.uuid4().hex[:10]}",
             llm=self.llm,
             hitl_resolution=turn.hitl_resolution if turn else None,
-            metadata=dict(turn.metadata) if turn else {},
+            metadata=metadata,
         )
 
     async def run_turn(

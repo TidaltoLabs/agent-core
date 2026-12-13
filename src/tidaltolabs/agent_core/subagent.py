@@ -92,6 +92,9 @@ class SubagentFrameProjector:
             "cached_tokens": 0,
         }
         self.observations: list[str] = []
+        self.failed: bool = False
+        self.error_code: str | None = None
+        self.error_message: str | None = None
 
     async def handle_frame(self, frame: SseEventFrame) -> None:
         """消费单帧 SSE 事件并按需投影至父代理事件通道。"""
@@ -160,7 +163,25 @@ class SubagentFrameProjector:
             return
 
         if ev in {"chart", "custom_artifact", "evidence_table", "evidence_meta"} and self._event_callback is not None:
-            await self._event_callback(ev, data)
+            proj_ev = dict(data)
+            proj_ev.pop("seq", None)
+            await self._event_callback(ev, proj_ev)
+            return
+
+        if ev == "phase_changed":
+            if self._event_callback is not None:
+                proj_phase = dict(data)
+                proj_phase.pop("seq", None)
+                proj_phase["isSubagent"] = True
+                proj_phase["subagentId"] = self._subagent_id
+                await self._event_callback("phase_changed", proj_phase)
+            return
+
+        if ev == "error":
+            self.failed = True
+            self.finish_reason = "error"
+            self.error_code = str(data.get("errorCode") or "SUBAGENT_ERROR")
+            self.error_message = str(data.get("message") or "子代理执行失败")
             return
 
         if ev == "done":
@@ -307,6 +328,23 @@ class SubagentRunner:
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
 
+    @staticmethod
+    def _clone_isolated_dict(raw: Mapping[str, Any], *, drop_keys: frozenset[str] = frozenset()) -> dict[str, Any]:
+        """浅拷贝映射并对其内可变 list/set/dict 容器独立克隆，防止子代理反向污染父级状态。"""
+        cloned: dict[str, Any] = {}
+        for k, v in raw.items():
+            if k in drop_keys:
+                continue
+            if isinstance(v, list):
+                cloned[k] = list(v)
+            elif isinstance(v, set):
+                cloned[k] = set(v)
+            elif isinstance(v, dict):
+                cloned[k] = dict(v)
+            else:
+                cloned[k] = v
+        return cloned
+
     async def _run_inner(
         self,
         spec: SubagentSpec,
@@ -328,8 +366,16 @@ class SubagentRunner:
             run_id=parent_ctx.run_id,
             llm=parent_ctx.llm,
             depth=parent_ctx.depth + 1,
-            metadata=dict(parent_ctx.metadata),
-            extras=dict(parent_ctx.extras),
+            metadata=self._clone_isolated_dict(
+                parent_ctx.metadata,
+                drop_keys=frozenset({"_seen_tool_result_hashes", "_refresh_tools"}),
+            ),
+            extras=self._clone_isolated_dict(
+                parent_ctx.extras,
+                drop_keys=frozenset(
+                    {"emitted_chart_ids", "emitted_artifact_ids", "_budget_nudged_steps", "_executed_tool_steps"}
+                ),
+            ),
             parent_step_id=parent_step_id or parent_ctx.current_step_id or None,
             subagent_id=subagent_id,
             phase="subagent",
@@ -371,8 +417,21 @@ class SubagentRunner:
             parent_step_id=parent_step_id or parent_ctx.current_step_id or "subagent",
             event_callback=event_callback,
         )
-        async for frame in self._kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled):
-            await projector.handle_frame(frame)
+        try:
+            async for frame in self._kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled):
+                await projector.handle_frame(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return SubagentResult(
+                ok=False,
+                summary=f"子任务「{spec.title}」执行异常：{exc}",
+                steps=projector.steps,
+                routed_packs=picked_packs,
+                routing_mode=routing_mode,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                usage=projector.usage,
+            )
 
         latency_ms = int((time.monotonic() - started) * 1000)
         if projector.finish_reason == "cancelled":
@@ -387,12 +446,19 @@ class SubagentRunner:
                 cancelled=True,
             )
 
-        final_text = projector.final_text
-        if self._retry_policy.inspect_draft(final_text).is_malformed_draft:
-            final_text = ""
-        elif final_text:
-            final_text = self._surface_guard.clean(final_text, mode=mode.name)
+        if projector.failed:
+            err_msg = projector.error_message or "子任务执行失败"
+            return SubagentResult(
+                ok=False,
+                summary=f"子任务「{spec.title}」执行异常：{err_msg}",
+                steps=projector.steps,
+                routed_packs=picked_packs,
+                routing_mode=routing_mode,
+                latency_ms=latency_ms,
+                usage=projector.usage,
+            )
 
+        final_text = projector.final_text
         if not final_text:
             if projector.observations:
                 final_text = (
@@ -423,6 +489,7 @@ class PolymorphicSubtaskDispatcher:
         self._runner = runner
         self._specs: dict[str, SubagentSpec] = {}
         self._handlers: dict[str, SubtaskCustomHandler] = {}
+        self._delegate_tool_names: set[str] = {"delegate_subtask", "dispatch_subtask"}
 
     def register_spec(self, subagent_type: str, spec: SubagentSpec) -> None:
         """注册指定类型的预设子代理模板。"""
@@ -443,10 +510,18 @@ class PolymorphicSubtaskDispatcher:
         payload: dict[str, Any] | None = None,
         parent_step_id: str = "",
         event_callback: SubagentEventCallback | None = None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> SubagentResult:
+        if ctx.depth >= self._runner.max_depth:
+            return SubagentResult(
+                ok=False,
+                summary=f"子代理嵌套深度已达上限（max_depth={self._runner.max_depth}），禁止继续向下委派。",
+                steps=0,
+            )
         if subagent_type in self._handlers:
             return await self._handlers[subagent_type](title, goal, dict(payload or {}), mode, ctx)
         tpl = self._specs.get(subagent_type)
+        merged_delegates = frozenset(self._delegate_tool_names)
         spec = (
             SubagentSpec(
                 title=title or tpl.title,
@@ -455,13 +530,17 @@ class PolymorphicSubtaskDispatcher:
                 max_steps=tpl.max_steps,
                 pack_descriptions=tpl.pack_descriptions,
                 core_packs=tpl.core_packs,
-                delegate_tool_names=tpl.delegate_tool_names,
+                delegate_tool_names=tpl.delegate_tool_names | merged_delegates,
                 enable_thinking=tpl.enable_thinking,
                 timeout_sec=tpl.timeout_sec,
                 enable_decision_quality_guard=tpl.enable_decision_quality_guard,
             )
             if tpl is not None
-            else SubagentSpec(title=title or subagent_type, goal=goal)
+            else SubagentSpec(
+                title=title or subagent_type,
+                goal=goal,
+                delegate_tool_names=merged_delegates,
+            )
         )
         return await self._runner.run(
             spec,
@@ -469,6 +548,7 @@ class PolymorphicSubtaskDispatcher:
             ctx,
             parent_step_id=parent_step_id,
             event_callback=event_callback,
+            is_cancelled=is_cancelled if is_cancelled is not None else ctx.extras.get("_is_cancelled"),
         )
 
     def build_tool(
@@ -480,6 +560,7 @@ class PolymorphicSubtaskDispatcher:
     ) -> ToolSpec:
         """生成面向大模型暴露的多态子任务委派工具。"""
         dispatcher = self
+        self._delegate_tool_names.add(name)
 
         @local_tool(
             name=name,
@@ -515,6 +596,7 @@ class PolymorphicSubtaskDispatcher:
                 payload=pl,
                 parent_step_id=ctx.current_step_id,
                 event_callback=ctx.emit_event,
+                is_cancelled=ctx.extras.get("_is_cancelled"),
             )
             return ToolResult(
                 ok=res.ok,

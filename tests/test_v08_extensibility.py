@@ -487,13 +487,15 @@ async def test_subagent_runner_v08_resolvers_and_events() -> None:
     )
     assert res.ok is True
     assert "子任务已核实完成" in res.summary
-    assert len(emitted) == 2
-    assert emitted[0][0] == "subagent_step"
-    assert emitted[0][1]["toolName"] == "ping"
-    assert emitted[0][1]["title"] == "子探:db"
-    assert emitted[0][1]["argsSummary"] == {"target": "db"}
-    assert emitted[1][1]["ok"] is True
-    assert isinstance(emitted[1][1]["latencyMs"], int)
+    sub_steps = [e for e in emitted if e[0] == "subagent_step"]
+    phase_evs = [e for e in emitted if e[0] == "phase_changed"]
+    assert len(sub_steps) == 2
+    assert len(phase_evs) > 0 and all(e[1].get("isSubagent") is True for e in phase_evs)
+    assert sub_steps[0][1]["toolName"] == "ping"
+    assert sub_steps[0][1]["title"] == "子探:db"
+    assert sub_steps[0][1]["argsSummary"] == {"target": "db"}
+    assert sub_steps[1][1]["ok"] is True
+    assert isinstance(sub_steps[1][1]["latencyMs"], int)
 
     await client.aclose()
 

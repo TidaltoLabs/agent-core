@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _IDENTIFIER_RE = re.compile(
-    r"`[^`]*`"
+    r"```[\s\S]*?```"
+    r"|`[^`]*`"
     r"|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b"
     r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
@@ -111,7 +112,12 @@ class ReplyLanguageExitGateHook:
             resolved = self._user_text_resolver(ctx)
             if resolved:
                 return str(resolved)
-        return str(ctx.metadata.get("latest_user_text") or "")
+        return str(
+            ctx.metadata.get("latest_user_text")
+            or ctx.extras.get("_latest_user_text")
+            or ctx.metadata.get("user_message")
+            or ""
+        )
 
     async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
         if not draft_text:

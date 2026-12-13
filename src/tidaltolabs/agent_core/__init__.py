@@ -107,8 +107,10 @@ from tidaltolabs.agent_core.hooks import (
     contains_word_boundary_hint,
 )
 from tidaltolabs.agent_core.kernel import (
+    BudgetNudgeReconciler,
     ContextBudgetReconciler,
     ExternalMessageReconciler,
+    PhaseHandler,
     ProtocolPairingReconciler,
     ReconcileLoopKernel,
     ReconcileResult,
@@ -162,6 +164,7 @@ from tidaltolabs.agent_core.subagent import (
     SubagentRunner,
     SubagentSpec,
 )
+from tidaltolabs.agent_core.tool_batch import ToolBatchExecutor, ToolBatchOutcome
 from tidaltolabs.agent_core.tool_graph import (
     ToolGraph,
     annotate_tool_parameters,
@@ -188,10 +191,11 @@ from tidaltolabs.agent_core.validation import (
     validate_tool_arguments,
 )
 
-__version__ = "1.0.0b1"
+__version__ = "1.0.0b2"
 
 __all__ = [
     "__version__",
+    "BudgetNudgeReconciler",
     "DEFAULT_BUSINESS_FALLBACK_PROFILE",
     "DEFAULT_LANGUAGE_FALLBACK_REPLY",
     "DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER",
@@ -255,6 +259,7 @@ __all__ = [
     "OutputRetryPolicy",
     "OutputSanitizerExitGateHook",
     "OutputSurfaceGuard",
+    "PhaseHandler",
     "PolymorphicSubtaskDispatcher",
     "PreExitGateHook",
     "PreTurnGuardHook",
@@ -294,6 +299,8 @@ __all__ = [
     "ToolAdapter",
     "ToolAuditEvent",
     "ToolAuditListener",
+    "ToolBatchExecutor",
+    "ToolBatchOutcome",
     "ToolCallRequest",
     "ToolDisclosureEffect",
     "ToolExecutionError",

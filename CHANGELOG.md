@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [1.0.0-beta.2] - 2026-12-13
+
+### 架构升级与可靠性/安全修复
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=1.0.0b2` 与 `tidaltolabs-agent-llm>=1.0.0b2`；
+- **12 态真 Level-Triggered 状态机内核重构（`kernel.py` / `phases.py` / `tool_batch.py`）**：
+  - 将原过程式循环改造为 8 个显式非终态 `PhaseHandler`（`IngressPhaseHandler`、`RoutePhaseHandler`、`ReconcilePhaseHandler`、`CallLlmPhaseHandler`、`ActToolsPhaseHandler`、`ExitGatePhaseHandler`、`SynthesisPhaseHandler`、`FinalizePhaseHandler`，覆盖含 `done`/`failed`/`cancelled`/`parked_hitl` 4 个终态在内的完整 12 态图），严格按 `ALLOWED_TRANSITIONS` 验证每步状态跃迁并实时向前端发射第 19 类 SSE 事件 `phase_changed`；
+  - 将 6 类内置 `StateReconciler`（含 `BudgetNudgeReconciler(order=15)`）、统一无工具收口阶段 `synthesis` 与 `ToolBatchExecutor`（`tool_batch.py`：并发信号量限流、幂等/去重/审批拦截、超时取消隔离）解耦落盘，消除 1400 行巨型文件坏味道；
+- **边界防护、出口闸与渐进披露加固（`hooks.py` / `disclosure.py` / `output_guard.py` / `egress_guards.py` / `subagent.py` / `app.py`）**：
+  - 修复 `DecisionPipeline` 下 `PreTurnGuardHook`/`TurnRouterHook`/`TurnFinalizeHook`/`TurnErrorHook` 在 `fail_closed` 与 `CancelledError` 场景的异常边界与信号继承；
+  - 修复 `ProgressiveDisclosureHook` 权限与渐进展开并发一致性；修复 `OutputSurfaceGuard` 脱敏误伤与 `egress_guards` 出口门控超时；`SubagentRunner` 与主代理彻底共享实时 `phase_changed` 与取消信号传递；
+  - `AgentRuntimeApp` 新增公开只读查询接口 `list_modes()` 与 `list_capabilities()`，以及动态挂载扩展方法 `register_reconciler()`。
+
 ## [1.0.0-beta.1] - 2026-12-13
 
 ### 重大架构升级（水平触发内核 + 主从同构）

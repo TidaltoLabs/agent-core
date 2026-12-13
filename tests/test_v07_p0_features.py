@@ -344,12 +344,13 @@ async def test_progressive_pack_engine_callbacks_and_ui_contract() -> None:
     assert isinstance(step_starts[1], StepStartPayload)
     assert step_starts[1].hidden is False and step_starts[1].title == "保存业务变更"
 
-    # HITL 暂停前已严格先落库第 2 步的 assistant_tool_calls
+    # HITL 暂停前已严格先落库第 2 步的 assistant_tool_calls 与暂停未执行工具的配对 tool_results
     assert frames[-1].event == "done" and frames[-1].payload.finish_reason == "hitl_paused"  # type: ignore[union-attr]
     assert persisted_log == [
         ("assistant_tool_calls", ["assistant"]),
         ("tool_results", ["tool"]),
         ("assistant_tool_calls", ["assistant"]),
+        ("tool_results", ["tool"]),
     ]
     await client.aclose()
 

@@ -84,11 +84,13 @@ class ProgressiveDisclosureHook:
         *,
         order: int = 30,
         allowed_packs: Iterable[str] | None = None,
+        registry: ToolRegistry | None = None,
         failure_policy: Literal["fail_open", "fail_closed"] = "fail_open",
     ) -> None:
         self.order = order
         self.failure_policy = failure_policy
         self._allowed_packs = frozenset(allowed_packs) if allowed_packs is not None else None
+        self._registry = registry
 
     async def after_tool(
         self,
@@ -125,7 +127,9 @@ class ProgressiveDisclosureHook:
         if delta is None:
             return AfterToolOutcome(observation_text=obs)
 
-        cur_packs: list[str] = list(ctx.metadata.get("active_packs") or ["core"])
+        raw_packs = ctx.metadata.get("active_packs")
+        has_preset_packs = raw_packs is not None
+        cur_packs: list[str] = list(raw_packs or ()) if has_preset_packs else []
         pack_set = set(cur_packs)
         added_packs: list[str] = []
         for p in delta.add_packs:
@@ -142,17 +146,22 @@ class ProgressiveDisclosureHook:
         extra_set = set(cur_extra)
         added_tools: list[str] = []
         for t_name in delta.add_tools:
-            if t_name and t_name not in extra_set:
-                extra_set.add(t_name)
-                cur_extra.append(t_name)
-                added_tools.append(t_name)
+            if not t_name or t_name in extra_set:
+                continue
+            if self._allowed_packs is not None and self._registry is not None:
+                tool_spec = self._registry.get(t_name)
+                if tool_spec is None or tool_spec.pack not in self._allowed_packs:
+                    continue
+            extra_set.add(t_name)
+            cur_extra.append(t_name)
+            added_tools.append(t_name)
 
         if not added_packs and not added_tools:
             return AfterToolOutcome(observation_text=obs)
 
-        ctx.metadata["active_packs"] = cur_packs
+        if has_preset_packs:
+            ctx.metadata["active_packs"] = cur_packs
         ctx.metadata["extra_tool_names"] = cur_extra
-        ctx.metadata["_refresh_tools"] = True
         return AfterToolOutcome(
             observation_text=obs,
             result_summary={
@@ -162,17 +171,6 @@ class ProgressiveDisclosureHook:
             },
             refresh_tools=True,
         )
-
-
-@dataclass
-class _SearchToolsEffect:
-    """将 `search_tools` 当次命中的工具名记入 `ctx.extras` 并转为 `DisclosureDelta.add_tools`。"""
-
-    key: str = "_last_search_matched_tools"
-
-    def apply(self, arguments: Mapping[str, Any], ctx: AgentContext) -> DisclosureDelta:
-        matched = tuple(str(n) for n in ctx.extras.pop(self.key, ()) if n)
-        return DisclosureDelta(add_tools=matched)
 
 
 @dataclass
@@ -193,19 +191,39 @@ class _ExpandPacksEffect:
         return DisclosureDelta(add_packs=valid)
 
 
+def _resolve_effective_mode(
+    ctx: AgentContext,
+    mode_resolver: Callable[[str], ModeSpec] | None,
+) -> ModeSpec | None:
+    """解析当前上下文的真实 ModeSpec（优先 mode_resolver，其次内核注入，缺失则返回 None 拒绝兜底放行）。"""
+    if mode_resolver is not None:
+        try:
+            resolved = mode_resolver(ctx.mode)
+            if isinstance(resolved, ModeSpec):
+                return resolved
+        except Exception:
+            return None
+    active = ctx.extras.get("_active_mode_spec")
+    if isinstance(active, ModeSpec) and active.name == ctx.mode:
+        return active
+    return None
+
+
 def create_search_tools_spec(
     registry: ToolRegistry,
     *,
     graph_provider: Callable[[], ToolGraph] | None = None,
+    mode_resolver: Callable[[str], ModeSpec] | None = None,
+    allowed_packs: Sequence[str] | None = None,
     name: str = "search_tools",
     pack: str = "core",
     auto_unlock: bool = True,
     max_results: int = 8,
     modes: Iterable[str] = (),
 ) -> ToolSpec:
-    """构建开箱即用的 `search_tools` 元工具（按关键词+ToolGraph 检索并按需自动解锁候选工具）。"""
-    effect = _SearchToolsEffect() if auto_unlock else None
+    """构建开箱即用的 `search_tools` 元工具（按关键词+ToolGraph 检索并将解锁增量安全写入本次 ToolResult）。"""
     eff_limit = max(1, int(max_results))
+    eff_allowed = list(allowed_packs) if allowed_packs is not None else None
 
     @local_tool(
         name=name,
@@ -226,19 +244,23 @@ def create_search_tools_spec(
         display_title="检索可用工具",
         hidden_in_ui=True,
         is_meta=True,
-        effect=effect,
+        effect=None,
     )
     async def _search_tools(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
         query = str(args.get("query") or "").strip()
         req_limit = int(args.get("limit") or eff_limit)
         cap = max(1, min(req_limit, 20))
-        mode_spec = ModeSpec(name=ctx.mode, system_prompt="")
-        all_specs = registry.list_tools(mode_spec, ctx)
+        mode_spec = _resolve_effective_mode(ctx, mode_resolver)
+        if mode_spec is None:
+            return ToolResult(
+                ok=False,
+                error_code="MODE_NOT_RESOLVED",
+                error_message=f"未能解析当前运行模式 {ctx.mode!r}，出于最小权限原则拒绝检索未授权工具",
+            )
+        all_specs = registry.list_tools(mode_spec, ctx, packs=eff_allowed)
         graph = graph_provider() if graph_provider is not None else build_tool_graph(all_specs)
         ranked = rank_tools(query, all_specs, graph, limit=cap)
         names = [s.name for s in ranked]
-        if auto_unlock and names:
-            ctx.extras["_last_search_matched_tools"] = names
         payload = [
             {
                 "name": s.name,
@@ -257,7 +279,11 @@ def create_search_tools_spec(
             for s in ranked
         ]
         summary_text = json.dumps({"matched": payload, "autoUnlocked": auto_unlock}, ensure_ascii=False)
-        return ToolResult(ok=True, data=payload, text=summary_text)
+        summary_payload: dict[str, Any] = {"matched_count": len(names)}
+        if auto_unlock and names:
+            # 写入单次 ToolResult.summary，由 ProgressiveDisclosureHook 按步消费，避免并发共享 ctx.extras 覆写
+            summary_payload["disclosure_delta"] = {"add_tools": names}
+        return ToolResult(ok=True, data=payload, text=summary_text, summary=summary_payload)
 
     return _search_tools
 
@@ -267,6 +293,7 @@ def create_expand_tools_spec(
     *,
     pack_descriptions: Mapping[str, str],
     allowed_packs: Sequence[str] | None = None,
+    mode_resolver: Callable[[str], ModeSpec] | None = None,
     name: str = "expand_tool_access",
     pack: str = "core",
     modes: Iterable[str] = (),
@@ -308,7 +335,13 @@ def create_expand_tools_spec(
         req_list = [raw.strip()] if isinstance(raw, str) else [str(x).strip() for x in raw if str(x).strip()]
         accepted = [p for p in req_list if p in valid_packs]
         rejected = [p for p in req_list if p not in valid_packs]
-        mode_spec = ModeSpec(name=ctx.mode, system_prompt="")
+        mode_spec = _resolve_effective_mode(ctx, mode_resolver)
+        if mode_spec is None:
+            return ToolResult(
+                ok=False,
+                error_code="MODE_NOT_RESOLVED",
+                error_message=f"未能解析当前运行模式 {ctx.mode!r}，出于最小权限原则拒绝扩展工具包",
+            )
         unlocked_names = [
             s.name for s in registry.list_tools(mode_spec, ctx, packs=accepted) if not s.is_meta
         ]

@@ -218,7 +218,9 @@ async def test_intent_guard_with_system1_and_router_shortcuts() -> None:
     f_async = [f async for f in app2.run_turn(TurnInput(message="生成月度报告"))]
     assert any(f.event == "async_task_created" for f in f_async)
     f_direct = [f async for f in app2.run_turn(TurnInput(message="你好"))]
-    assert f_direct[1].payload.delta == "直接回复"  # type: ignore[union-attr]
+    direct_deltas = [f for f in f_direct if f.event == "content_delta"]
+    assert len(direct_deltas) == 1 and direct_deltas[0].payload.delta == "直接回复"  # type: ignore[union-attr]
+    assert [f.payload.to_phase for f in f_direct if f.event == "phase_changed"] == ["route", "finalize", "done"]  # type: ignore[union-attr]
     await client.aclose()
 
 

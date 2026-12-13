@@ -130,7 +130,9 @@ async def test_subagent_depth_lock_and_system1_pack_routing() -> None:
     assert res.ok and res.routing_mode == "system1_packed"
     assert res.routed_packs == ("metrics",)
     assert seen_tools_in_chat[0] == ["query_metrics"]  # search_logs 与 delegate_subtask 均被裁剪/隔离
-    assert len(emitted) == 2 and emitted[0][0] == "subagent_step"
+    sub_steps = [e for e in emitted if e[0] == "subagent_step"]
+    phase_evs = [e for e in emitted if e[0] == "phase_changed"]
+    assert len(sub_steps) == 2 and all(e[1].get("isSubagent") is True for e in phase_evs) and len(phase_evs) > 0
     assert res.summary == "指标均值 88%"
 
     # 深度已=1时拒绝再次派生
@@ -180,7 +182,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "1.0.0b1"
+    assert pkg.__version__ == "1.0.0b2"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))

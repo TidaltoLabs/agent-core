@@ -13,7 +13,12 @@ from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from tidaltolabs.agent_llm import DecisionQuestion
-from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload, strip_dangling_chart_placeholders
+from tidaltolabs.agent_protocol import (
+    HitlOption,
+    HitlRequestPayload,
+    strip_dangling_artifact_placeholders,
+    strip_dangling_chart_placeholders,
+)
 
 from tidaltolabs.agent_core.context import AgentContext, HitlResolution, ToolCallRequest, ToolResult, TurnInput
 from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
@@ -344,7 +349,7 @@ class DecisionPipeline:
                     exc_info=True,
                 )
                 if policy == "fail_closed":
-                    return GuardRefuse("HOOK_GUARD_ERROR", f"安全护栏执行失败：{exc}")
+                    return GuardRefuse("HOOK_GUARD_ERROR", "安全护栏校验异常，请求已被拦截，请稍后重试。")
                 continue
             if isinstance(verdict, (GuardRefuse, GuardSuggestMode)):
                 return verdict
@@ -472,13 +477,18 @@ class DecisionPipeline:
                 outcome.abort_loop = True
                 outcome.abort_reason = part.abort_reason
                 break
+            eff_err_msg = (
+                outcome.observation_text
+                if (not cur_result.ok and outcome.observation_text)
+                else cur_result.error_message
+            )
             cur_result = ToolResult(
                 ok=cur_result.ok,
                 data=cur_result.data,
                 text=outcome.observation_text,
                 summary=cur_result.summary,
                 error_code=cur_result.error_code,
-                error_message=cur_result.error_message,
+                error_message=eff_err_msg,
                 scope_key=cur_result.scope_key,
             )
         return outcome
@@ -567,9 +577,20 @@ class DecisionPipeline:
         mode: ModeSpec,
         ctx: AgentContext,
     ) -> TurnErrorOutcome | None:
-        """按 order 顺序执行异常容错钩子，返回首个非空映射结果。"""
+        """按 order 顺序执行异常容错钩子（带异常隔离），返回首个非空映射结果。"""
         for hook in self.turn_error_hooks:
-            outcome = await hook.on_turn_error(exc, turn, mode, ctx)
+            try:
+                outcome = await hook.on_turn_error(exc, turn, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as hook_exc:
+                logger.warning(
+                    "[agent-core] TurnErrorHook %s 执行异常已隔离：%s",
+                    type(hook).__name__,
+                    hook_exc,
+                    exc_info=True,
+                )
+                continue
             if outcome is not None:
                 return outcome
         return None
@@ -883,12 +904,14 @@ class OutputSanitizerExitGateHook:
                 )
                 return ExitForceContinue(nudge_message=nudge)
         valid_charts = ctx.extras.get("emitted_chart_ids") or ()
+        valid_artifacts = ctx.extras.get("emitted_artifact_ids") or ()
         cleaned = draft_text
         if self._surface_guard is not None:
             cleaned = self._surface_guard.clean(cleaned, mode=mode.name)
             cleaned = self._surface_guard.strip_dangling_placeholders(cleaned, valid_charts)
         else:
             cleaned = strip_dangling_chart_placeholders(cleaned, valid_charts)
+        cleaned = strip_dangling_artifact_placeholders(cleaned, valid_artifacts)
         cleaned = self._sanitizer.sanitize_text(cleaned)
         return ExitAccept(final_text=cleaned)
 

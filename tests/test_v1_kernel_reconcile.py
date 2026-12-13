@@ -271,14 +271,18 @@ async def test_progressive_disclosure_meta_tools_and_result_budget() -> None:
         ctx.metadata["_seen_tool_result_hashes"]
     ) == 1
 
-    # 额外验证 expand_tool_access 与 search_tools 单独调用
-    expand_spec = create_expand_tools_spec(app.registry, pack_descriptions={"kpi": "KPI"})
+    # 额外验证 expand_tool_access 与 search_tools 单独调用（显式绑定 mode_resolver；未绑定则 fail-closed）
+    expand_spec = create_expand_tools_spec(
+        app.registry,
+        pack_descriptions={"kpi": "KPI"},
+        mode_resolver=app.get_mode,
+    )
     exp_res = await expand_spec.handler({"packs": ["kpi"]}, ctx)
     assert exp_res.ok and "query_secret_kpi" in exp_res.data["unlockedTools"]
     bad_exp = await expand_spec.handler({"packs": ["unknown"]}, ctx)
     assert not bad_exp.ok and bad_exp.error_code == "INVALID_TOOL_PACK"
 
-    search_spec = create_search_tools_spec(app.registry)
+    search_spec = create_search_tools_spec(app.registry, mode_resolver=app.get_mode)
     sr_res = await search_spec.handler({"query": "KPI"}, ctx)
     assert sr_res.ok and sr_res.data[0]["name"] == "query_secret_kpi"
     await app.aclose()

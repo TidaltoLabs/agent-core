@@ -198,8 +198,23 @@ async def test_after_tool_retry_warn_masked_and_post_hitl_pause() -> None:
 
     frames = [f async for f in app.run_turn(TurnInput(message="查采油厂数据"))]
     events = [f.event for f in frames]
-    assert events == ["run_started", "step_start", "step_retry", "step_end", "hitl_request", "done"]
-    step_end = frames[3].payload
+    assert [ev for ev in events if ev != "phase_changed"] == [
+        "run_started",
+        "step_start",
+        "step_retry",
+        "step_end",
+        "hitl_request",
+        "done",
+    ]
+    assert [f.payload.to_phase for f in frames if f.event == "phase_changed"] == [  # type: ignore[union-attr]
+        "route",
+        "reconcile",
+        "call_llm",
+        "act_tools",
+        "finalize",
+        "parked_hitl",
+    ]
+    step_end = [f.payload for f in frames if f.event == "step_end"][0]
     assert step_end.status == "warn"  # type: ignore[union-attr]
     assert step_end.masked is True  # type: ignore[union-attr]
     assert step_end.result_summary == {"candidateCount": 2}  # type: ignore[union-attr]

@@ -33,7 +33,7 @@ _DEFAULT_PRELUDE_BOUNDARY_RE = re.compile(
     r"(?:好的[，,]?\s*(?:我)?)?(?:现在(?:我)?(?:可以|来)(?:给出|整理|输出)(?:完整|最终)?(?:的)?(?:回答|答案|结论)(?:了)?|下面(?:我)?(?:为您)?(?:给出|整理|输出)(?:完整|最终)(?:的)?(?:回答|答案|结论))[。：:]\s*\n+"
 )
 _DEFAULT_PRELUDE_TECH_SIGNAL_RE = re.compile(
-    r"(?:\b(?:ws|data|ops)_[a-z0-9_]+\b|\b(?:ods|dwd|dim|dws|ads)_[a-z0-9_]+\b|\borg_code\b|\bsubject_ref\b|子树规模|让我结合之前|从结果中我可以确认)"
+    r"(?:\b(?:tool_call|tool_calls|json|sql|api|rpc)\b|让我结合之前|从结果中我可以确认|调用工具结果)"
 )
 
 
@@ -160,8 +160,10 @@ class OutputSurfaceGuard:
             )
         elif term_map:
             for raw_term, friendly_term in term_map.items():
+                escaped = re.escape(raw_term)
+                pat = rf"\b{escaped}\b" if (raw_term.isascii() and raw_term.replace("_", "").isalnum()) else escaped
                 cleaned = re.sub(
-                    rf"\b{re.escape(raw_term)}\b",
+                    pat,
                     friendly_term,
                     cleaned,
                     flags=re.IGNORECASE,
