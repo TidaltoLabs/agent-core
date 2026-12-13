@@ -73,11 +73,13 @@ class SubagentFrameProjector:
         subagent_title: str,
         parent_step_id: str,
         event_callback: SubagentEventCallback | None = None,
+        emit_phase_changed: bool = True,
     ) -> None:
         self._subagent_id = subagent_id
         self._subagent_title = subagent_title
         self._parent_step_id = parent_step_id or "subagent"
         self._event_callback = event_callback
+        self._emit_phase_changed = emit_phase_changed
         self._step_counters: dict[int, int] = defaultdict(int)
         self._step_id_map: dict[str, str] = {}
         self._step_tool_name: dict[str, str] = {}
@@ -143,7 +145,7 @@ class SubagentFrameProjector:
             proj_id = self._step_id_map.get(raw_id, raw_id)
             tool_name = self._step_tool_name.get(raw_id, "")
             status = str(data.get("status") or ("ok" if data.get("ok") else "error"))
-            norm_status = "error" if status == "warn" else status
+            norm_status = status if status in {"running", "ok", "error", "cached", "blocked", "warn"} else "error"
             if self._event_callback is not None:
                 end_ev: dict[str, Any] = {
                     "parentStepId": self._parent_step_id,
@@ -169,7 +171,7 @@ class SubagentFrameProjector:
             return
 
         if ev == "phase_changed":
-            if self._event_callback is not None:
+            if self._emit_phase_changed and self._event_callback is not None:
                 proj_phase = dict(data)
                 proj_phase.pop("seq", None)
                 proj_phase["isSubagent"] = True
@@ -220,12 +222,14 @@ class SubagentRunner:
         step_options_resolver: StepOptionsResolver | None = None,
         step_presentation_resolver: StepPresentationResolver | None = None,
         kernel: ReconcileLoopKernel | None = None,
+        emit_phase_changed: bool = True,
     ) -> None:
         self._registry = registry
         self._compaction = compaction or ContextGovernance()
         self._pipeline = pipeline or DecisionPipeline()
         self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1)
         self._surface_guard = surface_guard or OutputSurfaceGuard()
+        self._emit_phase_changed = emit_phase_changed
         self._kernel = kernel or ReconcileLoopKernel(
             registry=self._registry,
             pipeline=self._pipeline,
@@ -307,6 +311,8 @@ class SubagentRunner:
                 steps=0,
             )
 
+        # 兜底继承父轮取消探针，避免直接调用 SubagentRunner.run() 未显式传参时子代理失控
+        eff_is_cancelled = is_cancelled if is_cancelled is not None else parent_ctx.extras.get("_is_cancelled")
         try:
             return await asyncio.wait_for(
                 self._run_inner(
@@ -316,7 +322,7 @@ class SubagentRunner:
                     started=started,
                     parent_step_id=parent_step_id,
                     event_callback=event_callback,
-                    is_cancelled=is_cancelled,
+                    is_cancelled=eff_is_cancelled,
                 ),
                 timeout=max(1.0, float(spec.timeout_sec)),
             )
@@ -416,6 +422,7 @@ class SubagentRunner:
             subagent_title=spec.title,
             parent_step_id=parent_step_id or parent_ctx.current_step_id or "subagent",
             event_callback=event_callback,
+            emit_phase_changed=self._emit_phase_changed,
         )
         try:
             async for frame in self._kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled):

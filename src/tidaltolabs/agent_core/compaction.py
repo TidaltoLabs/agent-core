@@ -55,6 +55,8 @@ class CompactionConfig:
     min_compact_gain_ratio: float = MIN_COMPACT_GAIN_RATIO
     tightened_keep_tool_rounds: int = TIGHTENED_KEEP_TOOL_ROUNDS
     default_context_window: int = 128_000
+    enable_tier1_pruning: bool = True
+    enable_tier2_summary: bool = True
 
 
 @dataclass(frozen=True)

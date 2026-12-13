@@ -233,6 +233,7 @@ class TurnState:
     error_outcome: Any | None = None
     active_llm_slot: str | None = None
     last_compacted_msg_count: int = 0
+    tier2_compaction_failed: bool = False
     rolling_summary: str | None = None
     compacted_layers: list[str] = field(default_factory=list)
     budget_nudged_steps: set[int] = field(default_factory=set)
@@ -567,7 +568,37 @@ class ContextBudgetReconciler:
         try:
             cap = state.ctx.llm.resolve_capability(slot, is_slot=True)
             if cap.context_window > 0:
-                return int(cap.context_window)
+                if getattr(cap, "window_source", None) is not None:
+                    return int(cap.context_window)
+                # window_source 为 None 时：区分“未知模型默认 32K 兜底”与“ModelSpec/compat 显式声明小窗/大窗”
+                if int(cap.context_window) not in {32_000, 32_768}:
+                    return int(cap.context_window)
+                # 若 cap 恰好为 32K 兜底值，进一步核查底层 ModelSpec 是否显式配置了该窗口
+                cfg_obj = getattr(state.ctx.llm, "config", None)
+                slots_map = getattr(cfg_obj, "slots", None)
+                models_map = getattr(cfg_obj, "models", None)
+                raw_overrides = getattr(state.ctx.llm, "_slot_overrides", None)
+                slot_overrides = (
+                    raw_overrides.get()
+                    if raw_overrides is not None
+                    and hasattr(raw_overrides, "get")
+                    and not isinstance(raw_overrides, Mapping)
+                    else raw_overrides
+                )
+                if isinstance(slots_map, Mapping) and isinstance(models_map, Mapping):
+                    override_target = slot_overrides.get(slot) if isinstance(slot_overrides, Mapping) else None
+                    binding = slots_map.get(slot)
+                    target_id = override_target or (getattr(binding, "primary", None) if binding is not None else slot)
+                    spec_obj = models_map.get(target_id) if target_id else None
+                    if spec_obj is not None:
+                        compat_map = getattr(spec_obj, "compat", None)
+                        has_compat_ctx = (
+                            isinstance(compat_map, Mapping)
+                            and compat_map.get("context_window") is not None
+                        )
+                        spec_ctx = getattr(spec_obj, "context_window", 128_000)
+                        if has_compat_ctx or (isinstance(spec_ctx, int) and spec_ctx != 128_000):
+                            return int(cap.context_window)
         except Exception:
             pass
         return cfg_default
@@ -588,13 +619,15 @@ class ContextBudgetReconciler:
         changed = False
         before_tokens = estimate_messages_tokens(state.messages)
 
-        # 当本轮有新消息追加时重置压缩增益锁，允许再次触发窗口治理
+        # 当本轮有新消息追加时重置常规增益锁；若 Tier 2 已故障熔断则本轮不再解锁重复报错
         if len(state.messages) > state.last_compacted_msg_count:
             state.compaction_helped_last = True
             state.tier1_compaction_helped_last = True
-            state.tier2_compaction_helped_last = True
+            if not state.tier2_compaction_failed:
+                state.tier2_compaction_helped_last = True
 
         # 1. 高水位微压缩（保持 on_micro_compacted 钩子契约）
+        micro_notified = False
         state.messages, compacted_cnt = self._compaction.maybe_micro_compact(
             state.messages,
             trigger_tokens=state.ctx.metadata.get("_micro_compact_trigger_tokens"),
@@ -602,13 +635,16 @@ class ContextBudgetReconciler:
         if compacted_cnt > 0:
             changed = True
             triggered_layers.append("micro")
+            state.last_compacted_msg_count = len(state.messages)
             if self._on_micro_compacted is not None:
                 notes = self._on_micro_compacted(compacted_cnt, state.step, state.ctx)
                 if inspect.isawaitable(notes):
                     notes = await notes
+                micro_notified = True
                 if notes:
                     state.messages.extend(notes)
                     extra_notes.extend(notes)
+                    state.last_compacted_msg_count = len(state.messages)
 
         # 2. 计入 tools_schema 常量偏移核算真实上下文占用
         cfg = self._compaction._cfg
@@ -624,7 +660,16 @@ class ContextBudgetReconciler:
         )
         state.budget_tier = tier
 
-        if tier >= 1 and state.tier1_compaction_helped_last:
+        # KV 前缀缓存守护：在未达硬水位（tier < 3）且消息量仍低于 micro_compact_trigger_tokens 时，
+        # 禁止 Tier 1 抢跑裁剪历史工具输出，确保 0 ~ micro_compact_trigger_tokens 区间零误剪
+        raw_micro_override = state.ctx.metadata.get("_micro_compact_trigger_tokens")
+        micro_trigger = max(
+            64,
+            int(raw_micro_override if raw_micro_override is not None else cfg.micro_compact_trigger_tokens),
+        )
+        tier1_allowed_by_watermark = msg_tokens >= micro_trigger or tier >= 3
+
+        if cfg.enable_tier1_pruning and tier >= 1 and tier1_allowed_by_watermark and state.tier1_compaction_helped_last:
             keep_rounds = cfg.tightened_keep_tool_rounds if tier == 1 else max(1, cfg.tightened_keep_tool_rounds - 1)
             pruned, p_cnt = apply_active_window_pruning(state.messages, keep_recent_tool_rounds=keep_rounds)
             if p_cnt > 0:
@@ -638,10 +683,19 @@ class ContextBudgetReconciler:
                 state.last_compacted_msg_count = len(state.messages)
                 changed = True
                 triggered_layers.append("tier1_prune")
+                if self._on_micro_compacted is not None and not micro_notified:
+                    notes = self._on_micro_compacted(p_cnt, state.step, state.ctx)
+                    if inspect.isawaitable(notes):
+                        notes = await notes
+                    micro_notified = True
+                    if notes:
+                        state.messages.extend(notes)
+                        extra_notes.extend(notes)
+                        state.last_compacted_msg_count = len(state.messages)
                 # Tier 1 裁剪完成后重算真实水位档位再决定是否进入 Tier 2
                 tier = decide_budget_tier(
                     BudgetAccount(
-                        messages_tokens=after_pruned_tokens,
+                        messages_tokens=estimate_messages_tokens(state.messages),
                         tools_tokens=tools_tokens,
                         window=window,
                     ).ratio,
@@ -655,7 +709,13 @@ class ContextBudgetReconciler:
         keep_recent = max(2, cfg.keep_recent_history_messages)
         non_sys = [m for m in state.messages if m.role != "system"]
         sys_prefix = [m for m in state.messages if m.role == "system"]
-        if tier >= 2 and state.tier2_compaction_helped_last and len(non_sys) > keep_recent:
+        if (
+            cfg.enable_tier2_summary
+            and tier >= 2
+            and not state.tier2_compaction_failed
+            and state.tier2_compaction_helped_last
+            and len(non_sys) > keep_recent
+        ):
             before_t2 = estimate_messages_tokens(state.messages)
             compactor_slot = (
                 state.mode.model_slots.get("compactor")
@@ -663,14 +723,23 @@ class ContextBudgetReconciler:
                 or state.spec.default_slot
                 or "chat.main"
             )
-            outcome = await self._compaction.maybe_compact_history(
-                llm=state.ctx.llm,
-                compactor_slot=compactor_slot,
-                existing_summary=state.rolling_summary,
-                history=non_sys,
-                force=True,
-            )
-            if outcome.compacted and outcome.summary:
+            try:
+                outcome = await self._compaction.maybe_compact_history(
+                    llm=state.ctx.llm,
+                    compactor_slot=compactor_slot,
+                    existing_summary=state.rolling_summary,
+                    history=non_sys,
+                    force=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[agent-core] Tier 2 滚动摘要失败，本轮熔断不再重复调用：%s", exc, exc_info=True)
+                state.tier2_compaction_failed = True
+                state.tier2_compaction_helped_last = False
+                state.last_compacted_msg_count = len(state.messages)
+                outcome = None
+            if outcome is not None and outcome.compacted and outcome.summary:
                 summarized = [
                     *sys_prefix,
                     LlmMessage.text("user", f"【历史对话工作记忆摘要】\n{outcome.summary}"),

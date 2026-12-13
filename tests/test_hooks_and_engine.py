@@ -287,7 +287,11 @@ async def test_v03_three_stage_intent_guard_and_cooperative_cancel() -> None:
     ctx_fast = app.create_context(user_id=1, username="u1", mode="data")
     # "prom" 词边界匹配成功，而 "prompt" 不会误命中 fast_allow
     g_prom = await app.pipeline.run_pre_turn_guards(TurnInput(message="查 prom 指标"), app.get_mode("data"), ctx_fast)
-    assert g_prom.kind == "allow" and g_prom.enriched_signals.get("guard_source") == "rule_fast_allow"
+    assert (
+        g_prom.kind == "allow"
+        and g_prom.enriched_signals.get("guard_source") == "rule"
+        and g_prom.enriched_signals.get("guard_rule_stage") == "fast_allow"
+    )
 
     g_cross = await app.pipeline.run_pre_turn_guards(
         TurnInput(message="看下 airflow prompt"), app.get_mode("data"), ctx_fast

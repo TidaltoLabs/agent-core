@@ -181,6 +181,22 @@ class TurnRunContext:
         extra_done: dict[str, Any] = {}
 
         if spec.run_turn_finalizers and self.kernel._pipeline.turn_finalizers:
+            preview_transitions = [t.model_dump(by_alias=True, mode="json") for t in self.state.transitions]
+            if self.state.phase != terminal_phase:
+                preview_transitions.append(
+                    {
+                        "fromPhase": self.state.phase,
+                        "toPhase": terminal_phase,
+                        "step": self.state.step,
+                        "reason": "turn_cancelled" if terminal_phase == "cancelled" else finish_reason,
+                        "timestampMs": int(time.time() * 1000),
+                    }
+                )
+            fin_telemetry = dict(eff_telemetry)
+            fin_telemetry["phase"] = terminal_phase
+            fin_telemetry["transitions"] = preview_transitions
+            if self.state.compacted_layers:
+                fin_telemetry.setdefault("compactedLayers", list(self.state.compacted_layers))
             summary = TurnSummary(
                 final_text=final_text,
                 finish_reason=finish_reason,
@@ -188,8 +204,11 @@ class TurnRunContext:
                 total_steps=total_steps,
                 total_ms=int((time.monotonic() - self.turn_started) * 1000),
                 executed_tool_steps=self.state.executed_tool_steps,
-                telemetry=dict(eff_telemetry),
+                telemetry=fin_telemetry,
                 reason_detail=reason_detail,
+                phase=terminal_phase,
+                transitions=tuple(preview_transitions),
+                compacted_layers=tuple(self.state.compacted_layers),
             )
             fin_box: list[Any] = []
             async for ev_frame in self.iter_with_sink(
@@ -297,6 +316,7 @@ class IngressPhaseHandler:
                 state.terminal_reason = "refused"
                 state.draft_text = guard_verdict.message
                 run.persist_final_answer = False
+                run.enriched_signals.update(guard_verdict.enriched_signals)
                 run.enriched_signals["errorCode"] = guard_verdict.error_code
                 f = await run.transition("finalize", reason="guard_refused")
                 if f is not None:
@@ -307,6 +327,7 @@ class IngressPhaseHandler:
                 state.terminal_reason = "refused"
                 state.draft_text = guard_verdict.message
                 run.persist_final_answer = False
+                run.enriched_signals.update(guard_verdict.enriched_signals)
                 run.enriched_signals["suggestedMode"] = guard_verdict.target_mode
                 f = await run.transition("finalize", reason="guard_suggest_mode")
                 if f is not None:
@@ -419,12 +440,22 @@ class RoutePhaseHandler:
         suffix_blocks = list(run.user_directives)
         if turn.hitl_resolution is not None:
             h_res: HitlResolution = turn.hitl_resolution
-            suffix_blocks.append(
-                f"[系统 HITL 交互确认回执] request_id={h_res.request_id}, "
-                f"selected_option_id={h_res.selected_option_id}, "
-                f"approved={h_res.approved}, "
-                f"payload={json.dumps(h_res.payload, ensure_ascii=False)}"
-            )
+            parts = [
+                f"[系统 HITL 交互确认回执] request_id={h_res.request_id}",
+                f"action={h_res.action}",
+                f"approved={h_res.approved}",
+            ]
+            if h_res.selected_option_id:
+                parts.append(f"selected_option_id={h_res.selected_option_id}")
+            if h_res.custom_input:
+                parts.append(f"custom_input={h_res.custom_input}")
+            if h_res.payload:
+                parts.append(f"payload={json.dumps(h_res.payload, ensure_ascii=False)}")
+            if h_res.action == "revise":
+                parts.append("指示=用户请求按上述修订意见/自定义输入调整方案后再次确认，请勿直接按旧方案提交执行。")
+            elif h_res.action == "cancel":
+                parts.append("指示=用户已取消本次操作，请简洁确认取消且不要继续执行后续动作。")
+            suffix_blocks.append(", ".join(parts))
         state.messages = run.kernel._compaction.build_initial_messages(
             system_prefix=system_prefix,
             history=turn.history,
@@ -759,7 +790,13 @@ class ExitGatePhaseHandler:
             return
 
         if spec.run_pre_exit_gates:
-            gate_verdict = await run.kernel._pipeline.run_pre_exit_gates(step_text, mode, ctx)
+            gate_box: list[Any] = []
+            async for ev_frame in run.iter_with_sink(
+                run.kernel._pipeline.run_pre_exit_gates(step_text, mode, ctx),
+                gate_box,
+            ):
+                yield ev_frame
+            gate_verdict = gate_box[0]
             if isinstance(gate_verdict, ExitForceContinue) and run.exit_nudge_count < cfg.max_exit_nudges:
                 run.exit_nudge_count += 1
                 state.retry_budget["exit_nudge"] = run.exit_nudge_count
@@ -937,7 +974,13 @@ class SynthesisPhaseHandler:
                 yield run.next_frame("content_delta", {"delta": final_text})
         else:
             if spec.run_pre_exit_gates:
-                gate_out = await run.kernel._pipeline.run_pre_exit_gates(synth_raw, mode, ctx)
+                synth_gate_box: list[Any] = []
+                async for ev_frame in run.iter_with_sink(
+                    run.kernel._pipeline.run_pre_exit_gates(synth_raw, mode, ctx),
+                    synth_gate_box,
+                ):
+                    yield ev_frame
+                gate_out = synth_gate_box[0]
                 cand_text = gate_out.final_text if hasattr(gate_out, "final_text") else synth_raw
             else:
                 cand_text = synth_raw

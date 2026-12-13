@@ -15,12 +15,19 @@ EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 @dataclass(frozen=True)
 class HitlResolution:
-    """用户对 HITL 暂停卡做出的点选、动态表单或审批回执。"""
+    """用户对 HITL 暂停卡做出的点选、动态表单、多轮修订、自定义输入或取消回执。"""
 
     request_id: str
-    selected_option_id: str
+    selected_option_id: str = ""
     approved: bool = True
     payload: dict[str, Any] = field(default_factory=dict)
+    action: Literal["confirm", "revise", "cancel"] = "confirm"
+    custom_input: str | None = None
+
+    def __post_init__(self) -> None:
+        # 显式取消操作与 approved=False 语义等价，避免下游 Hook 或提示词读到矛盾值
+        if self.action == "cancel" and self.approved:
+            object.__setattr__(self, "approved", False)
 
 
 @dataclass(frozen=True)

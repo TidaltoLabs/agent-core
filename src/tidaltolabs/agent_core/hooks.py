@@ -45,6 +45,7 @@ class GuardRefuse:
     error_code: str
     message: str
     kind: Literal["refuse"] = "refuse"
+    enriched_signals: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ class GuardSuggestMode:
     target_mode: str
     message: str
     kind: Literal["suggest_mode"] = "suggest_mode"
+    enriched_signals: dict[str, Any] = field(default_factory=dict)
 
 
 GuardVerdict = GuardAllow | GuardRefuse | GuardSuggestMode
@@ -219,7 +221,7 @@ class PreExitGateHook(Protocol):
 
 @dataclass(frozen=True)
 class TurnSummary:
-    """传递给 TurnFinalizeHook 的单轮执行终态摘要。"""
+    """传递给 TurnFinalizeHook 的单轮执行终态摘要（含目标终态 phase 与 LT 跃迁轨迹）。"""
 
     final_text: str
     finish_reason: str
@@ -229,6 +231,9 @@ class TurnSummary:
     executed_tool_steps: int
     telemetry: dict[str, Any] = field(default_factory=dict)
     reason_detail: str | None = None
+    phase: str | None = None
+    transitions: tuple[dict[str, Any], ...] = ()
+    compacted_layers: tuple[str, ...] = ()
 
 
 @dataclass
@@ -349,10 +354,26 @@ class DecisionPipeline:
                     exc_info=True,
                 )
                 if policy == "fail_closed":
-                    return GuardRefuse("HOOK_GUARD_ERROR", "安全护栏校验异常，请求已被拦截，请稍后重试。")
+                    return GuardRefuse(
+                        "HOOK_GUARD_ERROR",
+                        "安全护栏校验异常，请求已被拦截，请稍后重试。",
+                        enriched_signals=dict(merged_signals),
+                    )
                 continue
-            if isinstance(verdict, (GuardRefuse, GuardSuggestMode)):
-                return verdict
+            if isinstance(verdict, GuardRefuse):
+                combined = {**merged_signals, **verdict.enriched_signals}
+                return GuardRefuse(
+                    error_code=verdict.error_code,
+                    message=verdict.message,
+                    enriched_signals=combined,
+                )
+            if isinstance(verdict, GuardSuggestMode):
+                combined = {**merged_signals, **verdict.enriched_signals}
+                return GuardSuggestMode(
+                    target_mode=verdict.target_mode,
+                    message=verdict.message,
+                    enriched_signals=combined,
+                )
             merged_signals.update(verdict.enriched_signals)
         return GuardAllow(enriched_signals=merged_signals)
 
@@ -538,6 +559,9 @@ class DecisionPipeline:
                 executed_tool_steps=summary.executed_tool_steps,
                 telemetry=cur_telemetry,
                 reason_detail=summary.reason_detail,
+                phase=summary.phase,
+                transitions=summary.transitions,
+                compacted_layers=summary.compacted_layers,
             )
             policy = getattr(hook, "failure_policy", "fail_open")
             try:
@@ -658,7 +682,11 @@ class IntentGuardHook:
         low = (turn.message or "").lower()
         for kw in self._blocked_keywords:
             if kw in low:
-                return GuardRefuse("GUARD_BLOCKED_KEYWORD", "当前请求超出助手允许的服务边界。")
+                return GuardRefuse(
+                    "GUARD_BLOCKED_KEYWORD",
+                    "当前请求超出助手允许的服务边界。",
+                    enriched_signals={"guard_source": "rule", "guard_rule_stage": "blocked_keyword"},
+                )
 
         # Stage 1：确定性快通与跨模式引导（如同时命中双模式关键词且配置了冲突仲裁器，则先仲裁）
         matched_fast = next((tok for tok in self._fast_allow_hints if contains_word_boundary_hint(low, tok)), None)
@@ -679,7 +707,11 @@ class IntentGuardHook:
 
         if matched_fast is not None:
             return GuardAllow(
-                enriched_signals={"guard_source": "rule_fast_allow", "matched_rule": matched_fast}
+                enriched_signals={
+                    "guard_source": "rule",
+                    "guard_rule_stage": "fast_allow",
+                    "matched_rule": matched_fast,
+                }
             )
 
         if matched_cross_target is not None:
@@ -687,7 +719,11 @@ class IntentGuardHook:
                 matched_cross_target,
                 f"当前问题更适合在「{matched_cross_target}」模式下处理，建议切换后继续提问。",
             )
-            return GuardSuggestMode(target_mode=matched_cross_target, message=msg)
+            return GuardSuggestMode(
+                target_mode=matched_cross_target,
+                message=msg,
+                enriched_signals={"guard_source": "rule", "guard_rule_stage": "cross_mode"},
+            )
 
         if self._use_system1:
             slot = mode.model_slots.get("guard_decision", "decision.guard")
@@ -717,7 +753,11 @@ class IntentGuardHook:
                 if res.ok:
                     inj = res.get("prompt_injection")
                     if inj and inj.diagnostics.healthy and (inj.noul or 0.0) >= self._min_confidence:
-                        return GuardRefuse("GUARD_PROMPT_INJECTION", "检测到疑似越权或指令注入，已拦截本次请求。")
+                        return GuardRefuse(
+                            "GUARD_PROMPT_INJECTION",
+                            "检测到疑似越权或指令注入，已拦截本次请求。",
+                            enriched_signals={"guard_source": "decision_model"},
+                        )
 
                     scope_ans = res.get("scope")
                     if (
@@ -726,7 +766,11 @@ class IntentGuardHook:
                         and scope_ans.choice == "out_of_scope"
                         and scope_ans.confidence >= self._min_confidence
                     ):
-                        return GuardRefuse("GUARD_OUT_OF_SCOPE", self._refuse_message)
+                        return GuardRefuse(
+                            "GUARD_OUT_OF_SCOPE",
+                            self._refuse_message,
+                            enriched_signals={"guard_source": "decision_model"},
+                        )
 
                     extra_answers = {
                         qk: {
