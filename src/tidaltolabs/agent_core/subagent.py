@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 import uuid
@@ -12,8 +13,16 @@ from typing import Any
 
 from tidaltolabs.agent_llm import ChatOptions, DecisionQuestion, LlmContentBlock, LlmMessage
 
-from tidaltolabs.agent_core.compaction import ContextGovernance
+from tidaltolabs.agent_core.compaction import ContextGovernance, estimate_messages_tokens
 from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult
+from tidaltolabs.agent_core.engine import (
+    StepLlmDirective,
+    StepOptionsContext,
+    StepOptionsResolver,
+    StepPresentationResolver,
+    compose_tool_observation,
+    normalize_tool_args,
+)
 from tidaltolabs.agent_core.hooks import (
     DecisionPipeline,
     ToolPauseHitl,
@@ -73,12 +82,48 @@ class SubagentRunner:
         pipeline: DecisionPipeline | None = None,
         retry_policy: OutputRetryPolicy | None = None,
         surface_guard: OutputSurfaceGuard | None = None,
+        step_options_resolver: StepOptionsResolver | None = None,
+        step_presentation_resolver: StepPresentationResolver | None = None,
     ) -> None:
         self._registry = registry
         self._compaction = compaction or ContextGovernance()
         self._pipeline = pipeline
         self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1)
         self._surface_guard = surface_guard or OutputSurfaceGuard()
+        self._step_options_resolver = step_options_resolver
+        self._step_presentation_resolver = step_presentation_resolver
+
+    async def _resolve_step_llm(
+        self,
+        *,
+        step: int,
+        is_synthesis: bool,
+        messages: list[LlmMessage],
+        usage_totals: dict[str, int],
+        executed_tool_calls: int,
+        base_enable_thinking: bool,
+        mode: ModeSpec,
+        ctx: AgentContext,
+        default_slot: str,
+    ) -> tuple[Any, ChatOptions]:
+        if self._step_options_resolver is not None:
+            step_ctx = StepOptionsContext(
+                step=step,
+                is_synthesis=is_synthesis,
+                estimated_tokens=estimate_messages_tokens(messages),
+                total_prompt_tokens=usage_totals["prompt_tokens"],
+                total_completion_tokens=usage_totals["completion_tokens"],
+                total_cached_tokens=usage_totals["cached_tokens"],
+                executed_tool_steps=executed_tool_calls,
+                base_enable_thinking=base_enable_thinking,
+            )
+            resolved = self._step_options_resolver(step_ctx, mode, ctx)
+            if inspect.isawaitable(resolved):
+                resolved = await resolved
+            if isinstance(resolved, StepLlmDirective):
+                return ctx.llm.chat(resolved.slot or default_slot), resolved.options
+            return ctx.llm.chat(default_slot), resolved
+        return ctx.llm.chat(default_slot), ChatOptions(enable_thinking=base_enable_thinking)
 
     async def _select_tools(
         self,
@@ -204,7 +249,6 @@ class SubagentRunner:
         main_slot = mode.model_slots.get("main", "chat.main")
         if sub_slot not in child_ctx.llm.config.slots and main_slot in child_ctx.llm.config.slots:
             sub_slot = main_slot
-        chat = child_ctx.llm.chat(sub_slot)
 
         messages: list[LlmMessage] = [
             LlmMessage.text("system", spec.system_prompt),
@@ -250,12 +294,23 @@ class SubagentRunner:
 
             steps = step_idx
             messages, _ = self._compaction.maybe_micro_compact(messages)
-            messages, _ = self._compaction.enforce_overflow_guard(messages)
+            messages, _ = self._compaction.enforce_overflow_guard(messages, ensure_pairing=True)
 
-            resp = await chat.complete(
+            step_chat, step_opts = await self._resolve_step_llm(
+                step=step_idx,
+                is_synthesis=False,
+                messages=messages,
+                usage_totals=usage_totals,
+                executed_tool_calls=executed_tool_calls,
+                base_enable_thinking=spec.enable_thinking,
+                mode=mode,
+                ctx=child_ctx,
+                default_slot=sub_slot,
+            )
+            resp = await step_chat.complete(
                 messages,
                 tools=tools_schema,
-                options=ChatOptions(enable_thinking=spec.enable_thinking),
+                options=step_opts,
             )
             _acc_usage(resp)
 
@@ -306,21 +361,30 @@ class SubagentRunner:
                     )
 
                 step_id = f"{subagent_id}_s{step_idx}_{tc_idx}"
-                if event_callback is not None:
-                    await event_callback(
-                        "subagent_step",
-                        {
-                            "parentStepId": parent_step_id or "subagent",
-                            "subagentId": subagent_id,
-                            "subagentTitle": spec.title,
-                            "stepId": step_id,
-                            "status": "running",
-                            "title": f"执行 {tc.name}",
-                        },
-                    )
                 tool_spec = self._registry.get(tc.name)
-                call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=tc.arguments)
-                eff_args = tc.arguments
+                norm_args = normalize_tool_args(tc.arguments)
+                call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=norm_args)
+                pres = (
+                    self._step_presentation_resolver(call_req, tool_spec, mode, child_ctx)
+                    if self._step_presentation_resolver is not None
+                    else None
+                )
+                step_title = pres.title if pres and pres.title else f"执行 {tc.name}"
+                t_tool_start = time.monotonic()
+                if event_callback is not None:
+                    start_ev: dict[str, Any] = {
+                        "parentStepId": parent_step_id or "subagent",
+                        "subagentId": subagent_id,
+                        "subagentTitle": spec.title,
+                        "stepId": step_id,
+                        "status": "running",
+                        "title": step_title,
+                        "toolName": tc.name,
+                    }
+                    if pres is not None and pres.args_summary is not None:
+                        start_ev["argsSummary"] = pres.args_summary
+                    await event_callback("subagent_step", start_ev)
+                eff_args = norm_args
                 res: ToolResult | None = None
                 obs = ""
                 if self._pipeline is not None:
@@ -354,24 +418,32 @@ class SubagentRunner:
                         mode,
                         child_ctx,
                     )
-                    raw_obs = after_v.observation_text if res.ok else (res.error_message or after_v.observation_text)
+                    base_obs = (
+                        after_v.observation_text if res.ok else (res.error_message or after_v.observation_text)
+                    )
+                    raw_obs = compose_tool_observation(base_obs, after_v.guidance_note)
                 else:
                     raw_obs = res.text if res.ok else (res.error_message or f"error:{res.error_code}")
                 obs = self._compaction.compact_tool_output(raw_obs or f"error:{res.error_code}")
                 step_observations.append(f"- {tc.name}: {obs.replace(chr(10), ' ')[:200]}")
                 if event_callback is not None:
-                    await event_callback(
-                        "subagent_step",
-                        {
-                            "parentStepId": parent_step_id or "subagent",
-                            "subagentId": subagent_id,
-                            "subagentTitle": spec.title,
-                            "stepId": step_id,
-                            "status": "ok" if res.ok else "error",
-                            "title": f"完成 {tc.name}",
-                            "summary": obs[:120],
-                        },
-                    )
+                    end_ev: dict[str, Any] = {
+                        "parentStepId": parent_step_id or "subagent",
+                        "subagentId": subagent_id,
+                        "subagentTitle": spec.title,
+                        "stepId": step_id,
+                        "status": "ok" if res.ok else "error",
+                        "title": pres.title if pres and pres.title else f"完成 {tc.name}",
+                        "summary": obs[:120],
+                        "toolName": tc.name,
+                        "latencyMs": int((time.monotonic() - t_tool_start) * 1000),
+                        "ok": res.ok,
+                    }
+                    if not res.ok and res.error_code:
+                        end_ev["errorCode"] = res.error_code
+                    if pres is not None and pres.args_summary is not None:
+                        end_ev["argsSummary"] = pres.args_summary
+                    await event_callback("subagent_step", end_ev)
                 messages.append(
                     LlmMessage(
                         role="tool",
@@ -388,10 +460,21 @@ class SubagentRunner:
                 )
         else:
             try:
-                fallback = await chat.complete(
+                synth_chat, synth_opts = await self._resolve_step_llm(
+                    step=steps,
+                    is_synthesis=True,
+                    messages=messages,
+                    usage_totals=usage_totals,
+                    executed_tool_calls=executed_tool_calls,
+                    base_enable_thinking=False,
+                    mode=mode,
+                    ctx=child_ctx,
+                    default_slot=sub_slot,
+                )
+                fallback = await synth_chat.complete(
                     messages + [LlmMessage.text("user", "子任务步数已达上限，请直接总结已取得的结果。")],
                     tools=(),
-                    options=ChatOptions(enable_thinking=False),
+                    options=synth_opts,
                 )
                 _acc_usage(fallback)
                 final_text = fallback.content.strip()

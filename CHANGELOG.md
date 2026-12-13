@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [0.8.0] - 2026-12-13
+
+### 新增与优化
+- 升级依赖 `tidaltolabs-agent-protocol>=0.5.1`；
+- **全生命周期扩展抽象（`hooks.py` / `engine.py` / `app.py`）**：
+  - 新增第 6 类与第 7 类决策点钩子 `TurnFinalizeHook`（`TurnSummary` / `TurnFinalizeOutcome`）与 `TurnErrorHook`（`TurnErrorOutcome`），覆盖正常完结、早退拦截、HITL 暂停、熔断与取消全出口；`TurnErrorHook` 在 `run_started` 后捕获普通异常（不吞 `asyncio.CancelledError`）并支持统一错误帧映射；
+  - `LoopConfig` 新增 `step_options_resolver`（`StepOptionsContext` / `StepLlmDirective`，支持按步与累计 Token 动态覆盖采样参数与模型槽位）、`step_presentation_resolver`（`StepPresentation`，动态生成 `step_start` 标题/阶段/脱敏入参摘要/隐藏标记）、`budget_nudge_builder`、`on_micro_compacted`（仅在实际触发微压缩折叠时回调以保护未折叠 KV 前缀）、`run_started_extra_builder` 与 `stream_synthesis`（流式收口总结）；
+  - 为 `PreTurnGuardHook`、`TurnRouterHook` 与 `TurnFinalizeHook` 挂接实时 `ctx.event_sink` 事件透传队列；
+- **Subagent 对齐与引擎缺陷修复（`subagent.py` / `engine.py`）**：
+  - `SubagentRunner` 同步接入 `step_options_resolver`、`step_presentation_resolver`、`enforce_overflow_guard(..., ensure_pairing=True)`，并在 `subagent_step` 补充 `toolName`、`argsSummary`、`latencyMs`、`ok`、`errorCode`；
+  - 修复 `AfterToolOutcome.guidance_note` 在主循环中被静默丢弃的问题（自动拼入工具 Observation）；
+  - 修复 `_normalize_tool_args()` 遇到损坏或非对象 JSON 字符串时静默吞成 `{}` 的问题，改为保留 `{"_raw": raw_args}` 以与 `SchemaValidateAndRepairHook` 联动校验。
+
 ## [0.7.0] - 2026-12-13
 
 ### 新增与优化

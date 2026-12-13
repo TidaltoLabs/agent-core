@@ -201,6 +201,75 @@ class PreExitGateHook(Protocol):
 
 
 # ----------------------------------------------------------------------
+# 6. TurnFinalizeHook：轮次终态收口与审计/证据聚合
+# ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TurnSummary:
+    """传递给 TurnFinalizeHook 的单轮执行终态摘要。"""
+
+    final_text: str
+    finish_reason: str
+    usage: dict[str, int]
+    total_steps: int
+    total_ms: int
+    executed_tool_steps: int
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    reason_detail: str | None = None
+
+
+@dataclass
+class TurnFinalizeOutcome:
+    """TurnFinalizeHook 返回的终态增强与覆盖裁决。"""
+
+    extra_events: list[dict[str, Any]] = field(default_factory=list)
+    final_text_override: str | None = None
+    emit_override_delta: bool = True
+    telemetry_patch: dict[str, Any] = field(default_factory=dict)
+    extra_done_fields: dict[str, Any] = field(default_factory=dict)
+
+
+class TurnFinalizeHook(Protocol):
+    order: int
+
+    async def finalize_turn(
+        self,
+        summary: TurnSummary,
+        turn: TurnInput,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> TurnFinalizeOutcome | None: ...
+
+
+# ----------------------------------------------------------------------
+# 7. TurnErrorHook：未捕获异常容错与失败审计映射
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class TurnErrorOutcome:
+    """TurnErrorHook 将未捕获异常映射为标准 error SSE 帧的裁决。"""
+
+    error_code: str
+    message: str
+    retryable: bool = False
+    extra_events: list[dict[str, Any]] = field(default_factory=list)
+
+
+class TurnErrorHook(Protocol):
+    order: int
+
+    async def on_turn_error(
+        self,
+        exc: Exception,
+        turn: TurnInput,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> TurnErrorOutcome | None: ...
+
+
+# ----------------------------------------------------------------------
 # 责任链调度器
 # ----------------------------------------------------------------------
 
@@ -210,11 +279,13 @@ AnyDecisionHook = (
     | BeforeToolHook
     | AfterToolHook
     | PreExitGateHook
+    | TurnFinalizeHook
+    | TurnErrorHook
 )
 
 
 class DecisionPipeline:
-    """按 order 有序调度 System 0 五大决策点 Hook 责任链。"""
+    """按 order 有序调度 System 0 全生命周期 Hook 责任链。"""
 
     def __init__(self) -> None:
         self.pre_turn_guards: list[PreTurnGuardHook] = []
@@ -222,6 +293,8 @@ class DecisionPipeline:
         self.before_tool_hooks: list[BeforeToolHook] = []
         self.after_tool_hooks: list[AfterToolHook] = []
         self.pre_exit_gates: list[PreExitGateHook] = []
+        self.turn_finalizers: list[TurnFinalizeHook] = []
+        self.turn_error_hooks: list[TurnErrorHook] = []
 
     def register(self, hook: Any) -> None:
         """根据鸭子类型方法签名自动挂载至对应决策点责任链。"""
@@ -240,6 +313,12 @@ class DecisionPipeline:
         if hasattr(hook, "check_exit"):
             self.pre_exit_gates.append(hook)
             self.pre_exit_gates.sort(key=lambda h: getattr(h, "order", 100))
+        if hasattr(hook, "finalize_turn"):
+            self.turn_finalizers.append(hook)
+            self.turn_finalizers.sort(key=lambda h: getattr(h, "order", 100))
+        if hasattr(hook, "on_turn_error"):
+            self.turn_error_hooks.append(hook)
+            self.turn_error_hooks.sort(key=lambda h: getattr(h, "order", 100))
 
     async def run_pre_turn_guards(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
         merged_signals: dict[str, Any] = {}
@@ -345,6 +424,58 @@ class DecisionPipeline:
                 return verdict
             cur_text = verdict.final_text
         return ExitAccept(final_text=cur_text)
+
+    async def run_turn_finalizers(
+        self,
+        summary: TurnSummary,
+        turn: TurnInput,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> TurnFinalizeOutcome:
+        """按 order 顺序执行全部终态收口钩子并聚合扩展事件、覆盖正文与遥测补丁。"""
+        merged = TurnFinalizeOutcome()
+        cur_text = summary.final_text
+        cur_telemetry = dict(summary.telemetry)
+        for hook in self.turn_finalizers:
+            cur_summary = TurnSummary(
+                final_text=cur_text,
+                finish_reason=summary.finish_reason,
+                usage=summary.usage,
+                total_steps=summary.total_steps,
+                total_ms=summary.total_ms,
+                executed_tool_steps=summary.executed_tool_steps,
+                telemetry=cur_telemetry,
+                reason_detail=summary.reason_detail,
+            )
+            part = await hook.finalize_turn(cur_summary, turn, mode, ctx)
+            if part is None:
+                continue
+            if part.extra_events:
+                merged.extra_events.extend(part.extra_events)
+            if part.telemetry_patch:
+                merged.telemetry_patch.update(part.telemetry_patch)
+                cur_telemetry.update(part.telemetry_patch)
+            if part.extra_done_fields:
+                merged.extra_done_fields.update(part.extra_done_fields)
+            if part.final_text_override is not None:
+                cur_text = part.final_text_override
+                merged.final_text_override = part.final_text_override
+                merged.emit_override_delta = part.emit_override_delta
+        return merged
+
+    async def run_turn_error_hooks(
+        self,
+        exc: Exception,
+        turn: TurnInput,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> TurnErrorOutcome | None:
+        """按 order 顺序执行异常容错钩子，返回首个非空映射结果。"""
+        for hook in self.turn_error_hooks:
+            outcome = await hook.on_turn_error(exc, turn, mode, ctx)
+            if outcome is not None:
+                return outcome
+        return None
 
 
 # ----------------------------------------------------------------------

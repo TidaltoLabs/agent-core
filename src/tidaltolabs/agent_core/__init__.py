@@ -35,8 +35,16 @@ from tidaltolabs.agent_core.egress_guards import (
 from tidaltolabs.agent_core.engine import (
     AgentLoopEngine,
     BeforeStepCallback,
+    BudgetNudgeBuilder,
     LoopConfig,
+    MicroCompactedCallback,
     OnStepPersistedCallback,
+    RunStartedExtraBuilder,
+    StepLlmDirective,
+    StepOptionsContext,
+    StepOptionsResolver,
+    StepPresentation,
+    StepPresentationResolver,
     ThinkingDowngradePolicy,
 )
 from tidaltolabs.agent_core.errors import (
@@ -73,7 +81,12 @@ from tidaltolabs.agent_core.hooks import (
     ToolProceed,
     ToolShortCircuitErr,
     ToolShortCircuitOk,
+    TurnErrorHook,
+    TurnErrorOutcome,
+    TurnFinalizeHook,
+    TurnFinalizeOutcome,
     TurnRouterHook,
+    TurnSummary,
     WorkingMemoryToolHook,
     contains_word_boundary_hint,
 )
@@ -137,7 +150,7 @@ from tidaltolabs.agent_core.validation import (
     validate_tool_arguments,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
@@ -162,6 +175,7 @@ __all__ = [
     "BeforeStepCallback",
     "BeforeToolHook",
     "BeforeToolVerdict",
+    "BudgetNudgeBuilder",
     "Capability",
     "CircuitBreakerDecision",
     "CompactionConfig",
@@ -187,6 +201,7 @@ __all__ = [
     "LoopPolicy",
     "LoopWorkingMemory",
     "McpToolAdapter",
+    "MicroCompactedCallback",
     "ModeAccessError",
     "ModeFallbackProfile",
     "ModeSpec",
@@ -207,9 +222,15 @@ __all__ = [
     "RouteDispatchAsync",
     "RouteHitlPause",
     "RouteVerdict",
+    "RunStartedExtraBuilder",
     "SanitizerRule",
     "SchemaValidateAndRepairHook",
     "StandardRiskPolicy",
+    "StepLlmDirective",
+    "StepOptionsContext",
+    "StepOptionsResolver",
+    "StepPresentation",
+    "StepPresentationResolver",
     "StructuredFallbackBuilder",
     "SubagentResult",
     "SubagentRunner",
@@ -231,8 +252,13 @@ __all__ = [
     "ToolShortCircuitErr",
     "ToolShortCircuitOk",
     "ToolSpec",
+    "TurnErrorHook",
+    "TurnErrorOutcome",
+    "TurnFinalizeHook",
+    "TurnFinalizeOutcome",
     "TurnInput",
     "TurnRouterHook",
+    "TurnSummary",
     "UnfinishedTenseExitGateHook",
     "WorkingMemoryToolHook",
     "contains_word_boundary_hint",

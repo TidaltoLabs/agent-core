@@ -86,6 +86,8 @@ class AgentRuntimeApp:
             registry=self.registry,
             compaction=self.compaction,
             pipeline=self.pipeline,
+            step_options_resolver=loop_config.step_options_resolver if loop_config else None,
+            step_presentation_resolver=loop_config.step_presentation_resolver if loop_config else None,
         )
         self._modes: dict[str, ModeSpec] = {}
         self._adapters: list[ToolAdapter] = []
