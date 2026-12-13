@@ -7,9 +7,11 @@ from tidaltolabs.agent_core.app import (
     Capability,
 )
 from tidaltolabs.agent_core.compaction import (
+    DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER,
     CompactionConfig,
     CompactionOutcome,
     ContextGovernance,
+    ensure_tool_call_pairing,
     estimate_messages_tokens,
     estimate_text_tokens,
     micro_compact_messages,
@@ -21,7 +23,22 @@ from tidaltolabs.agent_core.context import (
     ToolResult,
     TurnInput,
 )
-from tidaltolabs.agent_core.engine import AgentLoopEngine, LoopConfig, ThinkingDowngradePolicy
+from tidaltolabs.agent_core.egress_guards import (
+    DEFAULT_LANGUAGE_FALLBACK_REPLY,
+    UNFINISHED_OPENING,
+    ReplyLanguageExitGateHook,
+    UnfinishedTenseExitGateHook,
+    is_english_dominant,
+    language_ratio,
+    looks_unfinished,
+)
+from tidaltolabs.agent_core.engine import (
+    AgentLoopEngine,
+    BeforeStepCallback,
+    LoopConfig,
+    OnStepPersistedCallback,
+    ThinkingDowngradePolicy,
+)
 from tidaltolabs.agent_core.errors import (
     CoreError,
     ModeAccessError,
@@ -34,6 +51,7 @@ from tidaltolabs.agent_core.hooks import (
     BeforeToolHook,
     BeforeToolVerdict,
     DecisionPipeline,
+    DeclarativePackRouterHook,
     ExitAccept,
     ExitForceContinue,
     ExitVerdict,
@@ -91,6 +109,9 @@ from tidaltolabs.agent_core.sanitizer import (
     DEFAULT_SENSITIVE_KEY_SUBSTRINGS,
     SanitizerRule,
     TextSanitizer,
+    fenced_block,
+    sanitize_untrusted_line,
+    strip_tag_characters,
 )
 from tidaltolabs.agent_core.subagent import (
     PolymorphicSubtaskDispatcher,
@@ -110,17 +131,25 @@ from tidaltolabs.agent_core.tools import (
     ToolSpec,
     local_tool,
 )
+from tidaltolabs.agent_core.validation import (
+    SchemaValidateAndRepairHook,
+    pick_repaired_tool_call,
+    validate_tool_arguments,
+)
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
     "DEFAULT_BUSINESS_FALLBACK_PROFILE",
+    "DEFAULT_LANGUAGE_FALLBACK_REPLY",
+    "DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER",
     "DEFAULT_NON_SECRET_KEYS",
     "DEFAULT_SANITIZER_RULES",
     "DEFAULT_SENSITIVE_KEY_EXACT",
     "DEFAULT_SENSITIVE_KEY_SUBSTRINGS",
     "DEFAULT_TECHNICAL_FALLBACK_PROFILE",
+    "UNFINISHED_OPENING",
     "AccessPolicy",
     "AfterToolHook",
     "AfterToolOutcome",
@@ -130,6 +159,7 @@ __all__ = [
     "AllowAllAccessPolicy",
     "ArtifactResult",
     "AsyncExecutionHandler",
+    "BeforeStepCallback",
     "BeforeToolHook",
     "BeforeToolVerdict",
     "Capability",
@@ -139,6 +169,7 @@ __all__ = [
     "ContextGovernance",
     "CoreError",
     "DecisionPipeline",
+    "DeclarativePackRouterHook",
     "DraftInspection",
     "ExitAccept",
     "ExitForceContinue",
@@ -159,6 +190,7 @@ __all__ = [
     "ModeAccessError",
     "ModeFallbackProfile",
     "ModeSpec",
+    "OnStepPersistedCallback",
     "OutputRetryPolicy",
     "OutputSanitizerExitGateHook",
     "OutputSurfaceGuard",
@@ -166,6 +198,7 @@ __all__ = [
     "PreExitGateHook",
     "PreTurnGuardHook",
     "ReadOnlyPolicy",
+    "ReplyLanguageExitGateHook",
     "RiskApprovalBeforeToolHook",
     "RiskVerdict",
     "RoleBasedAccessPolicy",
@@ -175,6 +208,7 @@ __all__ = [
     "RouteHitlPause",
     "RouteVerdict",
     "SanitizerRule",
+    "SchemaValidateAndRepairHook",
     "StandardRiskPolicy",
     "StructuredFallbackBuilder",
     "SubagentResult",
@@ -199,10 +233,20 @@ __all__ = [
     "ToolSpec",
     "TurnInput",
     "TurnRouterHook",
+    "UnfinishedTenseExitGateHook",
     "WorkingMemoryToolHook",
     "contains_word_boundary_hint",
+    "ensure_tool_call_pairing",
     "estimate_messages_tokens",
     "estimate_text_tokens",
+    "fenced_block",
+    "is_english_dominant",
+    "language_ratio",
     "local_tool",
+    "looks_unfinished",
     "micro_compact_messages",
+    "pick_repaired_tool_call",
+    "sanitize_untrusted_line",
+    "strip_tag_characters",
+    "validate_tool_arguments",
 ]

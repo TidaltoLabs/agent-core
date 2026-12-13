@@ -12,7 +12,12 @@ from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import CompactionConfig, ContextGovernance
 from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnInput
-from tidaltolabs.agent_core.engine import AgentLoopEngine, LoopConfig
+from tidaltolabs.agent_core.engine import (
+    AgentLoopEngine,
+    BeforeStepCallback,
+    LoopConfig,
+    OnStepPersistedCallback,
+)
 from tidaltolabs.agent_core.errors import CoreError
 from tidaltolabs.agent_core.hooks import DecisionPipeline
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
@@ -236,6 +241,9 @@ class AgentRuntimeApp:
         principal: Any = None,
         conversation_uid: str = "",
         run_id: str = "",
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+        before_step: BeforeStepCallback | None = None,
+        on_step_persisted: OnStepPersistedCallback | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """运行单轮对话并流式返回强类型 SSE v1 事件帧。"""
         mode = self.get_mode(turn.mode)
@@ -248,7 +256,14 @@ class AgentRuntimeApp:
             run_id=run_id,
             turn=turn,
         )
-        async for frame in self.engine.stream_turn(turn, mode, ctx):
+        async for frame in self.engine.stream_turn(
+            turn,
+            mode,
+            ctx,
+            is_cancelled=is_cancelled,
+            before_step=before_step,
+            on_step_persisted=on_step_persisted,
+        ):
             yield frame
 
     async def aclose(self) -> None:

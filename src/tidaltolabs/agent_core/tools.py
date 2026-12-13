@@ -62,8 +62,21 @@ class ToolSpec:
     cacheable: bool = False
     allowed_roles: frozenset[str] | None = None
     title: str = ""
+    display_title: str = ""
+    hidden_in_ui: bool = False
+    is_meta: bool = False
     concurrency_safe: bool | None = None
     concurrency_group: str | None = None
+
+    @property
+    def effective_display_title(self) -> str:
+        """返回面向终端用户的短目的标题（优先级：display_title > title > name）。"""
+        return self.display_title or self.title or self.name
+
+    @property
+    def is_hidden_in_ui(self) -> bool:
+        """判断是否应在终端/IM 过程卡片中隐藏该工具步骤。"""
+        return bool(self.hidden_in_ui or self.is_meta)
 
     @property
     def is_concurrency_safe(self) -> bool:
@@ -96,6 +109,9 @@ def local_tool(
     cacheable: bool = False,
     allowed_roles: Iterable[str] | None = None,
     title: str = "",
+    display_title: str = "",
+    hidden_in_ui: bool = False,
+    is_meta: bool = False,
     concurrency_safe: bool | None = None,
     concurrency_group: str | None = None,
 ) -> Callable[[ToolHandler], ToolSpec]:
@@ -114,6 +130,9 @@ def local_tool(
             cacheable=cacheable,
             allowed_roles=frozenset(allowed_roles) if allowed_roles is not None else None,
             title=title or name,
+            display_title=display_title,
+            hidden_in_ui=hidden_in_ui,
+            is_meta=is_meta,
             concurrency_safe=concurrency_safe,
             concurrency_group=concurrency_group,
         )

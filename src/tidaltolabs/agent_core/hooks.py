@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol
 from tidaltolabs.agent_llm import DecisionQuestion
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload, strip_dangling_chart_placeholders
 
-from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult, TurnInput
+from tidaltolabs.agent_core.context import AgentContext, HitlResolution, ToolCallRequest, ToolResult, TurnInput
 from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
@@ -158,6 +158,7 @@ class AfterToolOutcome:
     max_observation_chars: int | None = None
     pause_hitl: HitlRequestPayload | None = None
     pause_finish_reason: Literal["hitl_paused", "disambiguation_required"] = "hitl_paused"
+    refresh_tools: bool = False
 
 
 class AfterToolHook(Protocol):
@@ -313,6 +314,8 @@ class DecisionPipeline:
                 outcome.masked = True
             if part.max_observation_chars is not None:
                 outcome.max_observation_chars = part.max_observation_chars
+            if part.refresh_tools:
+                outcome.refresh_tools = True
             if part.guidance_note:
                 outcome.guidance_note = part.guidance_note
             if part.pause_hitl is not None:
@@ -660,3 +663,116 @@ class OutputSanitizerExitGateHook:
             cleaned = strip_dangling_chart_placeholders(cleaned, valid_charts)
         cleaned = self._sanitizer.sanitize_text(cleaned)
         return ExitAccept(final_text=cleaned)
+
+
+PackRouterHitlResolver = Callable[[HitlResolution, AgentContext], Sequence[str] | None]
+PackRouterStateBuilder = Callable[[TurnInput, ModeSpec, AgentContext], Mapping[str, Any]]
+PackRouterCallback = Callable[[AgentContext, list[str], dict[str, float], bool], None]
+
+
+class DeclarativePackRouterHook:
+    """声明式 System 1 N-Pack 语义路由 Hook（Fail-Open，HITL 续跑自动跳过）。"""
+
+    def __init__(
+        self,
+        pack_questions: Mapping[str, DecisionQuestion],
+        *,
+        core_packs: Sequence[str] = ("core",),
+        all_packs: Sequence[str] | None = None,
+        threshold: float = 0.25,
+        slot: str = "decision.router",
+        order: int = 20,
+        hitl_pack_resolver: PackRouterHitlResolver | None = None,
+        state_builder: PackRouterStateBuilder | None = None,
+        on_routed: PackRouterCallback | None = None,
+    ) -> None:
+        self.order = order
+        self._pack_questions = dict(pack_questions)
+        self._core_packs = tuple(core_packs)
+        if all_packs is not None:
+            self._all_packs = self._dedup_packs(all_packs)
+        else:
+            self._all_packs = self._dedup_packs([*self._core_packs, *self._pack_questions.keys()])
+        self._allowed_set = set(self._all_packs)
+        self._threshold = float(threshold)
+        self._slot = slot
+        self._hitl_pack_resolver = hitl_pack_resolver
+        self._state_builder = state_builder
+        self._on_routed = on_routed
+
+    @staticmethod
+    def _dedup_packs(packs: Sequence[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for p in packs:
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    def _ordered_unique_packs(self, packs: Sequence[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for p in [*self._core_packs, *packs]:
+            if p in self._allowed_set and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
+        """基于声明式问题字典执行 System 1 打分排序；异常或未就绪时 100% Fail-Open 开放全量 Pack。"""
+        preset = ctx.metadata.get("active_packs")
+        if preset:
+            active_packs = self._ordered_unique_packs(list(preset))
+            ctx.metadata["active_packs"] = active_packs
+            return RouteContinue(candidate_hints={"initial_packs": active_packs})
+
+        if turn.hitl_resolution is not None:
+            resolved = self._hitl_pack_resolver(turn.hitl_resolution, ctx) if self._hitl_pack_resolver else None
+            active_packs = self._ordered_unique_packs(list(resolved) if resolved else self._all_packs)
+            ctx.metadata["active_packs"] = active_packs
+            return RouteContinue(candidate_hints={"initial_packs": active_packs})
+
+        latest_text = str(ctx.metadata.get("latest_user_text") or turn.message or "").strip()
+        if not latest_text or not self._pack_questions:
+            active_packs = list(self._all_packs)
+            ctx.metadata["active_packs"] = active_packs
+            return RouteContinue(candidate_hints={"initial_packs": active_packs})
+
+        state: Mapping[str, Any] = (
+            self._state_builder(turn, mode, ctx)
+            if self._state_builder is not None
+            else {"user_query": latest_text, "mode": mode.name}
+        )
+        scores: dict[str, float] = {}
+        fallback_used = False
+        try:
+            dec = ctx.llm.decision(self._slot)
+            if not dec.is_ready:
+                fallback_used = True
+                active_packs = list(self._all_packs)
+            else:
+                res = await dec.decide(state, self._pack_questions)
+                if not res.ok:
+                    fallback_used = True
+                    active_packs = list(self._all_packs)
+                else:
+                    scored: list[tuple[float, str]] = []
+                    for pack_name in self._pack_questions:
+                        ans = res.get(pack_name)
+                        val = float(ans.noul) if (ans is not None and ans.noul is not None) else 0.0
+                        scores[pack_name] = round(val, 4)
+                        if val >= self._threshold:
+                            scored.append((val, pack_name))
+                    scored.sort(key=lambda item: item[0], reverse=True)
+                    active_packs = self._ordered_unique_packs([name for _, name in scored])
+        except Exception:
+            fallback_used = True
+            active_packs = list(self._all_packs)
+
+        ctx.metadata["active_packs"] = active_packs
+        ctx.metadata["pack_router_scores"] = scores
+        ctx.metadata["pack_router_fallback"] = fallback_used
+        if self._on_routed is not None:
+            self._on_routed(ctx, active_packs, scores, fallback_used)
+        return RouteContinue(candidate_hints={"initial_packs": active_packs})

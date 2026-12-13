@@ -4,9 +4,61 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+#: 保留 emoji ZWJ（零宽连接符），避免多码点组合 emoji 被拆散
+_KEEP_FORMAT_CHARS: frozenset[str] = frozenset({"\u200d"})
+
+
+def strip_tag_characters(text: str) -> str:
+    """剔除 Unicode tag 字符（U+E0000–U+E007F），防止不可见 ASCII 隐形指令注入。"""
+    if not text:
+        return text
+    return "".join(ch for ch in text if not 0xE0000 <= ord(ch) <= 0xE007F)
+
+
+def sanitize_untrusted_line(text: str, fence_words: Sequence[str] = ()) -> str:
+    """将不可信单行文本（记忆、群聊原话、外部摘要）净化后再嵌入围栏上下文。
+
+    - 剔除 Unicode `Cf` 格式控制字符与 `U+E0000–U+E007F` tag 字符（保留 emoji ZWJ `\\u200d`）；
+    - 折叠全部空白与换行为单空格，防止伪造 Markdown 标题或分段指令；
+    - 半角方括号 `[` / `]` 全角化为 `［` / `］`，结构性封死围栏标记逃逸；
+    - 迭代剔除 `fence_words` 至不再变化。
+    """
+    raw = strip_tag_characters(text or "")
+    cleaned = "".join(
+        ch for ch in raw if unicodedata.category(ch) != "Cf" or ch in _KEEP_FORMAT_CHARS
+    )
+    cleaned = " ".join(cleaned.split()).replace("[", "［").replace("]", "］")
+    words = tuple(w for w in fence_words if w)
+    if words:
+        previous: str | None = None
+        while previous != cleaned:
+            previous = cleaned
+            for word in words:
+                cleaned = cleaned.replace(word, "")
+    return cleaned
+
+
+def fenced_block(
+    header: str,
+    lines: Sequence[str],
+    *,
+    notice: str,
+    begin: str,
+    end: str,
+    sanitize: bool = False,
+) -> str:
+    """使用非指令声明与结构性围栏包裹不可信文本行。"""
+    body_lines = (
+        [sanitize_untrusted_line(line, (begin, end, f"[{begin}]", f"[{end}]")) for line in lines]
+        if sanitize
+        else list(lines)
+    )
+    return "\n".join([header, notice, f"[{begin}]", *body_lines, f"[{end}]"])
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.7.0] - 2026-12-13
+
+### 新增与优化
+- 升级依赖 `tidaltolabs-agent-protocol>=0.5.0`、`tidaltolabs-agent-llm>=0.3.0`，新增可选依赖 `[validation]`（`jsonschema>=4.23`）；
+- **执行引擎原生增强（`AgentLoopEngine` / `AgentRuntimeApp`）**：支持 `initial_packs` / `refresh_tools`（`AfterToolOutcome.refresh_tools`）渐进式工具披露与未刷新时 KV 缓存前缀锁定、`before_step` 步间外部消息注入、`on_step_persisted` 步级落库回调（严格先落库 `assistant_tool_calls` 后进 `before_tool`/HITL），以及取消或熔断时为同批未执行调用补齐配对占位；
+- **协议配对守卫与超窗保护（`compaction.py`）**：新增原生 `LlmMessage` 级 `ensure_tool_call_pairing()`（合并唯一首部 `system`、收拢配对 `tool_result`、丢弃孤儿、补齐缺项占位），修复 `enforce_overflow_guard()` 保留 `tool_call` blocks 并提供 `ensure_pairing` 开关；
+- **声明式 System 1 路由与终端展示契约**：新增 `DeclarativePackRouterHook`（`DecisionQuestion(type="noul")` 打分排序、HITL 续跑跳过、100% Fail-Open 兜底）；`ToolSpec` / `local_tool` 新增 `display_title`、`hidden_in_ui` 与 `is_meta` 并在 `step_start` 中透传；
+- **生产安全与质量守卫**：`sanitizer.py` 新增 `strip_tag_characters`、`sanitize_untrusted_line` 与 `fenced_block` 防 Prompt Injection 围栏；新增 `validation.py`（`SchemaValidateAndRepairHook` 支持 `jsonschema`/纯标准库双路径校验与窄范围无历史侧路修复）；新增 `egress_guards.py`（`ReplyLanguageExitGateHook` 与 `UnfinishedTenseExitGateHook`）。
+
 ## [0.6.0] - 2026-12-11
 
 ### 新增与优化

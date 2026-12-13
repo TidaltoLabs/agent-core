@@ -167,6 +167,75 @@ def micro_compact_messages(
     return out, compacted_cnt
 
 
+DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER = "[系统补充] 该工具调用未完成或已取消，请不要依赖它的返回值。"
+
+
+def ensure_tool_call_pairing(
+    messages: Sequence[LlmMessage],
+    *,
+    missing_placeholder: str = DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER,
+    merge_system_messages: bool = True,
+) -> list[LlmMessage]:
+    """协议配对守卫：保证唯一的头部 system 消息，以及每条 `assistant(tool_calls)` 紧跟对应 `tool` 结果。
+
+    直接操作强类型 `LlmMessage`（完整保留 thinking/image/metadata），解决超窗裁剪、HITL 暂停插话、
+    重放重复或用户取消导致的 `tool_calls` ↔ `tool` 失配（避免 vLLM/Qwen 网关 400）。
+    """
+    system_msgs = [m for m in messages if m.role == "system"]
+    body_msgs = [m for m in messages if m.role != "system"]
+
+    # 为每个 call_id 索引首次出现的 tool_result block，收拢时直接就地配对
+    indexed_results: dict[str, tuple[int, LlmContentBlock]] = {}
+    for idx, msg in enumerate(body_msgs):
+        if msg.role != "tool":
+            continue
+        for blk in msg.blocks:
+            if blk.type == "tool_result" and blk.call_id and blk.call_id not in indexed_results:
+                indexed_results[blk.call_id] = (idx, blk)
+
+    consumed_call_ids: set[str] = set()
+    repaired_body: list[LlmMessage] = []
+
+    for msg in body_msgs:
+        if msg.role == "tool":
+            # 游离或孤儿 tool 消息不可悬空出现；所有有效结果会随所属 assistant 收拢
+            continue
+        repaired_body.append(msg)
+        if msg.role != "assistant":
+            continue
+        tc_blocks = [b for b in msg.blocks if b.type == "tool_call" and b.call_id]
+        if not tc_blocks:
+            continue
+        for tc in tc_blocks:
+            hit = indexed_results.get(tc.call_id)
+            if hit is not None and tc.call_id not in consumed_call_ids:
+                consumed_call_ids.add(tc.call_id)
+                _src_idx, res_blk = hit
+                repaired_body.append(LlmMessage(role="tool", blocks=(res_blk,)))
+            else:
+                repaired_body.append(
+                    LlmMessage(
+                        role="tool",
+                        blocks=(
+                            LlmContentBlock(
+                                type="tool_result",
+                                call_id=tc.call_id,
+                                name=tc.name,
+                                content=missing_placeholder,
+                                is_error=True,
+                            ),
+                        ),
+                    )
+                )
+
+    if not system_msgs:
+        return repaired_body
+    if merge_system_messages and len(system_msgs) > 1:
+        merged_sys_text = "\n\n".join(m.plain_text() for m in system_msgs if m.plain_text())
+        return [LlmMessage.text("system", merged_sys_text), *repaired_body]
+    return [*system_msgs, *repaired_body]
+
+
 class ContextGovernance:
     """前缀保鲜上下文构造器与三层压缩引擎。"""
 
@@ -322,6 +391,7 @@ class ContextGovernance:
         messages: list[LlmMessage],
         *,
         hard_limit_tokens: int | None = None,
+        ensure_pairing: bool = False,
     ) -> tuple[list[LlmMessage], bool]: ...
 
     @overload
@@ -330,6 +400,7 @@ class ContextGovernance:
         messages: list[dict[str, Any]],
         *,
         hard_limit_tokens: int | None = None,
+        ensure_pairing: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]: ...
 
     def enforce_overflow_guard(
@@ -337,10 +408,13 @@ class ContextGovernance:
         messages: list[Any],
         *,
         hard_limit_tokens: int | None = None,
+        ensure_pairing: bool = False,
     ) -> tuple[list[Any], bool]:
         """Layer 3：发送大模型前的防超窗硬熔断，压窄早期非系统消息防止请求报错（兼容 LlmMessage 与 dict）。"""
         limit = int(hard_limit_tokens if hard_limit_tokens is not None else self._cfg.overflow_hard_limit_tokens)
         if estimate_messages_tokens(messages) <= limit:
+            if ensure_pairing and messages and all(isinstance(m, LlmMessage) for m in messages):
+                return ensure_tool_call_pairing(messages), False
             return messages, False
 
         out: list[Any] = [dict(m) if isinstance(m, Mapping) else m for m in messages]
@@ -389,7 +463,17 @@ class ContextGovernance:
                 if isinstance(m, LlmMessage) and m.role in ("user", "assistant"):
                     plain = m.plain_text()
                     if len(plain) > 600:
-                        out[idx] = LlmMessage.text(m.role, f"{plain[:480]}...\n[已截断]")
+                        tc_blocks = tuple(b for b in m.blocks if b.type == "tool_call")
+                        if tc_blocks:
+                            # 保留全部 tool_call blocks，避免破坏协议配对
+                            out[idx] = LlmMessage(
+                                role=m.role,
+                                blocks=(LlmContentBlock(type="text", text=f"{plain[:480]}...\n[已截断]"),)
+                                + tc_blocks,
+                                metadata=m.metadata,
+                            )
+                        else:
+                            out[idx] = LlmMessage.text(m.role, f"{plain[:480]}...\n[已截断]")
                         trimmed = True
                 elif isinstance(m, dict) and m.get("role") in ("user", "assistant"):
                     content = str(m.get("content") or "")
@@ -397,4 +481,6 @@ class ContextGovernance:
                         out[idx] = {**m, "content": f"{content[:480]}...\n[已截断]"}
                         trimmed = True
 
+        if ensure_pairing and out and all(isinstance(m, LlmMessage) for m in out):
+            out = ensure_tool_call_pairing(out)
         return out, trimmed
