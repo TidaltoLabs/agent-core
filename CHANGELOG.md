@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## [1.0.0-beta.1] - 2026-12-13
+
+### 重大架构升级（水平触发内核 + 主从同构）
+- 升级依赖 `tidaltolabs-agent-protocol>=1.0.0b1`、`tidaltolabs-agent-llm>=1.0.0b1`；
+- **K8s 水平触发同构内核（`kernel.py` / `engine.py` / `app.py`）**：
+  - 引入 `TurnSpec`、`TurnState`（挂载 `TurnPhase` 状态机与 `TransitionRecord` 跃迁轨迹）、`StateReconciler`、`ReconcileResult`、`TransitionListener` 与 `ReconcileLoopKernel`；
+  - 内置五大水平协调器：`ExternalMessageReconciler(order=10)`、`ToolVisibilityReconciler(order=20)`（脏标记才重算 `openai_tools` 保 KV 缓存）、`ContextBudgetReconciler(order=30)`、`ProtocolPairingReconciler(order=40)`、`ThinkingPolicyReconciler(order=50)`；
+  - `done.telemetry` 自动附带终态 `phase` 与全链路 `transitions`；
+- **主代理与 Subagent 彻底同构（`subagent.py`）**：
+  - 删除 `SubagentRunner` 原有平行手工 ReAct 循环，改为构造 `TurnSpec(is_subagent=True)` 交由同一 `ReconcileLoopKernel` 执行，并经 `SubagentFrameProjector` 实时投影 `subagent_step`；
+- **渐进式工具披露与确定性图谱闭环（`tools.py` / `tool_graph.py` / `disclosure.py`）**：
+  - 新增 `DisclosureDelta`、`ToolDisclosureEffect`、`ToolGraph`、`build_tool_graph`、`annotate_tool_parameters`、`rank_tools`；
+  - 新增 `ToolResultBudgetHook`（SHA-256 同轮去重折叠 + 超长边界裁剪）、`ProgressiveDisclosureHook`、`create_search_tools_spec`、`create_expand_tools_spec` 及 `AgentRuntimeApp.register_progressive_disclosure()`；
+- **上下文 4 档预算核算与判断调用收口（`compaction.py` / `hooks.py` / `validation.py` / `egress_guards.py`）**：
+  - 新增 `BudgetAccount`（计入 `tools_tokens` 常量偏移）、`decide_budget_tier`、`compaction_helped` 防空转判据与 `apply_active_window_pruning`；
+  - `DecisionPipeline` 统一基于 `failure_policy`（`fail_open` / `fail_closed`）执行异常隔离（不吞 `CancelledError`）；
+  - 新增 `TimeContextSuffixHook`（KV 友好后缀本周日历对照）；
+  - `SchemaValidateAndRepairHook`、`ReplyLanguageExitGateHook` 与 `ContextGovernance.maybe_compact_history` 统一切换至 `agent_llm.run_judgment` 执行有界判断。
+
 ## [0.8.0] - 2026-12-13
 
 ### 新增与优化

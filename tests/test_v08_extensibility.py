@@ -177,7 +177,9 @@ async def test_turn_finalize_hook_across_normal_and_early_exits() -> None:
     assert "custom_artifact" in events
     assert "evidence_meta" in events
     assert isinstance(frames[-1].payload, DonePayload)
-    assert frames[-1].payload.telemetry == {"finalized": True}
+    assert frames[-1].payload.telemetry is not None
+    assert frames[-1].payload.telemetry["finalized"] is True
+    assert frames[-1].payload.telemetry["phase"] == "done"
     assert frames[-1].payload.audit_id == 99
     assert persisted == [("final_answer", "终态改写回复")]
 

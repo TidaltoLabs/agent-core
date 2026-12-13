@@ -48,6 +48,20 @@ ToolAuditListener = Callable[[ToolAuditEvent, AgentContext], Awaitable[None]]
 
 
 @dataclass(frozen=True)
+class DisclosureDelta:
+    """工具执行后触发的渐进式工具包/工具暴露增量。"""
+
+    add_packs: tuple[str, ...] = ()
+    add_tools: tuple[str, ...] = ()
+
+
+class ToolDisclosureEffect(Protocol):
+    """工具渐进式披露效果契约（由 `ProgressiveDisclosureHook` 在工具执行后统一调度）。"""
+
+    def apply(self, arguments: Mapping[str, Any], ctx: AgentContext) -> DisclosureDelta: ...
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     """工具注册契约（同时服务于模型 Schema 露出与控制平面调度）。"""
 
@@ -67,6 +81,11 @@ class ToolSpec:
     is_meta: bool = False
     concurrency_safe: bool | None = None
     concurrency_group: str | None = None
+    domain: str = ""
+    result_scale: Literal["single", "paged", "bounded", "none"] = "none"
+    produces_entities: tuple[str, ...] = ()
+    not_a_producer: bool = False
+    effect: ToolDisclosureEffect | None = None
 
     @property
     def effective_display_title(self) -> str:
@@ -114,6 +133,11 @@ def local_tool(
     is_meta: bool = False,
     concurrency_safe: bool | None = None,
     concurrency_group: str | None = None,
+    domain: str = "",
+    result_scale: Literal["single", "paged", "bounded", "none"] = "none",
+    produces_entities: Iterable[str] = (),
+    not_a_producer: bool = False,
+    effect: ToolDisclosureEffect | None = None,
 ) -> Callable[[ToolHandler], ToolSpec]:
     """将异步处理函数声明式包装为 ToolSpec 的装饰器。"""
 
@@ -135,6 +159,11 @@ def local_tool(
             is_meta=is_meta,
             concurrency_safe=concurrency_safe,
             concurrency_group=concurrency_group,
+            domain=domain,
+            result_scale=result_scale,
+            produces_entities=tuple(produces_entities),
+            not_a_producer=not_a_producer,
+            effect=effect,
         )
 
     return _decorator
@@ -254,7 +283,7 @@ class McpToolAdapter:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "tidaltolabs-agent-core", "version": "0.5.0"},
+                "clientInfo": {"name": "tidaltolabs-agent-core", "version": "1.0.0b1"},
             },
         }
         resp, data_obj = await self._post_jsonrpc(init_payload, ctx)

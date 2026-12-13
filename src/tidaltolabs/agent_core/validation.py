@@ -9,7 +9,14 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
-from tidaltolabs.agent_llm import ChatOptions, LlmMessage, ToolCall, is_malformed_tool_args
+from tidaltolabs.agent_llm import (
+    JudgmentInput,
+    JudgmentSpec,
+    ToolCall,
+    Verdict,
+    is_malformed_tool_args,
+    run_judgment,
+)
 
 from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest
 from tidaltolabs.agent_core.hooks import (
@@ -218,7 +225,7 @@ class SchemaValidateAndRepairHook:
     ) -> dict[str, Any] | None:
         slot = mode.model_slots.get("repair", self._repair_slot)
         try:
-            chat_client = ctx.llm.chat(slot)
+            ctx.llm.resolve_capability(slot, is_slot=True)
         except Exception:
             return None
 
@@ -234,65 +241,111 @@ class SchemaValidateAndRepairHook:
         ]
         cur_args: dict[str, Any] = dict(call.arguments)
         cur_errors: list[str] = list(errors)
+        single_step_spec = JudgmentSpec(
+            name=f"repair_args:{spec.name}",
+            output="tool",
+            output_tool=tools_schema,
+            tool_choice={"type": "function", "function": {"name": _REPAIR_TOOL_NAME}},
+            max_attempts=1,
+            failure_policy="fail_open",
+            max_tokens=self._max_tokens,
+            tolerate_name_drift=self._tolerate_name_drift,
+            enable_thinking=False,
+            temperature=0.0,
+        )
 
-        for attempt in range(1, self._max_attempts + 1):
-            prompt = (
-                "你是一个工具调用参数修复助手。系统检测到下面这次工具调用的参数未通过 schema 校验，"
-                "请严格依据报错与参数 schema 修正后提交，不要照抄错误参数。\n\n"
-                f"- 工具名：{spec.name}\n"
-                f"- 工具说明：{spec.description}\n"
-                f"- 参数 schema：{json.dumps(dict(schema), ensure_ascii=False)}\n"
-                f"- 上一次提交的参数：{json.dumps(cur_args, ensure_ascii=False)}\n"
-                f"- 校验报错：{'；'.join(cur_errors)}\n\n"
-                f"请修正参数后调用 {_REPAIR_TOOL_NAME} 提交。"
-            )
-            try:
-                resp = await chat_client.complete(
-                    [
-                        LlmMessage.text("system", "你是严谨的 JSON 参数修复器，只通过工具调用返回修正参数。"),
-                        LlmMessage.text("user", prompt),
-                    ],
-                    tools=tools_schema,
-                    options=ChatOptions(
-                        enable_thinking=False,
-                        temperature=0.0,
-                        max_tokens=self._max_tokens,
-                        tool_choice={"type": "function", "function": {"name": _REPAIR_TOOL_NAME}},
-                    ),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[agent-core] 第 %d/%d 次工具参数侧路修复调用异常：tool=%s err=%s",
-                    attempt,
-                    self._max_attempts,
-                    spec.name,
-                    exc,
-                )
-                continue
+        # 若无异步 post_repair_validator，直接由 run_judgment 完整托管多轮重试闭环
+        if self._post_repair_validator is None:
+            last_schema_err: list[str] = list(cur_errors)
 
-            candidate = pick_repaired_tool_call(
-                resp.tool_calls,
-                _REPAIR_TOOL_NAME,
+            def _validate_sync(candidate: dict[str, Any]) -> Verdict:
+                nonlocal cur_args, last_schema_err
+                errs = validate_tool_arguments(schema, candidate, use_jsonschema=self._use_jsonschema)
+                if errs:
+                    cur_args = dict(candidate)
+                    last_schema_err = errs
+                    return Verdict(ok=False, feedback="；".join(errs))
+                return Verdict(ok=True)
+
+            multi_spec = JudgmentSpec(
+                name=f"repair_args:{spec.name}",
+                output="tool",
+                output_tool=tools_schema,
+                tool_choice={"type": "function", "function": {"name": _REPAIR_TOOL_NAME}},
+                max_attempts=self._max_attempts,
+                failure_policy="fail_open",
+                validate=_validate_sync,
+                max_tokens=self._max_tokens,
                 tolerate_name_drift=self._tolerate_name_drift,
-                schema=schema,
+                enable_thinking=False,
+                temperature=0.0,
             )
-            if candidate is None:
+            j_res = await run_judgment(
+                multi_spec,
+                lambda _att, _rej: JudgmentInput(
+                    instruction="你是严谨的 JSON 参数修复器，只通过工具调用返回修正参数。",
+                    materials=[
+                        ("工具名与说明", f"{spec.name}\n{spec.description}"),
+                        ("参数 Schema", json.dumps(dict(schema), ensure_ascii=False)),
+                        ("待修正参数", json.dumps(cur_args, ensure_ascii=False)),
+                        ("校验报错", "；".join(last_schema_err)),
+                    ],
+                    directive=f"请严格依据参数 Schema 修正后调用 {_REPAIR_TOOL_NAME} 提交。",
+                ),
+                router=ctx.llm,
+                slot=slot,
+            )
+            return dict(j_res.value) if j_res.outcome == "ok" and isinstance(j_res.value, dict) else None
+
+        def _build_step_input(
+            sa: dict[str, Any],
+            se: list[str],
+        ) -> Callable[[int, Any], JudgmentInput]:
+            def _make(_att: int, _rej: Any) -> JudgmentInput:
+                return JudgmentInput(
+                    instruction="你是严谨的 JSON 参数修复器，只通过工具调用返回修正参数。",
+                    materials=[
+                        ("工具名与说明", f"{spec.name}\n{spec.description}"),
+                        ("参数 Schema", json.dumps(dict(schema), ensure_ascii=False)),
+                        ("上一次提交参数", json.dumps(sa, ensure_ascii=False)),
+                        ("校验报错", "；".join(se)),
+                    ],
+                    directive=f"请严格依据参数 Schema 与报错修正后调用 {_REPAIR_TOOL_NAME} 提交。",
+                )
+
+            return _make
+
+        # 存在异步 post_repair_validator 时，通过 run_judgment 逐轮提交并反馈业务校验错误
+        for _attempt in range(1, self._max_attempts + 1):
+            j_res = await run_judgment(
+                single_step_spec,
+                _build_step_input(dict(cur_args), list(cur_errors)),
+                router=ctx.llm,
+                slot=slot,
+            )
+            if j_res.outcome != "ok" or not isinstance(j_res.value, dict):
+                if j_res.error == "exception":
+                    logger.warning(
+                        "[agent-core] 工具参数侧路修复调用异常：tool=%s err=%s",
+                        spec.name,
+                        j_res.exception,
+                    )
                 continue
 
+            candidate = dict(j_res.value)
             cand_errors = validate_tool_arguments(schema, candidate, use_jsonschema=self._use_jsonschema)
             if cand_errors:
                 cur_args = candidate
                 cur_errors = cand_errors
                 continue
 
-            if self._post_repair_validator is not None:
-                post_err = self._post_repair_validator(call, candidate, spec, ctx)
-                if inspect.isawaitable(post_err):
-                    post_err = await post_err
-                if post_err:
-                    cur_args = candidate
-                    cur_errors = [post_err]
-                    continue
+            post_err = self._post_repair_validator(call, candidate, spec, ctx)
+            if inspect.isawaitable(post_err):
+                post_err = await post_err
+            if post_err:
+                cur_args = candidate
+                cur_errors = [post_err]
+                continue
 
             return candidate
         return None

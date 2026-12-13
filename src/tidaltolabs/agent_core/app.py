@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -12,6 +12,12 @@ from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import CompactionConfig, ContextGovernance
 from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnInput
+from tidaltolabs.agent_core.disclosure import (
+    ProgressiveDisclosureHook,
+    ToolResultBudgetHook,
+    create_expand_tools_spec,
+    create_search_tools_spec,
+)
 from tidaltolabs.agent_core.engine import (
     AgentLoopEngine,
     BeforeStepCallback,
@@ -20,8 +26,10 @@ from tidaltolabs.agent_core.engine import (
 )
 from tidaltolabs.agent_core.errors import CoreError
 from tidaltolabs.agent_core.hooks import DecisionPipeline
+from tidaltolabs.agent_core.kernel import ReconcileLoopKernel, StateReconciler, TransitionListener
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentSpec
+from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph
 from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec, local_tool
 
 
@@ -76,18 +84,28 @@ class AgentRuntimeApp:
         self.registry = ToolRegistry()
         self.pipeline = DecisionPipeline()
         self.compaction = ContextGovernance(compaction_config)
-        self.engine = AgentLoopEngine(
+        self.kernel = ReconcileLoopKernel(
             registry=self.registry,
             pipeline=self.pipeline,
             compaction=self.compaction,
             config=loop_config,
         )
+        self.engine = AgentLoopEngine(
+            registry=self.registry,
+            pipeline=self.pipeline,
+            compaction=self.compaction,
+            config=loop_config,
+            kernel=self.kernel,
+        )
         self.subagent_runner = SubagentRunner(
             registry=self.registry,
             compaction=self.compaction,
             pipeline=self.pipeline,
+            retry_policy=loop_config.output_retry_policy if loop_config else None,
+            surface_guard=loop_config.surface_guard if loop_config else None,
             step_options_resolver=loop_config.step_options_resolver if loop_config else None,
             step_presentation_resolver=loop_config.step_presentation_resolver if loop_config else None,
+            kernel=self.kernel,
         )
         self._modes: dict[str, ModeSpec] = {}
         self._adapters: list[ToolAdapter] = []
@@ -131,6 +149,55 @@ class AgentRuntimeApp:
     def register_hook(self, hook: Any) -> None:
         """挂载 System 0 决策点 Hook。"""
         self.pipeline.register(hook)
+
+    def register_reconciler(self, reconciler: StateReconciler) -> None:
+        """向控制平面内核挂载自定义水平触发协调器 `StateReconciler`。"""
+        self.kernel.register_reconciler(reconciler)
+
+    def add_transition_listener(self, listener: TransitionListener) -> None:
+        """向控制平面内核添加状态跃迁观测监听器。"""
+        self.kernel.add_transition_listener(listener)
+
+    def register_progressive_disclosure(
+        self,
+        *,
+        pack_descriptions: Mapping[str, str] | None = None,
+        allowed_packs: Sequence[str] | None = None,
+        include_search: bool = True,
+        include_expand: bool = True,
+        include_result_budget: bool = True,
+        max_result_chars: int = 32_000,
+        modes: Iterable[str] = (),
+    ) -> ToolGraph:
+        """一行装配渐进式工具披露闭环（结果预算裁剪 + 披露 Hook + search/expand 元工具）并返回 ToolGraph。"""
+        all_specs = list(self.registry._tools.values())
+        graph = build_tool_graph(all_specs)
+        if include_result_budget:
+            self.register_hook(ToolResultBudgetHook(max_chars=max_result_chars))
+        eff_packs = (
+            list(allowed_packs)
+            if allowed_packs is not None
+            else (list(pack_descriptions.keys()) if pack_descriptions else None)
+        )
+        self.register_hook(ProgressiveDisclosureHook(allowed_packs=eff_packs))
+        if include_search:
+            self.register_tool(
+                create_search_tools_spec(
+                    self.registry,
+                    graph_provider=lambda: build_tool_graph(list(self.registry._tools.values())),
+                    modes=modes,
+                )
+            )
+        if include_expand and pack_descriptions:
+            self.register_tool(
+                create_expand_tools_spec(
+                    self.registry,
+                    pack_descriptions=pack_descriptions,
+                    allowed_packs=eff_packs,
+                    modes=modes,
+                )
+            )
+        return graph
 
     def register_executor(self, handler: AsyncExecutionHandler) -> None:
         """注册异步长任务执行点处理器。"""

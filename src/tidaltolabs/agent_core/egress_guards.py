@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from typing import Any
 
-from tidaltolabs.agent_llm import ChatOptions, LlmMessage
+from tidaltolabs.agent_llm import JudgmentInput, JudgmentSpec, Verdict, run_judgment
 
 from tidaltolabs.agent_core.context import AgentContext
 from tidaltolabs.agent_core.hooks import ExitAccept, ExitForceContinue, ExitVerdict
@@ -126,40 +127,50 @@ class ReplyLanguageExitGateHook:
             return ExitAccept(final_text=draft_text)
 
         slot = mode.model_slots.get("language_rewrite", self._rewrite_slot)
+
+        def _validate_zh(candidate: Any) -> Verdict:
+            text = str(candidate or "").strip()
+            if text and not is_english_dominant(
+                user_text,
+                text,
+                min_letters=self._min_letters,
+                min_cjk_ratio=self._min_cjk_ratio,
+            ):
+                return Verdict(ok=True)
+            return Verdict(ok=False, feedback=_REWRITE_STRICT_SUFFIX.strip())
+
+        spec = JudgmentSpec(
+            name="reply_language_rewrite",
+            output="text",
+            max_attempts=self._max_rewrites,
+            failure_policy="fail_open",
+            fallback=lambda: self._fallback_reply,
+            validate=_validate_zh,
+            max_tokens=self._max_tokens,
+            enable_thinking=False,
+            temperature=0.0,
+        )
         try:
-            chat_client = ctx.llm.chat(slot)
-            final: str | None = None
-            for attempt in range(1, self._max_rewrites + 1):
-                sys_prompt = _REWRITE_SYSTEM_PROMPT + (_REWRITE_STRICT_SUFFIX if attempt > 1 else "")
-                resp = await chat_client.complete(
-                    [
-                        LlmMessage.text("system", sys_prompt),
-                        LlmMessage.text(
-                            "user",
-                            f"【需要改写的原文】\n{draft_text}\n\n请改写为简体中文，只输出改写后的正文。",
-                        ),
-                    ],
-                    tools=(),
-                    options=ChatOptions(
-                        enable_thinking=False,
-                        temperature=0.0,
-                        max_tokens=self._max_tokens,
-                    ),
-                )
-                candidate = (resp.content or "").strip()
-                if candidate and not is_english_dominant(
-                    user_text,
-                    candidate,
-                    min_letters=self._min_letters,
-                    min_cjk_ratio=self._min_cjk_ratio,
-                ):
-                    final = candidate
-                    break
+            j_res = await run_judgment(
+                spec,
+                lambda att, rej: JudgmentInput(
+                    instruction=_REWRITE_SYSTEM_PROMPT + (f"\n{rej}" if att > 1 and rej else ""),
+                    materials=[("需要改写的原文", draft_text)],
+                    directive="请改写为简体中文，只输出改写后的正文。",
+                ),
+                router=ctx.llm,
+                slot=slot,
+            )
         except Exception:
             logger.warning("[agent-core] 回复语言门禁改写异常（Fail-Open 放行原回复）", exc_info=True)
             return ExitAccept(final_text=draft_text)
 
-        return ExitAccept(final_text=final or self._fallback_reply)
+        if j_res.outcome == "ok" and isinstance(j_res.value, str):
+            return ExitAccept(final_text=j_res.value.strip())
+        if j_res.error == "exception":
+            logger.warning("[agent-core] 回复语言门禁改写调用失败（Fail-Open 放行原回复）", exc_info=j_res.exception)
+            return ExitAccept(final_text=draft_text)
+        return ExitAccept(final_text=str(j_res.value or self._fallback_reply))
 
 
 class UnfinishedTenseExitGateHook:

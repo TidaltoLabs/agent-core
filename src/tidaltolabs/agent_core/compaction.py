@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, overload
+from typing import Any, Literal, overload
 
-from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, LlmRouter, coerce_llm_message
+from tidaltolabs.agent_llm import (
+    JudgmentInput,
+    JudgmentSpec,
+    LlmContentBlock,
+    LlmMessage,
+    LlmRouter,
+    coerce_llm_message,
+    run_judgment,
+)
 
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 
@@ -21,9 +30,17 @@ _DEFAULT_ROLLING_SUMMARY_PROMPT = (
 )
 
 
+#: 4 档位上下文预算策略（0=直通 / 1=收紧近期工具保留数 / 2=触发滚动摘要 / 3=诚实无工具降级）
+BudgetTier = Literal[0, 1, 2, 3]
+#: 压缩至少需省下 5% Token 才判定为有效收益，防止压不动的大消息引发每轮空转
+MIN_COMPACT_GAIN_RATIO = 0.05
+#: 进入档位 1 时收紧保留的近期工具调用轮数
+TIGHTENED_KEEP_TOOL_ROUNDS = 2
+
+
 @dataclass(frozen=True)
 class CompactionConfig:
-    """三层压缩阈值配置。"""
+    """三层压缩阈值与四档位上下文预算比例配置。"""
 
     tool_output_max_chars: int = 16_000
     micro_compact_trigger_tokens: int = 80_000
@@ -32,6 +49,66 @@ class CompactionConfig:
     keep_recent_tool_rounds: int = 3
     keep_recent_history_messages: int = 6
     summary_prompt: str = _DEFAULT_ROLLING_SUMMARY_PROMPT
+    soft_budget_ratio: float = 0.35
+    mid_budget_ratio: float = 0.50
+    hard_budget_ratio: float = 0.85
+    min_compact_gain_ratio: float = MIN_COMPACT_GAIN_RATIO
+    tightened_keep_tool_rounds: int = TIGHTENED_KEEP_TOOL_ROUNDS
+    default_context_window: int = 128_000
+
+
+@dataclass(frozen=True)
+class BudgetAccount:
+    """单次模型调用前上下文预算核算结果（把有界的 tools schema 常量偏移纳入分母核查）。"""
+
+    messages_tokens: int
+    tools_tokens: int
+    window: int
+
+    @property
+    def total(self) -> int:
+        return self.messages_tokens + self.tools_tokens
+
+    @property
+    def ratio(self) -> float:
+        """占窗口比例；窗口未知或 <= 0 时保守返回 1.0，宁可误触发压缩也不静默爆窗。"""
+        return self.total / self.window if self.window > 0 else 1.0
+
+
+def estimate_tools_tokens(tools_schema: Sequence[Mapping[str, Any]]) -> int:
+    """估算当前可见 tools schema 序列化后的常量 Token 占用。"""
+    if not tools_schema:
+        return 0
+    return estimate_text_tokens(json.dumps(list(tools_schema), ensure_ascii=False))
+
+
+def decide_budget_tier(
+    ratio: float,
+    *,
+    soft: float = 0.35,
+    mid: float = 0.50,
+    hard: float = 0.85,
+) -> BudgetTier:
+    """从高到低判定预算处置档位（0=直通 / 1=收紧工具窗 / 2=摘要压缩 / 3=无工具诚实降级）。"""
+    if ratio >= hard:
+        return 3
+    if ratio >= mid:
+        return 2
+    if ratio >= soft:
+        return 1
+    return 0
+
+
+def compaction_helped(
+    before: int,
+    after: int,
+    *,
+    min_gain_ratio: float = MIN_COMPACT_GAIN_RATIO,
+) -> bool:
+    """校验压缩是否产生足够的信息增益，防止压不动的窗口每轮空烧摘要 LLM。"""
+    if before <= 0:
+        return False
+    return (before - after) / before >= min_gain_ratio
 
 
 @dataclass(frozen=True)
@@ -165,6 +242,20 @@ def micro_compact_messages(
         else:
             out.append(msg)
     return out, compacted_cnt
+
+
+def apply_active_window_pruning(
+    messages: list[LlmMessage],
+    *,
+    keep_recent_tool_rounds: int = TIGHTENED_KEEP_TOOL_ROUNDS,
+    stub_threshold_chars: int = 400,
+) -> tuple[list[LlmMessage], int]:
+    """按预算档位收紧活跃工具窗口，将超出最近保留轮次的较大工具结果替换为紧凑存根。"""
+    return micro_compact_messages(
+        messages,
+        keep_recent_tool_rounds=max(0, int(keep_recent_tool_rounds)),
+        stub_threshold_chars=stub_threshold_chars,
+    )
 
 
 DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER = "[系统补充] 该工具调用未完成或已取消，请不要依赖它的返回值。"
@@ -359,17 +450,33 @@ class ContextGovernance:
         delta = msgs[:-keep_cnt]
         kept = msgs[-keep_cnt:]
         delta_text = "\n".join(f"[{m.role}] {m.plain_text()[:800]}" for m in delta if m.plain_text().strip())
-        prompt = f"【已有摘要】\n{existing_summary or '（无）'}\n\n【新增历史对话】\n{delta_text}"
 
         summary_text: str | None = None
+        spec = JudgmentSpec(
+            name="context_summary",
+            output="text",
+            max_attempts=1,
+            failure_policy="fail_open",
+            max_tokens=1500,
+            enable_thinking=False,
+            temperature=0.2,
+        )
         try:
-            chat = llm.chat(compactor_slot)
-            resp = await chat.complete(
-                [LlmMessage.text("system", self._cfg.summary_prompt), LlmMessage.text("user", prompt)],
-                options=ChatOptions(enable_thinking=False, temperature=0.2, max_tokens=1500),
+            j_res = await run_judgment(
+                spec,
+                lambda _att, _rej: JudgmentInput(
+                    instruction=self._cfg.summary_prompt,
+                    materials=[
+                        ("已有摘要", existing_summary or "（无）"),
+                        ("新增历史对话", delta_text),
+                    ],
+                    directive="请合并输出蒸馏后的工作记忆摘要。",
+                ),
+                router=llm,
+                slot=compactor_slot,
             )
-            if resp.content.strip():
-                summary_text = self._sanitizer.sanitize_text(resp.content.strip(), max_len=6000)
+            if j_res.outcome == "ok" and isinstance(j_res.value, str) and j_res.value.strip():
+                summary_text = self._sanitizer.sanitize_text(j_res.value.strip(), max_len=6000)
         except Exception:
             summary_text = None
 

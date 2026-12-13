@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from tidaltolabs.agent_llm import DecisionQuestion
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload, strip_dangling_chart_placeholders
@@ -16,6 +20,9 @@ from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurface
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 from tidaltolabs.agent_core.tools import ToolSpec
+
+logger = logging.getLogger(__name__)
+FailurePolicy = Literal["fail_open", "fail_closed"]
 
 # ----------------------------------------------------------------------
 # 1. PreTurnGuardHook：回合准入与安全守门
@@ -323,7 +330,22 @@ class DecisionPipeline:
     async def run_pre_turn_guards(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
         merged_signals: dict[str, Any] = {}
         for hook in self.pre_turn_guards:
-            verdict = await hook.evaluate(turn, mode, ctx)
+            policy = getattr(hook, "failure_policy", "fail_open")
+            try:
+                verdict = await hook.evaluate(turn, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[agent-core] PreTurnGuardHook %s 执行异常（policy=%s）：%s",
+                    type(hook).__name__,
+                    policy,
+                    exc,
+                    exc_info=True,
+                )
+                if policy == "fail_closed":
+                    return GuardRefuse("HOOK_GUARD_ERROR", f"安全护栏执行失败：{exc}")
+                continue
             if isinstance(verdict, (GuardRefuse, GuardSuggestMode)):
                 return verdict
             merged_signals.update(verdict.enriched_signals)
@@ -338,7 +360,22 @@ class DecisionPipeline:
         directives: list[str] = []
         hints: dict[str, Any] = {}
         for hook in self.turn_routers:
-            verdict = await hook.route(turn, mode, ctx)
+            policy = getattr(hook, "failure_policy", "fail_open")
+            try:
+                verdict = await hook.route(turn, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[agent-core] TurnRouterHook %s 执行异常（policy=%s）：%s",
+                    type(hook).__name__,
+                    policy,
+                    exc,
+                    exc_info=True,
+                )
+                if policy == "fail_closed":
+                    raise
+                continue
             if isinstance(verdict, (RouteDispatchAsync, RouteDirectAnswer, RouteHitlPause)):
                 return verdict
             directives.extend(verdict.user_directives)
@@ -354,7 +391,22 @@ class DecisionPipeline:
     ) -> BeforeToolVerdict:
         cur_call = call
         for hook in self.before_tool_hooks:
-            verdict = await hook.before_tool(cur_call, spec, mode, ctx)
+            policy = getattr(hook, "failure_policy", "fail_open")
+            try:
+                verdict = await hook.before_tool(cur_call, spec, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[agent-core] BeforeToolHook %s 执行异常（policy=%s）：%s",
+                    type(hook).__name__,
+                    policy,
+                    exc,
+                    exc_info=True,
+                )
+                if policy == "fail_closed":
+                    return ToolShortCircuitErr("HOOK_BEFORE_TOOL_ERROR", f"前置工具校验异常：{exc}")
+                continue
             if isinstance(verdict, (ToolShortCircuitOk, ToolShortCircuitErr, ToolPauseHitl)):
                 return verdict
             if verdict.override_args is not None:
@@ -380,7 +432,22 @@ class DecisionPipeline:
         )
         cur_result = result
         for hook in self.after_tool_hooks:
-            part = await hook.after_tool(call, cur_result, spec, mode, ctx)
+            policy = getattr(hook, "failure_policy", "fail_open")
+            try:
+                part = await hook.after_tool(call, cur_result, spec, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[agent-core] AfterToolHook %s 执行异常（policy=%s）：%s",
+                    type(hook).__name__,
+                    policy,
+                    exc,
+                    exc_info=True,
+                )
+                if policy == "fail_closed":
+                    raise
+                continue
             outcome.observation_text = part.observation_text
             outcome.extra_events.extend(part.extra_events)
             if part.step_retries:
@@ -419,7 +486,22 @@ class DecisionPipeline:
     async def run_pre_exit_gates(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
         cur_text = draft_text
         for hook in self.pre_exit_gates:
-            verdict = await hook.check_exit(cur_text, mode, ctx)
+            policy = getattr(hook, "failure_policy", "fail_open")
+            try:
+                verdict = await hook.check_exit(cur_text, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[agent-core] PreExitGateHook %s 执行异常（policy=%s）：%s",
+                    type(hook).__name__,
+                    policy,
+                    exc,
+                    exc_info=True,
+                )
+                if policy == "fail_closed":
+                    raise
+                continue
             if isinstance(verdict, ExitForceContinue):
                 return verdict
             cur_text = verdict.final_text
@@ -447,7 +529,22 @@ class DecisionPipeline:
                 telemetry=cur_telemetry,
                 reason_detail=summary.reason_detail,
             )
-            part = await hook.finalize_turn(cur_summary, turn, mode, ctx)
+            policy = getattr(hook, "failure_policy", "fail_open")
+            try:
+                part = await hook.finalize_turn(cur_summary, turn, mode, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[agent-core] TurnFinalizeHook %s 执行异常（policy=%s）：%s",
+                    type(hook).__name__,
+                    policy,
+                    exc,
+                    exc_info=True,
+                )
+                if policy == "fail_closed":
+                    raise
+                continue
             if part is None:
                 continue
             if part.extra_events:
@@ -907,3 +1004,63 @@ class DeclarativePackRouterHook:
         if self._on_routed is not None:
             self._on_routed(ctx, active_packs, scores, fallback_used)
         return RouteContinue(candidate_hints={"initial_packs": active_packs})
+
+
+_ZH_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_EN_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+class TimeContextSuffixHook:
+    """KV 友好型后缀时间日历钩子：向当轮 user 尾部注入当前周精确日期-星期映射，避免击穿系统前缀缓存。"""
+
+    def __init__(
+        self,
+        *,
+        order: int = 90,
+        timezone_name: str = "Asia/Shanghai",
+        locale: Literal["zh", "en"] = "zh",
+        now_fn: Callable[[], datetime] | None = None,
+        failure_policy: FailurePolicy = "fail_open",
+    ) -> None:
+        self.order = order
+        self.failure_policy = failure_policy
+        self._timezone_name = timezone_name
+        self._locale = locale
+        self._now_fn = now_fn
+
+    def build_block(self) -> str:
+        """构造精确到天的日期与本周日历对照文本。"""
+        if self._now_fn is not None:
+            now = self._now_fn()
+        else:
+            now = datetime.now(ZoneInfo(self._timezone_name))
+
+        today = now.date()
+        yesterday = today - timedelta(days=1)
+        tomorrow = today + timedelta(days=1)
+        monday = today - timedelta(days=today.weekday())
+
+        if self._locale == "en":
+            week_items = ", ".join(
+                f"{_EN_WEEKDAYS[i]}={(monday + timedelta(days=i)).isoformat()}" for i in range(7)
+            )
+            return (
+                f"[Time Reference ({self._timezone_name})]\n"
+                f"Today: {today.isoformat()} ({_EN_WEEKDAYS[today.weekday()]}) | "
+                f"Yesterday: {yesterday.isoformat()} | Tomorrow: {tomorrow.isoformat()}\n"
+                f"This week: {week_items}"
+            )
+
+        week_items = "、".join(
+            f"{_ZH_WEEKDAYS[i]}={((monday + timedelta(days=i)).isoformat())}" for i in range(7)
+        )
+        return (
+            f"[时间日历参考 · {self._timezone_name}]\n"
+            f"今天：{today.isoformat()}（{_ZH_WEEKDAYS[today.weekday()]}）；"
+            f"昨天：{yesterday.isoformat()}（{_ZH_WEEKDAYS[yesterday.weekday()]}）；"
+            f"明天：{tomorrow.isoformat()}（{_ZH_WEEKDAYS[tomorrow.weekday()]}）。\n"
+            f"本周日历：{week_items}"
+        )
+
+    async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
+        return RouteContinue(user_directives=[self.build_block()])
