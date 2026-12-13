@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.0.0-beta.3] - 2026-12-13
+
+### 发布与工程基线
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=1.0.0b3` 与 `tidaltolabs-agent-llm>=1.0.0b3`，随全生态统一发布 `v1.0.0-beta.3`（PEP 440 `1.0.0b3`），内核逻辑与 `v1.0.0-beta.2` 保持一致；
+- CI `release.yml` 将 PyPI OIDC `attestations` 从 `false` 恢复为 `true`（消除 `Loss of provenance`），并为 wheel 隔离烟雾测试增加 `--refresh`。
+
 ## [1.0.0-beta.2] - 2026-12-13
 
 ### 架构升级与可靠性/安全修复
