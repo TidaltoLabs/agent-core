@@ -34,8 +34,8 @@ classifiers = [
 ]
 dependencies = [
   "httpx>=0.27",
-  "tidaltolabs-agent-protocol>=1.0.0b4",
-  "tidaltolabs-agent-llm>=1.0.0b4",
+  "tidaltolabs-agent-protocol>=1.0.0b6",
+  "tidaltolabs-agent-llm>=1.0.0b6",
 ]
 
 [project.optional-dependencies]
