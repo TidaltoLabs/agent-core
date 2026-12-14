@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## [1.0.0-beta.7] - Unreleased
+## [1.0.0-beta.7] - 2026-12-14
 
 ### 新增与增强
 - **零内存文件产物契约（`app.py`）**：`ArtifactResult` 保持前 4 字段顺序完全向后兼容，支持 `content: bytes` 与 `file_path: Path`（及 `delete_source_after_save`）严格互斥（`b""` 视为有效字节内容），新增 `is_file_backed` 属性；
