@@ -152,6 +152,7 @@ class SubagentResult:
     latency_ms: int = 0
     usage: dict[str, int] = field(default_factory=dict)
     cancelled: bool = False
+    error_code: str | None = None
     artifacts: dict[str, Any] = field(default_factory=dict)
 
 
@@ -180,10 +181,10 @@ class SubagentFrameProjector:
         self.steps: int = 0
         self.finish_reason: str = "stop"
         self.usage: dict[str, int] = {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "cached_tokens": 0,
+            "promptTokens": 0,
+            "completionTokens": 0,
+            "totalTokens": 0,
+            "cachedTokens": 0,
         }
         self.observations: list[str] = []
         self.failed: bool = False
@@ -283,10 +284,10 @@ class SubagentFrameProjector:
             self.steps = int(data.get("totalSteps") or self.steps)
             raw_usage = data.get("usage") or {}
             self.usage = {
-                "prompt_tokens": int(raw_usage.get("promptTokens") or 0),
-                "completion_tokens": int(raw_usage.get("completionTokens") or 0),
-                "total_tokens": int(raw_usage.get("totalTokens") or 0),
-                "cached_tokens": int(raw_usage.get("cachedTokens") or 0),
+                "promptTokens": int(raw_usage.get("promptTokens") or 0),
+                "completionTokens": int(raw_usage.get("completionTokens") or 0),
+                "totalTokens": int(raw_usage.get("totalTokens") or 0),
+                "cachedTokens": int(raw_usage.get("cachedTokens") or 0),
             }
             telem = data.get("telemetry") or {}
             obs = telem.get("subagentObservations")
@@ -615,6 +616,7 @@ class SubagentRunner:
                 routing_mode=routing_mode,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 usage=projector.usage,
+                error_code="SUBAGENT_EXCEPTION",
                 artifacts=_collect_artifacts(),
             )
 
@@ -630,6 +632,7 @@ class SubagentRunner:
                 latency_ms=latency_ms,
                 usage=projector.usage,
                 cancelled=True,
+                error_code="SUBAGENT_CANCELLED",
                 artifacts=collected_artifacts,
             )
 
@@ -643,6 +646,7 @@ class SubagentRunner:
                 routing_mode=routing_mode,
                 latency_ms=latency_ms,
                 usage=projector.usage,
+                error_code=projector.error_code or "SUBAGENT_ERROR",
                 artifacts=collected_artifacts,
             )
 
@@ -701,11 +705,19 @@ class PolymorphicSubtaskDispatcher:
         event_callback: SubagentEventCallback | None = None,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> SubagentResult:
+        if not mode.allow_subagent:
+            return SubagentResult(
+                ok=False,
+                summary=f"当前模式 `{mode.name}` 禁用子代理调用。",
+                steps=0,
+                error_code="SUBAGENT_DISABLED",
+            )
         if ctx.depth >= self._runner.max_depth:
             return SubagentResult(
                 ok=False,
                 summary=f"子代理嵌套深度已达上限（max_depth={self._runner.max_depth}），禁止继续向下委派。",
                 steps=0,
+                error_code="SUBAGENT_MAX_DEPTH",
             )
         if subagent_type in self._handlers:
             return await self._handlers[subagent_type](title, goal, dict(payload or {}), mode, ctx)
@@ -779,7 +791,13 @@ class PolymorphicSubtaskDispatcher:
             goal = str(args.get("goal") or "")
             raw_pl = args.get("payload")
             pl = dict(raw_pl) if isinstance(raw_pl, dict) else {}
-            mode_spec = modes[ctx.mode]
+            mode_spec = modes.get(ctx.mode)
+            if mode_spec is None:
+                return ToolResult(
+                    ok=False,
+                    error_code="UNKNOWN_MODE",
+                    error_message=f"未知运行模式: {ctx.mode!r}",
+                )
             res = await dispatcher.dispatch(
                 subagent_type=st,
                 title=title,
@@ -794,6 +812,8 @@ class PolymorphicSubtaskDispatcher:
             return ToolResult(
                 ok=res.ok,
                 text=res.summary,
+                error_code=None if res.ok else (res.error_code or "SUBAGENT_FAILED"),
+                error_message=None if res.ok else (res.summary or "子代理执行失败"),
                 data={
                     "subagentType": st,
                     "steps": res.steps,

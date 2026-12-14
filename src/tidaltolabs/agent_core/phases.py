@@ -183,6 +183,14 @@ class TurnRunContext:
         eff_final_text = final_text
         eff_telemetry = dict(telemetry or {})
         extra_done: dict[str, Any] = {}
+        tripped_scopes = sorted(ctx.working_memory.tripped_scopes)
+        if tripped_scopes:
+            eff_telemetry.setdefault("breakerTrippedScopes", tripped_scopes)
+        if self.state.active_llm_slot:
+            eff_telemetry.setdefault("modelSlot", self.state.active_llm_slot)
+        if self.state.active_provider_id:
+            eff_telemetry.setdefault("providerId", self.state.active_provider_id)
+        eff_telemetry.setdefault("llmCalls", self.state.llm_calls)
 
         if spec.run_turn_finalizers and self.kernel._pipeline.turn_finalizers:
             preview_transitions = [t.model_dump(by_alias=True, mode="json") for t in self.state.transitions]
@@ -321,6 +329,7 @@ class IngressPhaseHandler:
                 state.draft_text = guard_verdict.message
                 run.persist_final_answer = False
                 run.enriched_signals.update(guard_verdict.enriched_signals)
+                run.enriched_signals["guardVerdict"] = "refuse"
                 run.enriched_signals["errorCode"] = guard_verdict.error_code
                 f = await run.transition("finalize", reason="guard_refused")
                 if f is not None:
@@ -332,6 +341,7 @@ class IngressPhaseHandler:
                 state.draft_text = guard_verdict.message
                 run.persist_final_answer = False
                 run.enriched_signals.update(guard_verdict.enriched_signals)
+                run.enriched_signals["guardVerdict"] = "suggest_mode"
                 run.enriched_signals["suggestedMode"] = guard_verdict.target_mode
                 f = await run.transition("finalize", reason="guard_suggest_mode")
                 if f is not None:
@@ -339,6 +349,7 @@ class IngressPhaseHandler:
                 return
             assert isinstance(guard_verdict, GuardAllow)
             run.enriched_signals.update(guard_verdict.enriched_signals)
+            run.enriched_signals.setdefault("guardVerdict", "allow")
 
         f = await run.transition("route", reason="turn_routing")
         if f is not None:
@@ -375,6 +386,7 @@ class RoutePhaseHandler:
                 state.terminal_reason = "stop"
                 state.draft_text = route_verdict.content
                 run.persist_final_answer = True
+                run.enriched_signals["fastLaneRoute"] = "direct_answer"
                 f = await run.transition("finalize", reason="route_direct_answer")
                 if f is not None:
                     yield f
@@ -387,6 +399,7 @@ class RoutePhaseHandler:
                     state.terminal_reason = "refused"
                     state.draft_text = refuse_msg
                     run.persist_final_answer = False
+                    run.enriched_signals["guardVerdict"] = "refuse"
                     run.enriched_signals["errorCode"] = "HITL_DISABLED"
                     f = await run.transition("finalize", reason="hitl_disabled_refused")
                     if f is not None:
@@ -434,6 +447,7 @@ class RoutePhaseHandler:
                 state.terminal_reason = "stop"
                 state.draft_text = route_verdict.immediate_reply
                 run.persist_final_answer = True
+                run.enriched_signals["fastLaneRoute"] = f"dispatch_async:{route_verdict.task_kind}"
                 f = await run.transition("finalize", reason="route_dispatch_async")
                 if f is not None:
                     yield f
@@ -465,6 +479,10 @@ class RoutePhaseHandler:
             ]
             if h_res.selected_option_id:
                 parts.append(f"selected_option_id={h_res.selected_option_id}")
+            if h_res.selected_option_ids:
+                parts.append(
+                    f"selected_option_ids={json.dumps(list(h_res.selected_option_ids), ensure_ascii=False)}"
+                )
             if h_res.custom_input:
                 parts.append(f"custom_input={h_res.custom_input}")
             if h_res.payload:
@@ -519,7 +537,7 @@ class ReconcilePhaseHandler:
                 state.pending_external_messages.extend(injected)
 
         # 预解析当前步实际槽位供 ContextBudgetReconciler 准确评估模型窗口上限，并缓存解析结果避免无变化时二次重复调用
-        pre_est = estimate_messages_tokens(state.messages)
+        pre_est = estimate_messages_tokens(state.messages) + estimate_messages_tokens(state.ephemeral_tail_messages)
         pre_think = state.effective_enable_thinking
         c_llm, opts_llm, resolved_slot = await run.kernel._resolve_step_llm(
             state=state,
@@ -557,7 +575,7 @@ class CallLlmPhaseHandler:
         think_started_at: float | None = None
         think_done_emitted = False
 
-        post_est = estimate_messages_tokens(state.messages)
+        post_est = estimate_messages_tokens(state.messages) + estimate_messages_tokens(state.ephemeral_tail_messages)
         post_think = state.effective_enable_thinking
         cached_llm = run.cached_step_llm
         run.cached_step_llm = None
@@ -570,6 +588,9 @@ class CallLlmPhaseHandler:
                 default_slot=run.main_slot,
             )
         state.active_llm_slot = eff_slot
+        provider_attr = getattr(getattr(chat_client, "model", None), "provider", None)
+        if isinstance(provider_attr, str) and provider_attr:
+            state.active_provider_id = provider_attr
         effective_tools = [] if state.disable_tools_for_step else state.cached_openai_tools
         llm_messages = (
             [*state.messages, *state.ephemeral_tail_messages]
@@ -577,6 +598,7 @@ class CallLlmPhaseHandler:
             else state.messages
         )
 
+        state.llm_calls += 1
         if spec.stream_llm:
             async for chunk in chat_client.stream(
                 llm_messages,
@@ -908,6 +930,9 @@ class SynthesisPhaseHandler:
             default_slot=run.main_slot,
         )
         state.active_llm_slot = synth_slot
+        synth_provider_attr = getattr(getattr(synth_client, "model", None), "provider", None)
+        if isinstance(synth_provider_attr, str) and synth_provider_attr:
+            state.active_provider_id = synth_provider_attr
         synth_hard_limit = run.kernel._budget_reconciler.compute_hard_limit(state, tools_tokens=0)
         synth_messages, _ = run.kernel._compaction.enforce_overflow_guard(
             state.messages + [LlmMessage.text("user", summary_prompt)],
@@ -918,6 +943,7 @@ class SynthesisPhaseHandler:
         synth_raw = ""
         streamed_deltas = False
         cancelled_in_synth = False
+        state.llm_calls += 1
         if cfg.stream_synthesis and spec.stream_llm:
             synth_parts: list[str] = []
             synth_usage = TokenUsage()

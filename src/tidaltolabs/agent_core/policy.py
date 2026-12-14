@@ -167,6 +167,7 @@ class ModeSpec:
     )
     default_max_steps: int = 16
     context_window_budget: int | None = None
+    max_single_tool_result_chars: int | None = None
     allow_subagent: bool = True
 
     def resolve_system_prompt(self, ctx: AgentContext) -> str:

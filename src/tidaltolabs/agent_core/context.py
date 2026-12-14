@@ -23,15 +23,18 @@ class HitlResolution:
 
     request_id: str
     selected_option_id: str = ""
+    selected_option_ids: list[str] = field(default_factory=list)
     approved: bool = True
     payload: dict[str, Any] = field(default_factory=dict)
     action: Literal["confirm", "revise", "cancel"] = "confirm"
     custom_input: str | None = None
 
     def __post_init__(self) -> None:
-        # 显式取消操作与 approved=False 语义等价，避免下游 Hook 或提示词读到矛盾值
+        # 显式取消操作与 approved=False 双向语义等价，避免下游 Hook 或提示词读到矛盾值
         if self.action == "cancel" and self.approved:
             object.__setattr__(self, "approved", False)
+        elif not self.approved and self.action == "confirm":
+            object.__setattr__(self, "action", "cancel")
 
 
 @dataclass(frozen=True)

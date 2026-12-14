@@ -233,6 +233,8 @@ class TurnState:
     reason_detail: str | None = None
     error_outcome: Any | None = None
     active_llm_slot: str | None = None
+    active_provider_id: str | None = None
+    llm_calls: int = 0
     last_compacted_msg_count: int = 0
     tier2_compaction_failed: bool = False
     rolling_summary: str | None = None
@@ -545,11 +547,12 @@ class ContextBudgetReconciler:
                     state.messages.extend(notes)
                     state.last_compacted_msg_count = len(state.messages)
 
-        # 2. 计入 tools_schema 常量偏移核算真实上下文占用
+        # 2. 计入 tools_schema 与瞬态尾注偏移核算真实上下文占用
         cfg = self._compaction.config
         window = self._resolve_window(state)
         tools_tokens = estimate_tools_tokens(state.cached_openai_tools)
-        msg_tokens = estimate_messages_tokens(state.messages)
+        tail_tokens = estimate_messages_tokens(state.ephemeral_tail_messages)
+        msg_tokens = estimate_messages_tokens(state.messages) + tail_tokens
         account = BudgetAccount(messages_tokens=msg_tokens, tools_tokens=tools_tokens, window=window)
         tier = decide_budget_tier(
             account.ratio,
@@ -593,7 +596,10 @@ class ContextBudgetReconciler:
                 # Tier 1 裁剪完成后重算真实水位档位再决定是否进入 Tier 2
                 tier = decide_budget_tier(
                     BudgetAccount(
-                        messages_tokens=estimate_messages_tokens(state.messages),
+                        messages_tokens=(
+                            estimate_messages_tokens(state.messages)
+                            + estimate_messages_tokens(state.ephemeral_tail_messages)
+                        ),
                         tools_tokens=tools_tokens,
                         window=window,
                     ).ratio,
@@ -655,11 +661,13 @@ class ContextBudgetReconciler:
                     state.tier2_compaction_helped_last = False
                     state.last_compacted_msg_count = len(state.messages)
 
-        # 3. 硬熔断与档位 3 诚实无工具降级
+        # 3. 硬熔断与档位 3 诚实无工具降级（预留瞬态尾注 Token 空间防止总载荷越界）
         eff_hard_limit = self.compute_hard_limit(state, tools_tokens=tools_tokens)
+        tail_tokens_now = estimate_messages_tokens(state.ephemeral_tail_messages)
+        msg_hard_limit = max(256, eff_hard_limit - tail_tokens_now)
         state.messages, trimmed = self._compaction.enforce_overflow_guard(
             state.messages,
-            hard_limit_tokens=eff_hard_limit,
+            hard_limit_tokens=msg_hard_limit,
             ensure_pairing=False,
         )
         if trimmed:
@@ -669,7 +677,7 @@ class ContextBudgetReconciler:
 
         if tier >= 3 and window > 0:
             after_account = BudgetAccount(
-                messages_tokens=estimate_messages_tokens(state.messages),
+                messages_tokens=estimate_messages_tokens(state.messages) + tail_tokens_now,
                 tools_tokens=tools_tokens,
                 window=window,
             )
@@ -862,10 +870,12 @@ class ReconcileLoopKernel:
         return rec
 
     async def _reconcile_all(self, state: TurnState) -> list[ReconcileResult]:
-        state.ephemeral_tail_messages.clear()
         results: list[ReconcileResult] = []
         max_passes = max(1, int(self._cfg.max_reconcile_passes))
         for pass_idx in range(max_passes):
+            # 每趟重算前清空瞬态尾注及当步预算提示去重标记，防止 requeue 二趟重复追加或漏发
+            state.ephemeral_tail_messages.clear()
+            state.budget_nudged_steps.discard(state.step)
             should_requeue = False
             for rec in self._reconcilers:
                 policy: FailurePolicy = rec.failure_policy
@@ -1046,7 +1056,6 @@ __all__ = [
     "LoopConfig",
     "MicroCompactedCallback",
     "OnStepPersistedCallback",
-    "PhaseHandler",
     "ProtocolPairingReconciler",
     "ReconcileLoopKernel",
     "ReconcileResult",

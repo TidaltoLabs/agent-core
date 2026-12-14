@@ -502,10 +502,15 @@ class HttpApiToolAdapter:
                     path_fields = {
                         fname for _, fname, _, _ in string.Formatter().parse(_ep.url) if fname is not None
                     }
+                    missing_fields = sorted(k for k in path_fields if k not in args)
+                    if missing_fields:
+                        return ToolResult(
+                            ok=False,
+                            error_code="INVALID_PATH_PARAM",
+                            error_message=f"缺少必填路径参数: {', '.join(missing_fields)}",
+                        )
                     path_params: dict[str, str] = {}
                     for k in path_fields:
-                        if k not in args:
-                            continue
                         raw_v = str(args[k])
                         decoded_v = urllib.parse.unquote(raw_v)
                         if (
@@ -523,13 +528,15 @@ class HttpApiToolAdapter:
                             )
                         path_params[k] = urllib.parse.quote(raw_v, safe="")
                     url = _ep.url.format(**path_params)
+                    remaining_args = {k: v for k, v in args.items() if k not in path_fields}
                 else:
                     url = _ep.url
+                    remaining_args = dict(args)
                 kwargs: dict[str, Any] = {"headers": _ep.headers, "timeout": self._timeout_sec}
                 if method in ("GET", "DELETE"):
-                    kwargs["params"] = args
+                    kwargs["params"] = remaining_args
                 else:
-                    kwargs["json"] = args
+                    kwargs["json"] = remaining_args
                 resp = await client.request(method, url, **kwargs)
                 ok = 200 <= resp.status_code < 300
                 return ToolResult(

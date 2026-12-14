@@ -345,10 +345,13 @@ class AgentRuntimeApp:
             return ToolResult(
                 ok=res.ok,
                 text=res.summary,
+                error_code=None if res.ok else (res.error_code or "SUBAGENT_FAILED"),
+                error_message=None if res.ok else (res.summary or "子代理执行失败"),
                 data={
                     "steps": res.steps,
                     "routedPacks": list(res.routed_packs),
                     "routingMode": res.routing_mode,
+                    "usage": dict(res.usage),
                     "artifacts": dict(res.artifacts),
                 },
             )

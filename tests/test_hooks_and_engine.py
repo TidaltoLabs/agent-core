@@ -141,7 +141,7 @@ async def test_engine_react_cache_hitl_and_exit_nudge() -> None:
                     request_id="approval_c4",
                     selected_option_id="approve",
                     approved=True,
-                    payload={"approved_tool": "schedule_create"},
+                    payload={"toolName": "schedule_create"},
                 ),
             )
         )
@@ -463,4 +463,206 @@ async def test_v04_parallel_tools_thinking_policy_monologue_and_arbitrator() -> 
         for f in frames
     )
     assert turn_idx == 3
+    await client.aclose()
+
+
+async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
+    """验证 b6 RC 前核心修补：HitlResolution 双向自洽/多选、遥测完整发射、去魔法键、二趟不重复与公共导出边界。"""
+    from typing import Any
+
+    from tidaltolabs.agent_llm import LlmMessage
+
+    import tidaltolabs.agent_core as core_pkg
+    from tidaltolabs.agent_core import (
+        AgentContext,
+        EventSink,
+        HttpApiEndpoint,
+        HttpApiToolAdapter,
+        PolymorphicSubtaskDispatcher,
+        ProgressiveDisclosureHook,
+        ReconcileResult,
+        SubagentResult,
+        ToolCallRequest,
+        ToolResultBudgetHook,
+        call_signature,
+        canonical_args_key,
+    )
+
+    assert not hasattr(core_pkg, "PhaseHandler")
+    assert EventSink is not None and callable(call_signature) and callable(canonical_args_key)
+
+    # 1. HitlResolution 双向自洽与 selected_option_ids 注入提示词
+    res_contradict = HitlResolution(request_id="r1", approved=False, selected_option_ids=["opt_a", "opt_b"])
+    assert res_contradict.action == "cancel"
+
+    captured_prompts: list[str] = []
+
+    def _hitl_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        captured_prompts.append(json.dumps(body["messages"], ensure_ascii=False))
+        return _sse_response([{"choices": [{"delta": {"content": "收到多选"}, "finish_reason": "stop"}]}])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_hitl_handler))
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://llm.local/v1")},
+            models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+        ),
+        http_client=client,
+    )
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(
+        ModeSpec(
+            name="default",
+            system_prompt="sys",
+            max_single_tool_result_chars=900,
+            allow_subagent=False,
+        )
+    )
+    app.register_hook(IntentGuardHook(use_system1=False))
+
+    # 验证 Reconcile 2 趟 requeue 不重复叠加 ephemeral_tail_messages
+    pass_counter = 0
+
+    class _TailAndRequeueReconciler:
+        name = "tail_requeue_test"
+        order = 35
+        failure_policy: Any = "fail_open"
+
+        async def reconcile(self, state: Any) -> ReconcileResult | None:
+            nonlocal pass_counter
+            pass_counter += 1
+            state.ephemeral_tail_messages.append(LlmMessage.text("user", "瞬态尾部提示"))
+            if pass_counter == 1:
+                return ReconcileResult(changed=True, requeue=True, reason="trigger_second_pass")
+            return None
+
+    app.register_reconciler(_TailAndRequeueReconciler())
+
+    ctx_turn = app.create_context(
+        user_id="u1",
+        username="u1",
+    )
+    ctx_turn.metadata["max_single_tool_result_chars"] = 99999999
+    ctx_turn.working_memory.tripped_scopes["scope_bad"] = "circuit_open"
+
+    frames = [
+        f
+        async for f in app.kernel.stream_turn(
+            TurnInput(
+                message="继续",
+                hitl_resolution=HitlResolution(
+                    request_id="r_multi",
+                    selected_option_ids=["x1", "x2"],
+                    action="confirm",
+                    approved=True,
+                ),
+            ),
+            app._modes["default"],
+            ctx_turn,
+        )
+    ]
+    assert captured_prompts[0].count("瞬态尾部提示") == 1
+    assert '["x1", "x2"]' in json.loads(captured_prompts[0])[1]["content"]
+
+    done_telem = frames[-1].payload.telemetry  # type: ignore[union-attr]
+    assert done_telem is not None
+    assert done_telem["modelSlot"] == "chat.main"
+    assert done_telem["providerId"] == "p"
+    assert done_telem["llmCalls"] == 1
+    assert done_telem["guardVerdict"] == "allow"
+    assert done_telem["breakerTrippedScopes"] == ["scope_bad"]
+
+    # 2. ToolResultBudgetHook 仅读 ModeSpec.max_single_tool_result_chars，忽略 ctx.metadata 篡改
+    budget_hook = ToolResultBudgetHook(max_chars=1200)
+    outcome = await budget_hook.after_tool(
+        ToolCallRequest(call_id="c1", name="q"),
+        ToolResult(ok=True, text="A" * 2000),
+        None,
+        app._modes["default"],
+        ctx_turn,
+    )
+    assert outcome.max_observation_chars == 900
+    assert len(outcome.observation_text) <= 900
+
+    # 3. ProgressiveDisclosureHook active_packs=None 跳过无效刷新 + camelCase result_summary
+    disc_hook = ProgressiveDisclosureHook(allowed_packs={"biz"})
+    # 先测试无 effect 但 summary delta + active_packs=None 不空转
+    ctx_open = app.create_context(user_id="u1", username="u1")
+    ctx_open.active_packs = None
+    out_open = await disc_hook.after_tool(
+        ToolCallRequest(call_id="c2", name="disc"),
+        ToolResult(ok=True, text="ok", summary={"disclosure_delta": {"add_packs": ["biz"]}}),
+        None,
+        app._modes["default"],
+        ctx_open,
+    )
+    assert out_open.refresh_tools is False
+
+    ctx_restricted = app.create_context(user_id="u1", username="u1")
+    ctx_restricted.active_packs = ["core"]
+    out_added = await disc_hook.after_tool(
+        ToolCallRequest(call_id="c3", name="disc"),
+        ToolResult(ok=True, text="ok", summary={"disclosure_delta": {"add_packs": ["biz"]}}),
+        None,
+        app._modes["default"],
+        ctx_restricted,
+    )
+    assert out_added.refresh_tools is True
+    assert out_added.result_summary is not None
+    assert out_added.result_summary["refreshTools"] is True
+    assert out_added.result_summary["addedPacks"] == ["biz"]
+
+    # 4. HttpApiToolAdapter 缺失路径参数结构化报错并剥离路径键
+    seen_req: dict[str, Any] = {}
+
+    def _http_tool_handler(req: httpx.Request) -> httpx.Response:
+        seen_req["url"] = str(req.url)
+        return httpx.Response(200, text="ok")
+
+    http_tool_client = httpx.AsyncClient(transport=httpx.MockTransport(_http_tool_handler))
+    adapter = HttpApiToolAdapter(
+        "api_1",
+        [
+            HttpApiEndpoint(
+                name="get_item",
+                method="GET",
+                url="http://api.local/items/{item_id}",
+                description="d",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "item_id": {"type": "string"},
+                        "q": {"type": "string"},
+                    },
+                },
+            )
+        ],
+        http_client=http_tool_client,
+    )
+    http_specs = await adapter.discover_tools()
+    missing_res = await http_specs[0].handler({}, ctx_open)
+    assert missing_res.ok is False and missing_res.error_code == "INVALID_PATH_PARAM"
+    ok_res = await http_specs[0].handler({"item_id": "42", "q": "foo"}, ctx_open)
+    assert ok_res.ok is True
+    assert seen_req["url"] == "http://api.local/items/42?q=foo"
+
+    # 5. PolymorphicSubtaskDispatcher 自定义 handler 同样受 allow_subagent=False 拦截
+    disp = PolymorphicSubtaskDispatcher(runner=app.subagent_runner)
+
+    async def _custom_sub(_t: str, _g: str, _p: dict[str, Any], _m: ModeSpec, _c: AgentContext) -> SubagentResult:
+        return SubagentResult(ok=True, summary="should not run", steps=1)
+
+    disp.register_handler("custom", _custom_sub)
+    sub_blocked = await disp.dispatch(
+        subagent_type="custom",
+        title="t",
+        goal="g",
+        mode=app._modes["default"],
+        ctx=ctx_open,
+    )
+    assert sub_blocked.ok is False and sub_blocked.error_code == "SUBAGENT_DISABLED"
+
+    await http_tool_client.aclose()
     await client.aclose()

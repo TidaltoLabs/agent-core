@@ -649,9 +649,6 @@ def contains_word_boundary_hint(low_text: str, token: str) -> bool:
     return token in low_text
 
 
-_contains_hint = contains_word_boundary_hint
-
-
 GuardFallbackFn = Callable[[TurnInput, ModeSpec, AgentContext], Awaitable[GuardVerdict | None]]
 ConflictArbitratorFn = Callable[
     [str, TurnInput, ModeSpec, AgentContext],
@@ -770,7 +767,11 @@ class IntentGuardHook:
                         return GuardRefuse(
                             "GUARD_PROMPT_INJECTION",
                             "检测到疑似越权或指令注入，已拦截本次请求。",
-                            enriched_signals={"guardSource": "decision_model"},
+                            enriched_signals={
+                                "guardSource": "decision_model",
+                                "guardLatencyMs": res.latency_ms,
+                                "system1Ready": True,
+                            },
                         )
 
                     scope_ans = res.get("scope")
@@ -783,7 +784,11 @@ class IntentGuardHook:
                         return GuardRefuse(
                             "GUARD_OUT_OF_SCOPE",
                             self._refuse_message,
-                            enriched_signals={"guardSource": "decision_model"},
+                            enriched_signals={
+                                "guardSource": "decision_model",
+                                "guardLatencyMs": res.latency_ms,
+                                "system1Ready": True,
+                            },
                         )
 
                     extra_answers = {
@@ -913,7 +918,7 @@ class RiskApprovalBeforeToolHook:
 
         res = ctx.hitl_resolution
         if res is not None and not ctx.hitl_approval_consumed:
-            approved_tool = res.payload.get("approved_tool") if isinstance(res.payload, dict) else None
+            approved_tool = res.payload.get("toolName") if isinstance(res.payload, dict) else None
             matched = (approved_tool == spec.name) or (
                 not approved_tool and res.request_id.startswith("approval_")
             )
@@ -931,7 +936,7 @@ class RiskApprovalBeforeToolHook:
                 HitlOption(id="approve", label="确认执行"),
                 HitlOption(id="reject", label="取消"),
             ],
-            metadata={"approved_tool": spec.name, "arguments": call.arguments},
+            metadata={"toolName": spec.name, "arguments": call.arguments},
         )
         return ToolPauseHitl(request=req)
 

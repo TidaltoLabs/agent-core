@@ -319,15 +319,6 @@ class ToolBatchExecutor:
         for extra_ev in after_outcome.extra_events:
             ev_type = str(extra_ev.get("event") or "chart")
             ev_payload = dict(extra_ev.get("data") or extra_ev)
-            chart_id = ev_payload.get("chartId") or ev_payload.get("chart_id")
-            art_id = ev_payload.get("artifactId") or ev_payload.get("artifact_id")
-            art_type = ev_payload.get("artifactType") or ev_payload.get("artifact_type")
-            if ev_type == "chart" and chart_id:
-                ctx.emitted_chart_ids.add(str(chart_id))
-            elif ev_type == "custom_artifact" and art_id:
-                ctx.emitted_artifact_ids.add(str(art_id))
-                if art_type:
-                    ctx.emitted_artifact_ids.add(f"{art_type}:{art_id}")
             emitted.append((ev_type, ev_payload))
 
         for retry_ev in after_outcome.step_retries:

@@ -52,7 +52,7 @@ class ToolResultBudgetHook:
         ctx: AgentContext,
     ) -> AfterToolOutcome:
         raw_text = result.text if result.text else (result.error_message or "")
-        limit = int(ctx.metadata.get("max_single_tool_result_chars") or self._max_chars)
+        limit = max(800, int(mode.max_single_tool_result_chars or self._max_chars))
         trimmed = _truncate_text_boundary(raw_text, limit)
 
         seen: set[str] = ctx.seen_tool_result_hashes
@@ -132,15 +132,16 @@ class ProgressiveDisclosureHook:
         cur_packs: list[str] = list(raw_packs or ()) if has_preset_packs else []
         pack_set = set(cur_packs)
         added_packs: list[str] = []
-        for p in delta.add_packs:
-            if not p:
-                continue
-            if self._allowed_packs is not None and p not in self._allowed_packs:
-                continue
-            if p not in pack_set:
-                pack_set.add(p)
-                cur_packs.append(p)
-                added_packs.append(p)
+        if has_preset_packs:
+            for p in delta.add_packs:
+                if not p:
+                    continue
+                if self._allowed_packs is not None and p not in self._allowed_packs:
+                    continue
+                if p not in pack_set:
+                    pack_set.add(p)
+                    cur_packs.append(p)
+                    added_packs.append(p)
 
         cur_extra: list[str] = list(ctx.extra_tool_names or ())
         extra_set = set(cur_extra)
@@ -161,13 +162,14 @@ class ProgressiveDisclosureHook:
 
         if has_preset_packs:
             ctx.active_packs = cur_packs
-        ctx.extra_tool_names = cur_extra
+        if added_tools:
+            ctx.extra_tool_names = cur_extra
         return AfterToolOutcome(
             observation_text=obs,
             result_summary={
-                "refresh_tools": True,
-                "added_packs": added_packs,
-                "added_tools": added_tools,
+                "refreshTools": True,
+                "addedPacks": added_packs,
+                "addedTools": added_tools,
             },
             refresh_tools=True,
         )
