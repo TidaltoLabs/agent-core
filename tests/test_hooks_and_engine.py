@@ -1,4 +1,4 @@
-"""五大决策点 Hook、AgentLoopEngine ReAct 主循环与 HITL/熔断/收口单元测试。"""
+"""五大决策点 Hook、ReconcileLoopKernel ReAct 主循环与 HITL/熔断/收口单元测试。"""
 
 from __future__ import annotations
 
@@ -257,7 +257,7 @@ async def test_max_steps_fallback_and_breaker_abort() -> None:
     ctx = app.create_context(user_id=1, username="u1", mode="default")
     ctx.working_memory.policy = LoopPolicy(scope_retry_limit=1, global_breaker_limit=1, max_tripped_scopes=1)
     mode = app.get_mode("default")
-    frames = [f async for f in app.engine.stream_turn(TurnInput(message="试跑"), mode, ctx)]
+    frames = [f async for f in app.kernel.stream_turn(TurnInput(message="试跑"), mode, ctx)]
     assert frames[-1].payload.finish_reason == "circuit_breaker"  # type: ignore[union-attr]
     assert frames[-1].payload.reason_detail  # type: ignore[union-attr]
     assert any(f.event == "content_delta" and f.payload.delta == "兜底汇总完成" for f in frames)  # type: ignore[union-attr]
@@ -289,8 +289,8 @@ async def test_v03_three_stage_intent_guard_and_cooperative_cancel() -> None:
     g_prom = await app.pipeline.run_pre_turn_guards(TurnInput(message="查 prom 指标"), app.get_mode("data"), ctx_fast)
     assert (
         g_prom.kind == "allow"
-        and g_prom.enriched_signals.get("guard_source") == "rule"
-        and g_prom.enriched_signals.get("guard_rule_stage") == "fast_allow"
+        and g_prom.enriched_signals.get("guardSource") == "rule"
+        and g_prom.enriched_signals.get("guardRuleStage") == "fast_allow"
     )
 
     g_cross = await app.pipeline.run_pre_turn_guards(
@@ -304,7 +304,7 @@ async def test_v03_three_stage_intent_guard_and_cooperative_cancel() -> None:
     # 协作取消：第一步前直接中止
     cancel_frames = [
         f
-        async for f in app.engine.stream_turn(
+        async for f in app.kernel.stream_turn(
             TurnInput(message="查体检人数"),
             app.get_mode("data"),
             ctx_fast,

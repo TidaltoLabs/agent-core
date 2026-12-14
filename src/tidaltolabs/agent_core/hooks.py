@@ -699,7 +699,7 @@ class IntentGuardHook:
                 return GuardRefuse(
                     "GUARD_BLOCKED_KEYWORD",
                     "当前请求超出助手允许的服务边界。",
-                    enriched_signals={"guard_source": "rule", "guard_rule_stage": "blocked_keyword"},
+                    enriched_signals={"guardSource": "rule", "guardRuleStage": "blocked_keyword"},
                 )
 
         # Stage 1：确定性快通与跨模式引导（如同时命中双模式关键词且配置了冲突仲裁器，则先仲裁）
@@ -722,9 +722,9 @@ class IntentGuardHook:
         if matched_fast is not None:
             return GuardAllow(
                 enriched_signals={
-                    "guard_source": "rule",
-                    "guard_rule_stage": "fast_allow",
-                    "matched_rule": matched_fast,
+                    "guardSource": "rule",
+                    "guardRuleStage": "fast_allow",
+                    "matchedRule": matched_fast,
                 }
             )
 
@@ -736,7 +736,7 @@ class IntentGuardHook:
             return GuardSuggestMode(
                 target_mode=matched_cross_target,
                 message=msg,
-                enriched_signals={"guard_source": "rule", "guard_rule_stage": "cross_mode"},
+                enriched_signals={"guardSource": "rule", "guardRuleStage": "cross_mode"},
             )
 
         if self._use_system1:
@@ -770,7 +770,7 @@ class IntentGuardHook:
                         return GuardRefuse(
                             "GUARD_PROMPT_INJECTION",
                             "检测到疑似越权或指令注入，已拦截本次请求。",
-                            enriched_signals={"guard_source": "decision_model"},
+                            enriched_signals={"guardSource": "decision_model"},
                         )
 
                     scope_ans = res.get("scope")
@@ -783,7 +783,7 @@ class IntentGuardHook:
                         return GuardRefuse(
                             "GUARD_OUT_OF_SCOPE",
                             self._refuse_message,
-                            enriched_signals={"guard_source": "decision_model"},
+                            enriched_signals={"guardSource": "decision_model"},
                         )
 
                     extra_answers = {
@@ -803,12 +803,12 @@ class IntentGuardHook:
                         and scope_ans.confidence >= 0.60
                     ):
                         sigs: dict[str, Any] = {
-                            "guard_source": "decision_model",
-                            "guard_latency_ms": res.latency_ms,
-                            "system1_ready": True,
+                            "guardSource": "decision_model",
+                            "guardLatencyMs": res.latency_ms,
+                            "system1Ready": True,
                         }
                         if extra_answers:
-                            sigs["extra_answers"] = extra_answers
+                            sigs["extraAnswers"] = extra_answers
                         return GuardAllow(enriched_signals=sigs)
 
         if self._llm_fallback is not None:
@@ -817,9 +817,9 @@ class IntentGuardHook:
                 if fb_verdict is not None:
                     return fb_verdict
             except Exception:
-                return GuardAllow(enriched_signals={"guard_source": "fail_open"})
+                return GuardAllow(enriched_signals={"guardSource": "fail_open"})
 
-        return GuardAllow(enriched_signals={"guard_source": "fail_open"})
+        return GuardAllow(enriched_signals={"guardSource": "fail_open"})
 
 
 class WorkingMemoryToolHook:
@@ -912,13 +912,13 @@ class RiskApprovalBeforeToolHook:
             return ToolProceed()
 
         res = ctx.hitl_resolution
-        if res is not None and not ctx.extras.get("_hitl_approval_consumed"):
+        if res is not None and not ctx.hitl_approval_consumed:
             approved_tool = res.payload.get("approved_tool") if isinstance(res.payload, dict) else None
             matched = (approved_tool == spec.name) or (
                 not approved_tool and res.request_id.startswith("approval_")
             )
             if matched:
-                ctx.extras["_hitl_approval_consumed"] = True
+                ctx.hitl_approval_consumed = True
                 if res.approved:
                     return ToolProceed()
                 return ToolShortCircuitErr("HITL_REJECTED", f"用户已取消高风险操作 {spec.name}")
@@ -961,8 +961,8 @@ class OutputSanitizerExitGateHook:
                     executed_tool_steps=1,
                 )
                 return ExitForceContinue(nudge_message=nudge)
-        valid_charts = ctx.extras.get("emitted_chart_ids") or ()
-        valid_artifacts = ctx.extras.get("emitted_artifact_ids") or ()
+        valid_charts = ctx.emitted_chart_ids
+        valid_artifacts = ctx.emitted_artifact_ids
         cleaned = draft_text
         if self._surface_guard is not None:
             cleaned = self._surface_guard.clean(cleaned, mode=mode.name)
@@ -1030,22 +1030,22 @@ class DeclarativePackRouterHook:
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
         """基于声明式问题字典执行 System 1 打分排序；异常或未就绪时 100% Fail-Open 开放全量 Pack。"""
-        preset = ctx.metadata.get("active_packs")
+        preset = ctx.active_packs
         if preset:
             active_packs = self._ordered_unique_packs(list(preset))
-            ctx.metadata["active_packs"] = active_packs
+            ctx.active_packs = active_packs
             return RouteContinue(candidate_hints={"initial_packs": active_packs})
 
         if turn.hitl_resolution is not None:
             resolved = self._hitl_pack_resolver(turn.hitl_resolution, ctx) if self._hitl_pack_resolver else None
             active_packs = self._ordered_unique_packs(list(resolved) if resolved else self._all_packs)
-            ctx.metadata["active_packs"] = active_packs
+            ctx.active_packs = active_packs
             return RouteContinue(candidate_hints={"initial_packs": active_packs})
 
-        latest_text = str(ctx.metadata.get("latest_user_text") or turn.message or "").strip()
+        latest_text = str(ctx.latest_user_text or turn.message or "").strip()
         if not latest_text or not self._pack_questions:
             active_packs = list(self._all_packs)
-            ctx.metadata["active_packs"] = active_packs
+            ctx.active_packs = active_packs
             return RouteContinue(candidate_hints={"initial_packs": active_packs})
 
         state: Mapping[str, Any] = (
@@ -1079,9 +1079,9 @@ class DeclarativePackRouterHook:
             fallback_used = True
             active_packs = list(self._all_packs)
 
-        ctx.metadata["active_packs"] = active_packs
-        ctx.metadata["pack_router_scores"] = scores
-        ctx.metadata["pack_router_fallback"] = fallback_used
+        ctx.active_packs = active_packs
+        ctx.pack_router_scores = scores
+        ctx.pack_router_fallback = fallback_used
         if self._on_routed is not None:
             self._on_routed(ctx, active_packs, scores, fallback_used)
         return RouteContinue(candidate_hints={"initial_packs": active_packs})

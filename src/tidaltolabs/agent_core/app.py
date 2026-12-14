@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -19,15 +21,16 @@ from tidaltolabs.agent_core.disclosure import (
     create_expand_tools_spec,
     create_search_tools_spec,
 )
-from tidaltolabs.agent_core.engine import (
-    AgentLoopEngine,
+from tidaltolabs.agent_core.errors import CoreError
+from tidaltolabs.agent_core.hooks import DecisionPipeline
+from tidaltolabs.agent_core.kernel import (
     BeforeStepCallback,
     LoopConfig,
     OnStepPersistedCallback,
+    ReconcileLoopKernel,
+    StateReconciler,
+    TransitionListener,
 )
-from tidaltolabs.agent_core.errors import CoreError
-from tidaltolabs.agent_core.hooks import DecisionPipeline
-from tidaltolabs.agent_core.kernel import ReconcileLoopKernel, StateReconciler, TransitionListener
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentSpec
 from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph
@@ -71,8 +74,67 @@ class Capability(Protocol):
     def install(self, app: AgentRuntimeApp) -> None: ...
 
 
+class DispatchPayloadStore(Protocol):
+    """异步任务敏感载荷服务端暂存接口（支持进程内 TTL 存储或分布式 Redis 存储，绝不经 SSE 外泄）。"""
+
+    async def stash(
+        self,
+        task_uid: str,
+        payload: dict[str, Any],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> None: ...
+
+    async def pop(self, task_uid: str) -> dict[str, Any] | None: ...
+
+
+class InMemoryDispatchPayloadStore:
+    """进程内带 TTL 与容量上限的异步任务敏感载荷暂存器（asyncio.Lock 并发安全）。"""
+
+    def __init__(self, *, max_entries: int = 512, default_ttl_seconds: int = 300) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._default_ttl_seconds = max(1, int(default_ttl_seconds))
+        self._lock = asyncio.Lock()
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def _purge_expired_locked(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._entries.items() if exp <= now]
+        for k in expired:
+            self._entries.pop(k, None)
+
+    async def stash(
+        self,
+        task_uid: str,
+        payload: dict[str, Any],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> None:
+        if not task_uid:
+            return
+        ttl = max(1, int(ttl_seconds if ttl_seconds is not None else self._default_ttl_seconds))
+        expires_at = time.monotonic() + ttl
+        async with self._lock:
+            now = time.monotonic()
+            self._purge_expired_locked(now)
+            self._entries[task_uid] = (expires_at, dict(payload))
+            self._entries.move_to_end(task_uid)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    async def pop(self, task_uid: str) -> dict[str, Any] | None:
+        if not task_uid:
+            return None
+        async with self._lock:
+            now = time.monotonic()
+            self._purge_expired_locked(now)
+            item = self._entries.pop(task_uid, None)
+            if item is None:
+                return None
+            return item[1]
+
+
 class AgentRuntimeApp:
-    """控制平面统一装配入口，连接扩展点、决策点与执行引擎。"""
+    """控制平面统一装配入口，连接扩展点、决策点与水平触发内核。"""
 
     def __init__(
         self,
@@ -80,6 +142,7 @@ class AgentRuntimeApp:
         llm: LlmRouter,
         compaction_config: CompactionConfig | None = None,
         loop_config: LoopConfig | None = None,
+        dispatch_payload_store: DispatchPayloadStore | None = None,
     ) -> None:
         self.llm = llm
         self.registry = ToolRegistry()
@@ -90,13 +153,6 @@ class AgentRuntimeApp:
             pipeline=self.pipeline,
             compaction=self.compaction,
             config=loop_config,
-        )
-        self.engine = AgentLoopEngine(
-            registry=self.registry,
-            pipeline=self.pipeline,
-            compaction=self.compaction,
-            config=loop_config,
-            kernel=self.kernel,
         )
         self.subagent_runner = SubagentRunner(
             registry=self.registry,
@@ -112,22 +168,9 @@ class AgentRuntimeApp:
         self._adapters: list[ToolAdapter] = []
         self._executors: dict[str, AsyncExecutionHandler] = {}
         self._capabilities: dict[str, Capability] = {}
-        self._pending_dispatch_payloads: OrderedDict[str, dict[str, Any]] = OrderedDict()
-
-    def stash_dispatch_payload(self, task_uid: str, payload: dict[str, Any]) -> None:
-        """在服务端进程内临时保存异步任务的完整执行载荷（含受保护内部字段），避免经 SSE/账本外泄。"""
-        if not task_uid:
-            return
-        self._pending_dispatch_payloads[task_uid] = dict(payload)
-        self._pending_dispatch_payloads.move_to_end(task_uid)
-        while len(self._pending_dispatch_payloads) > 512:
-            self._pending_dispatch_payloads.popitem(last=False)
-
-    def pop_dispatch_payload(self, task_uid: str) -> dict[str, Any] | None:
-        """一次性消费并返回已暂存的异步任务完整执行载荷。"""
-        if not task_uid:
-            return None
-        return self._pending_dispatch_payloads.pop(task_uid, None)
+        self.dispatch_payload_store: DispatchPayloadStore = (
+            dispatch_payload_store or InMemoryDispatchPayloadStore()
+        )
 
     def register_mode(self, mode: ModeSpec) -> None:
         """注册或更新模式规格。"""
@@ -277,6 +320,12 @@ class AgentRuntimeApp:
             title = str(args.get("title") or "专项子任务")
             goal = str(args.get("goal") or "")
             mode_spec = app_ref.get_mode(ctx.mode)
+            if not mode_spec.allow_subagent:
+                return ToolResult(
+                    ok=False,
+                    error_code="SUBAGENT_FORBIDDEN",
+                    error_message=f"当前模式 {mode_spec.name!r} 禁止委派子代理",
+                )
             spec = SubagentSpec(
                 title=title,
                 goal=goal,
@@ -291,7 +340,7 @@ class AgentRuntimeApp:
                 ctx,
                 parent_step_id=ctx.current_step_id,
                 event_callback=ctx.emit_event,
-                is_cancelled=ctx.extras.get("_is_cancelled"),
+                is_cancelled=ctx.is_cancelled,
             )
             return ToolResult(
                 ok=res.ok,
@@ -317,11 +366,10 @@ class AgentRuntimeApp:
         conversation_uid: str = "",
         run_id: str = "",
         turn: TurnInput | None = None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> AgentContext:
-        """构造单轮运行时 AgentContext。"""
+        """构造单轮运行时强类型 AgentContext。"""
         metadata = dict(turn.metadata) if turn else {}
-        if turn is not None and turn.message and "latest_user_text" not in metadata:
-            metadata["latest_user_text"] = turn.message
         return AgentContext(
             user_id=user_id,
             username=username,
@@ -332,7 +380,10 @@ class AgentRuntimeApp:
             llm=self.llm,
             hitl_resolution=turn.hitl_resolution if turn else None,
             metadata=metadata,
-            extras={"_stash_dispatch_payload": self.stash_dispatch_payload},
+            latest_user_text=turn.message if turn else "",
+            active_mode=self._modes.get(mode),
+            dispatch_payload_store=self.dispatch_payload_store,
+            is_cancelled_fn=is_cancelled,
         )
 
     async def run_turn(
@@ -358,8 +409,9 @@ class AgentRuntimeApp:
             conversation_uid=conversation_uid,
             run_id=run_id,
             turn=turn,
+            is_cancelled=is_cancelled,
         )
-        async for frame in self.engine.stream_turn(
+        async for frame in self.kernel.stream_turn(
             turn,
             mode,
             ctx,

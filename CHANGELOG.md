@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## [1.0.0-beta.6] - Unreleased
+
+### 破坏性清理与 RC API 冻结准备
+- **强类型 `AgentContext` 收口 17 项魔法键（`C34`/`C35`）**：
+  - `AgentContext` 新增 `turn_id`、`latest_user_text`、`active_mode`、`active_packs`、`extra_tool_names`、`executed_tool_steps`、`emitted_chart_ids`、`emitted_artifact_ids`、`seen_tool_result_hashes`、`hitl_approval_consumed`、`pack_router_scores`、`pack_router_fallback`、`dispatch_payload_store`、`is_cancelled_fn` 与统一 `await ctx.is_cancelled()`；
+  - `TurnSpec` 新增 `micro_compact_trigger_tokens`、`overflow_hard_limit_tokens`、`annotate_tool_graph`；`TurnState` 彻底取消 `sync_packs_and_extra_metadata()` 双轨合并及旧 `metadata`/`extras` 魔法键读取；
+  - `ContextBudgetReconciler` 改调 `LlmRouter.resolve_context_window()`（消除 `_slot_overrides` 穿透）并遵守 `ModeSpec.context_window_budget`；`SubagentRunner` 改调 `llm.list_slots()` 并在 `delegate_subtask`/`SubagentRunner.run` 强制校验 `mode.allow_subagent`。
+- **水平触发调谐升级与瞬态尾注（`C36`/`C37`/`C38`）**：
+  - `StateReconciler` 显式声明 `name`、`order`、`failure_policy` 并导出 `RECONCILER_ORDER_*` 标准槽位常量；支持 `ReconcileResult.requeue=True` 二趟收敛（受 `LoopConfig.max_reconcile_passes=2` 约束）；
+  - 新增 `TurnState.ephemeral_tail_messages` 投影尾注通道，`BudgetNudgeReconciler` 用完即消、零历史残留；
+  - 新增 `DispatchPayloadStore` 协议与线程/协程安全 `InMemoryDispatchPayloadStore`（TTL + LRU 上限）。
+- **Decision 1A 与 Public API 彻底清洗（`C40`）**：
+  - 彻底删除 `engine.py` 与 `AgentLoopEngine`、`ReconcileLoopKernel._make_frame`、`AuditHook`/`ToolRegistry.set_audit_hook`、`compaction.py` 0.x `dict` 兼容分支、`validation.pick_repaired_tool_call`、`__malformed_arguments__`、全部 `_` 私有导出与 `TurnState.compaction_helped_last`；
+  - `ToolRegistry.add_audit_listener` 支持具名 `key` 幂等覆盖；修复 `ToolBatchExecutor` 短路审计经 `TextSanitizer` 脱敏并消除 `# type: ignore`；统一 `telemetry` 键名为 `camelCase`；`ModeSpec` 补齐 `description`。
+
 ## [1.0.0-beta.5] - 2026-12-14
 
 ### 新增与加固

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import importlib.metadata
 import inspect
 import json
 import string
@@ -22,7 +23,13 @@ from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel, ToolRiskPolic
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 
 ToolHandler = Callable[[dict[str, Any], AgentContext], Awaitable[ToolResult]]
-AuditHook = Callable[[str, dict[str, Any], AgentContext, ToolResult, int], Awaitable[None]]
+
+
+def _resolve_package_version() -> str:
+    try:
+        return importlib.metadata.version("tidaltolabs-agent-core")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0"
 
 
 @dataclass(frozen=True)
@@ -313,7 +320,7 @@ class McpToolAdapter:
                 "params": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "tidaltolabs-agent-core", "version": "1.0.0b5"},
+                    "clientInfo": {"name": "tidaltolabs-agent-core", "version": _resolve_package_version()},
                 },
             }
             resp, data_obj = await self._post_jsonrpc(init_payload, ctx, scope_key)
@@ -556,23 +563,43 @@ class ToolRegistry:
 
     def __init__(self, *, sanitizer: TextSanitizer | None = None) -> None:
         self._tools: dict[str, ToolSpec] = {}
-        self._audit_hook: AuditHook | None = None
-        self._audit_listeners: list[ToolAuditListener] = []
+        self._audit_listeners: list[tuple[str | None, ToolAuditListener]] = []
         self._sanitizer = sanitizer or TextSanitizer()
 
-    def set_audit_hook(self, hook: AuditHook) -> None:
-        """设置每次工具调度的异步审计回调（保留 5 参旧签名向后兼容）。"""
-        self._audit_hook = hook
+    @property
+    def sanitizer(self) -> TextSanitizer:
+        """只读返回注册表关联的文本与载荷脱敏器。"""
+        return self._sanitizer
 
-    def add_audit_listener(self, listener: ToolAuditListener) -> None:
-        """注册结构化 `ToolAuditEvent` 异步审计监听器（幂等去重）。"""
-        if listener not in self._audit_listeners:
-            self._audit_listeners.append(listener)
+    def add_audit_listener(
+        self,
+        listener: ToolAuditListener,
+        *,
+        key: str | None = None,
+    ) -> None:
+        """注册结构化 `ToolAuditEvent` 异步审计监听器；传入 `key` 时支持幂等覆写。"""
+        if key is not None:
+            for idx, (existing_key, _) in enumerate(self._audit_listeners):
+                if existing_key == key:
+                    self._audit_listeners[idx] = (key, listener)
+                    return
+            self._audit_listeners.append((key, listener))
+            return
+        if all(existing_listener is not listener for _, existing_listener in self._audit_listeners):
+            self._audit_listeners.append((None, listener))
 
-    def remove_audit_listener(self, listener: ToolAuditListener) -> None:
-        """移除已注册的结构化审计监听器。"""
-        if listener in self._audit_listeners:
-            self._audit_listeners.remove(listener)
+    def remove_audit_listener(
+        self,
+        listener: ToolAuditListener | None = None,
+        *,
+        key: str | None = None,
+    ) -> None:
+        """按监听器引用或具名 `key` 移除已注册的结构化审计监听器。"""
+        if key is not None:
+            self._audit_listeners = [(k, fn) for k, fn in self._audit_listeners if k != key]
+            return
+        if listener is not None:
+            self._audit_listeners = [(k, fn) for k, fn in self._audit_listeners if fn is not listener]
 
     def register(self, spec: ToolSpec, *, risk_policy: ToolRiskPolicy | None = None) -> None:
         """注册工具并执行可选风险策略静态校验。"""
@@ -715,7 +742,6 @@ class ToolRegistry:
                 spec=spec,
                 status_override="blocked",
                 reject_reason="TOOL_NOT_FOUND",
-                emit_legacy_hook=False,
             )
             return res
 
@@ -782,7 +808,7 @@ class ToolRegistry:
 
     async def emit_audit_event(self, event: ToolAuditEvent, ctx: AgentContext) -> None:
         """向全部结构化审计监听器广播标准 `ToolAuditEvent`。"""
-        for listener in list(self._audit_listeners):
+        for _, listener in list(self._audit_listeners):
             await listener(event, ctx)
 
     async def _emit_audit(
@@ -796,11 +822,8 @@ class ToolRegistry:
         spec: ToolSpec | None = None,
         status_override: Literal["ok", "warn", "error", "cached", "blocked"] | None = None,
         reject_reason: str | None = None,
-        emit_legacy_hook: bool = True,
     ) -> None:
         latency_ms = int((time.monotonic() - started) * 1000)
-        if emit_legacy_hook and self._audit_hook is not None:
-            await self._audit_hook(name, args, ctx, res, latency_ms)
         if not self._audit_listeners:
             return
         clean_args = self._sanitizer.sanitize_payload(args or {}, max_depth=4, max_items=40, max_str_len=500)

@@ -5,6 +5,8 @@ from tidaltolabs.agent_core.app import (
     ArtifactResult,
     AsyncExecutionHandler,
     Capability,
+    DispatchPayloadStore,
+    InMemoryDispatchPayloadStore,
 )
 from tidaltolabs.agent_core.compaction import (
     DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER,
@@ -45,21 +47,6 @@ from tidaltolabs.agent_core.egress_guards import (
     is_english_dominant,
     language_ratio,
     looks_unfinished,
-)
-from tidaltolabs.agent_core.engine import (
-    AgentLoopEngine,
-    BeforeStepCallback,
-    BudgetNudgeBuilder,
-    LoopConfig,
-    MicroCompactedCallback,
-    OnStepPersistedCallback,
-    RunStartedExtraBuilder,
-    StepLlmDirective,
-    StepOptionsContext,
-    StepOptionsResolver,
-    StepPresentation,
-    StepPresentationResolver,
-    ThinkingDowngradePolicy,
 )
 from tidaltolabs.agent_core.errors import (
     CoreError,
@@ -107,19 +94,40 @@ from tidaltolabs.agent_core.hooks import (
     contains_word_boundary_hint,
 )
 from tidaltolabs.agent_core.kernel import (
+    RECONCILER_ORDER_BUDGET_NUDGE,
+    RECONCILER_ORDER_CONTEXT_BUDGET,
+    RECONCILER_ORDER_CUSTOM_DEFAULT,
+    RECONCILER_ORDER_EXTERNAL_MESSAGES,
+    RECONCILER_ORDER_PROTOCOL_PAIRING,
+    RECONCILER_ORDER_THINKING_POLICY,
+    RECONCILER_ORDER_TOOL_VISIBILITY,
+    BeforeStepCallback,
+    BudgetNudgeBuilder,
     BudgetNudgeReconciler,
     ContextBudgetReconciler,
     ExternalMessageReconciler,
+    LoopConfig,
+    MicroCompactedCallback,
+    OnStepPersistedCallback,
     PhaseHandler,
     ProtocolPairingReconciler,
     ReconcileLoopKernel,
     ReconcileResult,
+    RunStartedExtraBuilder,
     StateReconciler,
+    StepLlmDirective,
+    StepOptionsContext,
+    StepOptionsResolver,
+    StepPresentation,
+    StepPresentationResolver,
+    ThinkingDowngradePolicy,
     ThinkingPolicyReconciler,
     ToolVisibilityReconciler,
     TransitionListener,
     TurnSpec,
     TurnState,
+    compose_tool_observation,
+    normalize_tool_args,
 )
 from tidaltolabs.agent_core.memory import (
     CircuitBreakerDecision,
@@ -188,14 +196,20 @@ from tidaltolabs.agent_core.tools import (
 )
 from tidaltolabs.agent_core.validation import (
     SchemaValidateAndRepairHook,
-    pick_repaired_tool_call,
     validate_tool_arguments,
 )
 
-__version__ = "1.0.0b5"
+__version__ = "1.0.0b6"
 
 __all__ = [
     "__version__",
+    "RECONCILER_ORDER_BUDGET_NUDGE",
+    "RECONCILER_ORDER_CONTEXT_BUDGET",
+    "RECONCILER_ORDER_CUSTOM_DEFAULT",
+    "RECONCILER_ORDER_EXTERNAL_MESSAGES",
+    "RECONCILER_ORDER_PROTOCOL_PAIRING",
+    "RECONCILER_ORDER_THINKING_POLICY",
+    "RECONCILER_ORDER_TOOL_VISIBILITY",
     "BudgetNudgeReconciler",
     "DEFAULT_BUSINESS_FALLBACK_PROFILE",
     "DEFAULT_LANGUAGE_FALLBACK_REPLY",
@@ -212,8 +226,9 @@ __all__ = [
     "AfterToolHook",
     "AfterToolOutcome",
     "AgentContext",
-    "AgentLoopEngine",
     "AgentRuntimeApp",
+    "DispatchPayloadStore",
+    "InMemoryDispatchPayloadStore",
     "AllowAllAccessPolicy",
     "ArtifactResult",
     "AsyncExecutionHandler",
@@ -335,6 +350,7 @@ __all__ = [
     "apply_active_window_pruning",
     "build_tool_graph",
     "compaction_helped",
+    "compose_tool_observation",
     "contains_word_boundary_hint",
     "create_expand_tools_spec",
     "create_search_tools_spec",
@@ -349,7 +365,7 @@ __all__ = [
     "local_tool",
     "looks_unfinished",
     "micro_compact_messages",
-    "pick_repaired_tool_call",
+    "normalize_tool_args",
     "rank_tools",
     "sanitize_untrusted_line",
     "strip_tag_characters",

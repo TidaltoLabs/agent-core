@@ -23,6 +23,7 @@ from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     CompactionConfig,
     ExitAccept,
+    FailurePolicy,
     HttpApiEndpoint,
     HttpApiToolAdapter,
     LoopConfig,
@@ -72,8 +73,8 @@ def test_turn_state_transition_matrix_enforcement() -> None:
     """校验 TurnState 强类型收编字段及 ALLOWED_TRANSITIONS 非法跃迁/终态出边阻断。"""
     _, router = _router(lambda _r: httpx.Response(500))
     mode = ModeSpec(name="default", system_prompt="sys")
-    turn = TurnInput(message="hello", metadata={"active_packs": ["core"], "_context_window": 4096})
-    spec = TurnSpec(turn_input=turn, mode=mode)
+    turn = TurnInput(message="hello")
+    spec = TurnSpec(turn_input=turn, mode=mode, context_window=4096)
     ctx = AgentContext(
         user_id="u1",
         username="u1",
@@ -82,11 +83,12 @@ def test_turn_state_transition_matrix_enforcement() -> None:
         conversation_uid="c",
         run_id="r",
         llm=router,
+        active_packs=["core"],
     )
     st = TurnState(spec=spec, mode=mode, ctx=ctx)
 
     assert st.latest_user_text == "hello"
-    assert ctx.metadata["latest_user_text"] == "hello"
+    assert ctx.latest_user_text == "hello"
     assert st.active_packs == ["core"]
     assert st.context_window_override == 4096
 
@@ -204,8 +206,9 @@ async def test_12_phase_lt_sequence_budget_nudge_tier2_and_fail_closed_error_iso
 
     # fail_closed Reconciler 抛错 + 前序 TurnErrorHook 自身崩溃隔离，仍发射 failed 态与脱敏 error 帧
     class _BrokenReconciler:
+        name = "broken"
         order = 25
-        failure_policy = "fail_closed"
+        failure_policy: FailurePolicy = "fail_closed"
 
         async def reconcile(self, _st: TurnState) -> ReconcileResult | None:
             raise RuntimeError("reconciler_fatal")
@@ -358,8 +361,8 @@ async def test_m02_disclosure_rbac_no_shrink_and_concurrent_hitl_pairing() -> No
 
     disc_hook = ProgressiveDisclosureHook()
     await disc_hook.after_tool(ToolCallRequest("s1", "search_tools"), ctx_search_res, search_spec, mode, ctx_viewer)
-    assert "active_packs" not in ctx_viewer.metadata
-    assert "read_a" in ctx_viewer.metadata.get("extra_tool_names", [])
+    assert ctx_viewer.active_packs is None
+    assert "read_a" in ctx_viewer.extra_tool_names
 
     # 第 2 个并发工具 read_b 返回 ToolPauseHitl，应先关闭 read_a 的 step_end 并补全两者 tool_results
     class _PauseSecondHook:
@@ -490,7 +493,7 @@ async def test_m02_subagent_cancel_error_stream_synth_mcp_http_and_guards() -> N
     async def always_cancel() -> bool:
         return True
 
-    ctx_sub.extras["_is_cancelled"] = always_cancel
+    ctx_sub.is_cancelled_fn = always_cancel
     cancel_res = await dtool.handler({"subagent_type": "general", "goal": "cancel test"}, ctx_sub)
     assert cancel_res.ok is False and "中止" in cancel_res.text
 
@@ -917,7 +920,7 @@ async def test_m02_review_fixes_streaming_hitl_isolation_and_guards() -> None:
         ModeSpec(name="default", system_prompt="sys"),
         ctx_parent,
     )
-    assert "_seen_tool_result_hashes" in ctx_parent.metadata
+    assert len(ctx_parent.seen_tool_result_hashes) == 1
     sub_runner_sd = SubagentRunner(registry=app_sd.registry, pipeline=app_sd.pipeline)
     sub_res_sd = await sub_runner_sd.run(
         SubagentSpec(title="验证不折叠", goal="读取完整返回值"),
@@ -926,7 +929,7 @@ async def test_m02_review_fixes_streaming_hitl_isolation_and_guards() -> None:
     )
     assert sub_res_sd.ok and seen_sub_obs and big_payload in seen_sub_obs[0]
 
-    # 4c) sync_packs_and_extra_metadata 双方变更合并 + Tier 1 低收益不阻断 Tier 2 摘要
+    # 4c) 强类型 TurnState.extra_tool_names 直接以 AgentContext 为唯一真源（无双向同步分裂）
     ctx_sync = AgentContext(
         user_id=1,
         username="u",
@@ -935,7 +938,7 @@ async def test_m02_review_fixes_streaming_hitl_isolation_and_guards() -> None:
         conversation_uid="c_sync",
         run_id="r_sync",
         llm=r_sd,
-        metadata={"extra_tool_names": ["base_t"]},
+        extra_tool_names=["base_t"],
     )
     st_sync = TurnState(
         spec=TurnSpec(turn_input=TurnInput(message="x"), mode=ModeSpec(name="default", system_prompt="sys")),
@@ -943,10 +946,8 @@ async def test_m02_review_fixes_streaming_hitl_isolation_and_guards() -> None:
         ctx=ctx_sync,
     )
     st_sync.extra_tool_names.append("rec_t")
-    ctx_sync.metadata["extra_tool_names"] = ["base_t", "hook_t"]
-    st_sync.sync_packs_and_extra_metadata()
-    assert set(st_sync.extra_tool_names) == {"base_t", "rec_t", "hook_t"}
-    assert set(ctx_sync.metadata["extra_tool_names"]) == {"base_t", "rec_t", "hook_t"}
+    assert st_sync.extra_tool_names is ctx_sync.extra_tool_names
+    assert set(ctx_sync.extra_tool_names) == {"base_t", "rec_t"}
 
     # Tier 1 折叠极小工具输出未达 5% 降幅（tier1_compaction_helped_last=False），仍触发 Tier 2 摘要
     from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
@@ -1181,7 +1182,7 @@ async def test_v1_beta2_lt_compaction_events_artifact_guard_route_hitl_and_batch
     cmp_frames = [
         f
         async for f in app_cmp.run_turn(
-            TurnInput(message="总结以上历史", history=long_history, metadata={"_context_window": 600}),
+            TurnInput(message="总结以上历史", history=long_history),
         )
     ]
     compacted_frames = [f for f in cmp_frames if f.event == "context_compacted"]
@@ -1228,7 +1229,7 @@ async def test_v1_beta2_lt_compaction_events_artifact_guard_route_hitl_and_batch
 
     # 2. OutputSanitizerExitGateHook 清除悬空 [[artifact:...]] 并保留已签发 custom_artifact
     ctx_art = app_cmp.create_context(user_id="u1", username="u1")
-    ctx_art.extras["emitted_artifact_ids"] = {"art_real", "canvas:art_real"}
+    ctx_art.emitted_artifact_ids = {"art_real", "canvas:art_real"}
     exit_hook = OutputSanitizerExitGateHook()
     ev = await exit_hook.check_exit(
         "保留 [[artifact:canvas:art_real]] 清理 [[artifact:canvas:art_fake]] 完毕",

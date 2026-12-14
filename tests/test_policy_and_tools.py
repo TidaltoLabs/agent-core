@@ -149,13 +149,15 @@ async def test_local_mcp_and_http_adapters_and_registry() -> None:
     )
     rest_tools = await http_adapter.discover_tools()
 
+    from tidaltolabs.agent_core import ToolAuditEvent
+
     reg = ToolRegistry()
     audits: list[str] = []
 
-    async def on_audit(name: str, args: dict[str, object], ctx: AgentContext, res: ToolResult, ms: int) -> None:
-        audits.append(f"{name}:{res.ok}")
+    async def on_audit(ev: ToolAuditEvent, _ctx: AgentContext) -> None:
+        audits.append(f"{ev.tool_name}:{ev.ok}")
 
-    reg.set_audit_hook(on_audit)
+    reg.add_audit_listener(on_audit, key="test_audit")
     for t in (await local.discover_tools()) + mcp_tools + rest_tools:
         reg.register(t, risk_policy=StandardRiskPolicy())
 

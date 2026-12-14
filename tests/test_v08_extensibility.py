@@ -29,7 +29,6 @@ from tidaltolabs.agent_protocol import (
 from tidaltolabs.agent_core import (
     AfterToolOutcome,
     AgentContext,
-    AgentLoopEngine,
     AgentRuntimeApp,
     AllowAllAccessPolicy,
     CompactionConfig,
@@ -40,6 +39,7 @@ from tidaltolabs.agent_core import (
     GuardVerdict,
     LoopConfig,
     ModeSpec,
+    ReconcileLoopKernel,
     RouteContinue,
     RouteDirectAnswer,
     RouteVerdict,
@@ -360,7 +360,7 @@ async def test_step_resolvers_micro_compact_callback_stream_synthesis_and_bugfix
         stream_synthesis=True,
     )
     app = AgentRuntimeApp(llm=router, compaction_config=comp_cfg, loop_config=cfg)
-    app.engine = AgentLoopEngine(registry=app.registry, pipeline=app.pipeline, compaction=compaction, config=cfg)
+    app.kernel = ReconcileLoopKernel(registry=app.registry, pipeline=app.pipeline, compaction=compaction, config=cfg)
     app.register_mode(ModeSpec(name="m", system_prompt="sys", default_max_steps=4))
 
     @local_tool(

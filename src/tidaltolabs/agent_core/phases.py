@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,10 +24,12 @@ from tidaltolabs.agent_protocol import (
 from tidaltolabs.agent_core.compaction import estimate_messages_tokens
 from tidaltolabs.agent_core.context import HitlResolution
 from tidaltolabs.agent_core.hooks import (
+    ExitAccept,
     ExitForceContinue,
     GuardAllow,
     GuardRefuse,
     GuardSuggestMode,
+    RouteContinue,
     RouteDirectAnswer,
     RouteDispatchAsync,
     RouteHitlPause,
@@ -76,17 +79,18 @@ class TurnRunContext:
         self.seq += 1
         frame = build_sse_frame(self.seq, event_name, payload)
         if isinstance(frame.payload, ChartArtifactPayload) and frame.payload.chart_id:
-            self.state.ctx.extras.setdefault("emitted_chart_ids", set()).add(frame.payload.chart_id)
+            self.state.ctx.emitted_chart_ids.add(frame.payload.chart_id)
         elif isinstance(frame.payload, CustomArtifactPayload) and frame.payload.artifact_id:
-            art_set = self.state.ctx.extras.setdefault("emitted_artifact_ids", set())
-            art_set.add(frame.payload.artifact_id)
+            self.state.ctx.emitted_artifact_ids.add(frame.payload.artifact_id)
             if frame.payload.artifact_type:
-                art_set.add(f"{frame.payload.artifact_type}:{frame.payload.artifact_id}")
+                self.state.ctx.emitted_artifact_ids.add(f"{frame.payload.artifact_type}:{frame.payload.artifact_id}")
         return frame
 
     async def is_cancelled(self) -> bool:
         """检查当前轮次是否已被外部取消。"""
-        return bool(self.is_cancelled_fn is not None and await self.is_cancelled_fn())
+        if self.is_cancelled_fn is not None:
+            return bool(await self.is_cancelled_fn())
+        return await self.state.ctx.is_cancelled()
 
     async def persist(self, msgs: Sequence[LlmMessage], kind: str) -> None:
         """触发宿主步级消息持久化回调。"""
@@ -402,19 +406,15 @@ class RoutePhaseHandler:
                 return
 
             if isinstance(route_verdict, RouteDispatchAsync):
-                import uuid
-
                 task_uid = str(route_verdict.payload.get("taskUid") or f"tsk_{uuid.uuid4().hex[:10]}")
                 public_summary = (
                     dict(route_verdict.summary_payload)
                     if route_verdict.summary_payload is not None
                     else dict(route_verdict.payload)
                 )
-                # 将完整执行载荷（可含受保护内部字段）暂存于服务端内部通道，绝不通过 SSE 明文外泄
-                ctx.extras.setdefault("_async_dispatch_payloads", {})[task_uid] = dict(route_verdict.payload)
-                stash_fn = ctx.extras.get("_stash_dispatch_payload")
-                if callable(stash_fn):
-                    stash_fn(task_uid, dict(route_verdict.payload))
+                # 将完整执行载荷（可含受保护内部字段）暂存于标准化 DispatchPayloadStore，绝不经 SSE 明文外泄
+                if ctx.dispatch_payload_store is not None:
+                    await ctx.dispatch_payload_store.stash(task_uid, dict(route_verdict.payload))
 
                 yield run.next_frame(
                     "async_task_created",
@@ -439,14 +439,13 @@ class RoutePhaseHandler:
                     yield f
                 return
 
-            if hasattr(route_verdict, "candidate_hints") and route_verdict.candidate_hints:
-                state.route_hints = dict(route_verdict.candidate_hints)
-                if "initial_packs" in state.route_hints and state.active_packs is None:
-                    packs_list = list(state.route_hints["initial_packs"])
-                    state.active_packs = packs_list
-                    ctx.metadata["active_packs"] = packs_list
-            if hasattr(route_verdict, "user_directives"):
-                run.user_directives = list(route_verdict.user_directives)
+            if isinstance(route_verdict, RouteContinue):
+                if route_verdict.candidate_hints:
+                    state.route_hints = dict(route_verdict.candidate_hints)
+                    if "initial_packs" in state.route_hints and state.active_packs is None:
+                        state.active_packs = list(state.route_hints["initial_packs"])
+                if route_verdict.user_directives:
+                    run.user_directives = list(route_verdict.user_directives)
 
         system_prefix = (
             spec.system_prompt_override
@@ -513,14 +512,11 @@ class ReconcilePhaseHandler:
 
         state.step += 1
         step = state.step
-        # 步前从 ctx.metadata 同步；若 before_step 回调改写了 metadata 立即再同步一次
-        state.sync_packs_and_extra_metadata()
 
         if run.before_step_fn is not None:
             injected = list(await run.before_step_fn(step, state.ctx))
             if injected:
                 state.pending_external_messages.extend(injected)
-            state.sync_packs_and_extra_metadata()
 
         # 预解析当前步实际槽位供 ContextBudgetReconciler 准确评估模型窗口上限，并缓存解析结果避免无变化时二次重复调用
         pre_est = estimate_messages_tokens(state.messages)
@@ -534,7 +530,6 @@ class ReconcilePhaseHandler:
         run.cached_step_llm = (step, pre_est, pre_think, c_llm, opts_llm, resolved_slot)
 
         reconcile_results = await run.kernel._reconcile_all(state)
-        state.sync_packs_and_extra_metadata()
         for res in reconcile_results:
             for ev_type, ev_payload in res.events:
                 yield run.next_frame(ev_type, ev_payload)
@@ -576,10 +571,15 @@ class CallLlmPhaseHandler:
             )
         state.active_llm_slot = eff_slot
         effective_tools = [] if state.disable_tools_for_step else state.cached_openai_tools
+        llm_messages = (
+            [*state.messages, *state.ephemeral_tail_messages]
+            if state.ephemeral_tail_messages
+            else state.messages
+        )
 
         if spec.stream_llm:
             async for chunk in chat_client.stream(
-                state.messages,
+                llm_messages,
                 tools=effective_tools,
                 options=step_options,
             ):
@@ -604,7 +604,7 @@ class CallLlmPhaseHandler:
                         step_usage = chunk.usage
         else:
             comp_resp = await chat_client.complete(
-                state.messages,
+                llm_messages,
                 tools=effective_tools,
                 options=step_options,
             )
@@ -665,7 +665,7 @@ class ActToolsPhaseHandler:
         step_think = state.draft_thinking
 
         state.executed_tool_steps += len(step_tool_calls)
-        ctx.extras["_executed_tool_steps"] = state.executed_tool_steps
+        ctx.executed_tool_steps = state.executed_tool_steps
 
         if run.kernel._cfg.reset_monologue_before_tool_calls and step_text:
             yield run.next_frame("content_reset", {"reason": "tool_call_monologue"})
@@ -828,7 +828,7 @@ class ExitGatePhaseHandler:
                 if f is not None:
                     yield f
                 return
-            final_answer_text = gate_verdict.final_text if hasattr(gate_verdict, "final_text") else step_text
+            final_answer_text = gate_verdict.final_text if isinstance(gate_verdict, ExitAccept) else step_text
         else:
             final_answer_text = step_text
 
@@ -887,7 +887,7 @@ class SynthesisPhaseHandler:
         notes = ctx.working_memory.render_pinned_notes()
         tripped = list(ctx.working_memory.tripped_scopes.keys())
         failure_reasons = [f"{k}：{v}" for k, v in ctx.working_memory.tripped_scopes.items()]
-        chart_ids = list(ctx.extras.get("emitted_chart_ids") or ())
+        chart_ids = list(ctx.emitted_chart_ids)
         stop_reason = (
             state.terminal_reason
             if state.terminal_reason in ("max_steps", "circuit_breaker")
@@ -1000,7 +1000,7 @@ class SynthesisPhaseHandler:
                 ):
                     yield ev_frame
                 gate_out = synth_gate_box[0]
-                cand_text = gate_out.final_text if hasattr(gate_out, "final_text") else synth_raw
+                cand_text = gate_out.final_text if isinstance(gate_out, ExitAccept) else synth_raw
             else:
                 cand_text = synth_raw
             final_text = surface_guard.clean(cand_text, mode=mode.name)

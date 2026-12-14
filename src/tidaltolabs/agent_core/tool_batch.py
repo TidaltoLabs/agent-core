@@ -9,7 +9,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage, ToolCall
 from tidaltolabs.agent_protocol import HitlRequestPayload, SseEventFrame
@@ -36,9 +36,6 @@ def make_queue_sink(
         await queue.put((ev_name, ev_payload))
 
     return _sink
-
-
-_make_queue_sink = make_queue_sink
 
 
 def normalize_tool_args(raw_args: Any) -> dict[str, Any]:
@@ -128,8 +125,6 @@ class ToolBatchExecutor:
     ) -> bool:
         """判断是否需要刷新下一步可见工具集合。"""
         flag = bool(outcome.refresh_tools)
-        if ctx.metadata.pop("_refresh_tools", False):
-            flag = True
         if outcome.result_summary and outcome.result_summary.get("refresh_tools"):
             flag = True
         if exec_res is not None and isinstance(exec_res.summary, Mapping) and exec_res.summary.get("refresh_tools"):
@@ -204,23 +199,26 @@ class ToolBatchExecutor:
         step_id: str,
         t0: float,
         ctx: AgentContext,
-        status: str,
+        status: Literal["ok", "warn", "error", "cached", "blocked"],
         ok: bool,
         error_code: str | None = None,
         reject_reason: str | None = None,
     ) -> None:
         audit_ctx = replace(ctx, current_step_id=step_id)
+        clean_args = self._registry.sanitizer.sanitize_payload(
+            norm_args or {}, max_depth=4, max_items=40, max_str_len=500
+        )
         await self._registry.emit_audit_event(
             ToolAuditEvent(
                 tool_name=tc.name,
                 pack=spec.pack if spec is not None else "core",
                 risk_level=spec.risk_level.value if spec is not None else "read",
-                status=status,  # type: ignore[arg-type]
+                status=status,
                 ok=ok,
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 error_code=error_code,
                 reject_reason=reject_reason,
-                args_summary=dict(norm_args),
+                args_summary=clean_args if isinstance(clean_args, dict) else {},
                 step_id=step_id,
                 parent_step_id=ctx.parent_step_id,
                 subagent_id=ctx.subagent_id,
@@ -325,12 +323,11 @@ class ToolBatchExecutor:
             art_id = ev_payload.get("artifactId") or ev_payload.get("artifact_id")
             art_type = ev_payload.get("artifactType") or ev_payload.get("artifact_type")
             if ev_type == "chart" and chart_id:
-                ctx.extras.setdefault("emitted_chart_ids", set()).add(str(chart_id))
+                ctx.emitted_chart_ids.add(str(chart_id))
             elif ev_type == "custom_artifact" and art_id:
-                art_set = ctx.extras.setdefault("emitted_artifact_ids", set())
-                art_set.add(str(art_id))
+                ctx.emitted_artifact_ids.add(str(art_id))
                 if art_type:
-                    art_set.add(f"{art_type}:{art_id}")
+                    ctx.emitted_artifact_ids.add(f"{art_type}:{art_id}")
             emitted.append((ev_type, ev_payload))
 
         for retry_ev in after_outcome.step_retries:
@@ -604,6 +601,7 @@ class ToolBatchExecutor:
                         else None
                     )
                     iso_ctx = replace(ctx, current_step_id=ent["step_id"], event_sink=make_queue_sink(_q))
+                    ent["iso_ctx"] = iso_ctx
                     try:
                         async with self._parallel_sem:
                             async with (grp_sem if grp_sem is not None else contextlib.nullcontext()):
@@ -674,6 +672,17 @@ class ToolBatchExecutor:
                     continue
 
                 eff_args = bv.override_args if bv.override_args is not None else norm_args
+                iso_ctx = ent.get("iso_ctx")
+                if iso_ctx is not None:
+                    if iso_ctx.active_packs is not ctx.active_packs and iso_ctx.active_packs is not None:
+                        if ctx.active_packs is None:
+                            ctx.active_packs = list(iso_ctx.active_packs)
+                        else:
+                            ctx.active_packs = list(dict.fromkeys([*ctx.active_packs, *iso_ctx.active_packs]))
+                    if iso_ctx.extra_tool_names is not ctx.extra_tool_names and iso_ctx.extra_tool_names:
+                        ctx.extra_tool_names = list(dict.fromkeys([*ctx.extra_tool_names, *iso_ctx.extra_tool_names]))
+                    if iso_ctx.hitl_approval_consumed:
+                        ctx.hitl_approval_consumed = True
                 exec_res = dispatched_results[idx]
                 call_req = ToolCallRequest(
                     call_id=tc.id,

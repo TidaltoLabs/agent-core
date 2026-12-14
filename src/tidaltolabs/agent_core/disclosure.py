@@ -55,7 +55,7 @@ class ToolResultBudgetHook:
         limit = int(ctx.metadata.get("max_single_tool_result_chars") or self._max_chars)
         trimmed = _truncate_text_boundary(raw_text, limit)
 
-        seen: set[str] = ctx.metadata.setdefault("_seen_tool_result_hashes", set())
+        seen: set[str] = ctx.seen_tool_result_hashes
         deduplicated = False
         if result.ok and len(trimmed) >= self._dedup_min_chars:
             digest = hashlib.sha256(trimmed.encode("utf-8", errors="replace")).hexdigest()
@@ -127,7 +127,7 @@ class ProgressiveDisclosureHook:
         if delta is None:
             return AfterToolOutcome(observation_text=obs)
 
-        raw_packs = ctx.metadata.get("active_packs")
+        raw_packs = ctx.active_packs
         has_preset_packs = raw_packs is not None
         cur_packs: list[str] = list(raw_packs or ()) if has_preset_packs else []
         pack_set = set(cur_packs)
@@ -142,7 +142,7 @@ class ProgressiveDisclosureHook:
                 cur_packs.append(p)
                 added_packs.append(p)
 
-        cur_extra: list[str] = list(ctx.metadata.get("extra_tool_names") or ())
+        cur_extra: list[str] = list(ctx.extra_tool_names or ())
         extra_set = set(cur_extra)
         added_tools: list[str] = []
         for t_name in delta.add_tools:
@@ -160,8 +160,8 @@ class ProgressiveDisclosureHook:
             return AfterToolOutcome(observation_text=obs)
 
         if has_preset_packs:
-            ctx.metadata["active_packs"] = cur_packs
-        ctx.metadata["extra_tool_names"] = cur_extra
+            ctx.active_packs = cur_packs
+        ctx.extra_tool_names = cur_extra
         return AfterToolOutcome(
             observation_text=obs,
             result_summary={
@@ -203,7 +203,7 @@ def _resolve_effective_mode(
                 return resolved
         except Exception:
             return None
-    active = ctx.extras.get("_active_mode_spec")
+    active = ctx.active_mode
     if isinstance(active, ModeSpec) and active.name == ctx.mode:
         return active
     return None

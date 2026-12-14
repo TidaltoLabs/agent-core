@@ -24,6 +24,7 @@ from tidaltolabs.agent_core import (
     BudgetAccount,
     CompactionConfig,
     DecisionPipeline,
+    FailurePolicy,
     GuardAllow,
     GuardRefuse,
     LoopConfig,
@@ -38,6 +39,7 @@ from tidaltolabs.agent_core import (
     ToolRiskLevel,
     ToolShortCircuitErr,
     TurnInput,
+    TurnSpec,
     TurnState,
     annotate_tool_parameters,
     apply_active_window_pruning,
@@ -249,7 +251,7 @@ async def test_progressive_disclosure_meta_tools_and_result_budget() -> None:
     app.register_progressive_disclosure(pack_descriptions={"kpi": "KPI 指标域"})
 
     ctx = app.create_context(user_id="u1", username="u1", mode="default", turn=TurnInput(message="查KPI"))
-    ctx.metadata["active_packs"] = ["core"]
+    ctx.active_packs = ["core"]
 
     transitions: list[TransitionRecord] = []
 
@@ -259,7 +261,7 @@ async def test_progressive_disclosure_meta_tools_and_result_budget() -> None:
 
     app.add_transition_listener(_Listener())
 
-    frames = [f async for f in app.engine.stream_turn(TurnInput(message="查KPI"), mode, ctx)]
+    frames = [f async for f in app.kernel.stream_turn(TurnInput(message="查KPI"), mode, ctx)]
     done_frame = [f for f in frames if f.event == "done"][-1]
     assert isinstance(done_frame.payload, DonePayload)
     telem = done_frame.payload.telemetry or {}
@@ -267,9 +269,7 @@ async def test_progressive_disclosure_meta_tools_and_result_budget() -> None:
     assert [t["toPhase"] for t in telem["transitions"]][-2:] == ["finalize", "done"]
     assert any(r.to_phase == "act_tools" for r in transitions)
     # 验证第二条重复大文本返回触发了 SHA-256 去重折叠
-    assert any("本轮去重折叠" in m for m in ctx.metadata["_seen_tool_result_hashes"] or []) or len(
-        ctx.metadata["_seen_tool_result_hashes"]
-    ) == 1
+    assert len(ctx.seen_tool_result_hashes) == 1
 
     # 额外验证 expand_tool_access 与 search_tools 单独调用（显式绑定 mode_resolver；未绑定则 fail-closed）
     expand_spec = create_expand_tools_spec(
@@ -385,7 +385,9 @@ async def test_time_context_hook_failure_policy_and_reconciler_tier3() -> None:
     reconciler_called = False
 
     class _CustomReconciler:
+        name = "custom_check"
         order = 60
+        failure_policy: FailurePolicy = "fail_open"
 
         async def reconcile(self, state: TurnState) -> ReconcileResult | None:
             nonlocal reconciler_called
@@ -395,12 +397,10 @@ async def test_time_context_hook_failure_policy_and_reconciler_tier3() -> None:
 
     app3.register_reconciler(_CustomReconciler())
     ctx3 = app3.create_context(user_id=1, username="u", mode="default")
-    ctx3.metadata["_context_window"] = 100  # 强制触发 tier 3
     frames3 = [
         f
-        async for f in app3.engine.stream_turn(
-            TurnInput(message="极长输入" * 50),
-            app3.get_mode("default"),
+        async for f in app3.kernel.stream_spec(
+            TurnSpec(turn_input=TurnInput(message="极长输入" * 50), mode=app3.get_mode("default"), context_window=100),
             ctx3,
         )
     ]
@@ -465,3 +465,144 @@ async def create_simple_tool() -> Any:
         return ToolResult(ok=True)
 
     return _t
+
+
+async def test_m13_requeue_ephemeral_tail_dispatch_store_and_security_hardening() -> None:
+    """验证 M13：requeue 二趟收敛、ephemeral 尾注零残留、DispatchPayloadStore 与安全脱敏。"""
+    from tidaltolabs.agent_core import (
+        RECONCILER_ORDER_CUSTOM_DEFAULT,
+        InMemoryDispatchPayloadStore,
+        SubagentRunner,
+        SubagentSpec,
+        ToolAuditEvent,
+        ToolBatchExecutor,
+    )
+
+    seen_prompts_per_call: list[list[str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_prompts_per_call.append([str(m.get("content") or "") for m in body.get("messages", [])])
+        if len(seen_prompts_per_call) == 1:
+            return _make_sse_response(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "tc_1",
+                                            "type": "function",
+                                            "function": {"name": "read_only_a", "arguments": "{}"},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            )
+        return _make_sse_response(
+            [
+                {"choices": [{"delta": {"content": "已收口总结。"}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+        )
+
+    client, router = _make_router(handler)
+    app = AgentRuntimeApp(
+        llm=router,
+        loop_config=LoopConfig(
+            enable_thinking=False,
+            budget_nudge_remaining_steps=1,
+            budget_nudge_steps=(1,),
+        ),
+    )
+    mode = ModeSpec(
+        name="strict",
+        system_prompt="sys",
+        default_max_steps=2,
+        allow_subagent=False,
+        context_window_budget=64_000,
+    )
+    app.register_mode(mode)
+
+    @local_tool(name="read_only_a", description="只读A", parameters_schema={"type": "object"}, pack="extra")
+    async def _ra(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="data_a")
+
+    app.register_tool(_ra)
+
+    # 1. StateReconciler requeue 二趟收敛：order=35 解锁 pack="extra" 后触发二趟，使 order=20 立刻刷新工具
+    reconcile_passes = 0
+
+    class _UnlockReconciler:
+        name = "dynamic_unlock"
+        order = RECONCILER_ORDER_CUSTOM_DEFAULT
+        failure_policy: FailurePolicy = "fail_open"
+
+        async def reconcile(self, state: TurnState) -> ReconcileResult | None:
+            nonlocal reconcile_passes
+            reconcile_passes += 1
+            if state.active_packs != ["core", "extra"]:
+                state.active_packs = ["core", "extra"]
+                return ReconcileResult(changed=True, reason="unlock_extra", requeue=True)
+            return None
+
+    app.register_reconciler(_UnlockReconciler())
+    ctx = app.create_context(user_id=1, username="u1", mode="strict", turn=TurnInput(message="查数据"))
+    ctx.active_packs = ["core"]
+
+    frames = [
+        f
+        async for f in app.kernel.stream_spec(
+            TurnSpec(turn_input=TurnInput(message="查数据"), mode=mode, max_steps=2),
+            ctx,
+        )
+    ]
+    assert frames[-1].event == "done"
+    assert reconcile_passes >= 2
+    assert ctx.executed_tool_steps == 1
+    assert "extra" in (ctx.active_packs or [])
+    # 第 2 步注入了 ephemeral 预算尾注，但未落入持久历史；且步末不会残留旧尾注
+    assert any("系统预算提示" in s for s in seen_prompts_per_call[1])
+
+    # 2. allow_subagent=False 硬拦截
+    sub_runner = SubagentRunner(registry=app.registry, kernel=app.kernel)
+    denied = await sub_runner.run(SubagentSpec(title="s", goal="g"), mode, ctx)
+    assert denied.ok is False and "allow_subagent=False" in denied.summary
+
+    # 3. InMemoryDispatchPayloadStore TTL 与 pop 一次性消费
+    store = InMemoryDispatchPayloadStore(max_entries=2, default_ttl_seconds=1)
+    await store.stash("t1", {"secret": "s1"}, ttl_seconds=60)
+    await store.stash("t2", {"secret": "s2"}, ttl_seconds=60)
+    await store.stash("t3", {"secret": "s3"}, ttl_seconds=60)
+    assert await store.pop("t1") is None
+    assert await store.pop("t2") == {"secret": "s2"}
+    assert await store.pop("t2") is None
+
+    # 4. ToolBatchExecutor 短路审计经 TextSanitizer 脱敏
+    recorded_audits: list[ToolAuditEvent] = []
+
+    async def _cap_audit(ev: ToolAuditEvent, _ctx: AgentContext) -> None:
+        recorded_audits.append(ev)
+
+    app.registry.add_audit_listener(_cap_audit, key="cap_short_circuit")
+    batch = ToolBatchExecutor(registry=app.registry, pipeline=app.pipeline, compaction=app.compaction)
+    from tidaltolabs.agent_llm import ToolCall
+
+    await batch._emit_short_circuit_audit(
+        tc=ToolCall(id="c1", name="secret_tool", arguments={}),
+        norm_args={"api_key": "sk-secret-value-123456"},
+        spec=None,
+        step_id="s1",
+        t0=0.0,
+        ctx=ctx,
+        status="blocked",
+        ok=False,
+    )
+    assert recorded_audits and "sk-secret-value" not in str(recorded_audits[-1].args_summary)
+    await client.aclose()

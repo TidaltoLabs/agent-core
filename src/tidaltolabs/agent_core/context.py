@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_llm import LlmMessage, LlmRouter
 
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_core.app import DispatchPayloadStore
+    from tidaltolabs.agent_core.policy import ModeSpec
 
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -82,11 +86,29 @@ class AgentContext:
     hitl_resolution: HitlResolution | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
+    turn_id: str = ""
+    latest_user_text: str = ""
+    active_mode: ModeSpec | None = None
+    active_packs: list[str] | None = None
+    extra_tool_names: list[str] = field(default_factory=list)
+    executed_tool_steps: int = 0
+    emitted_chart_ids: set[str] = field(default_factory=set)
+    emitted_artifact_ids: set[str] = field(default_factory=set)
+    seen_tool_result_hashes: set[str] = field(default_factory=set)
+    hitl_approval_consumed: bool = False
+    pack_router_scores: dict[str, float] = field(default_factory=dict)
+    pack_router_fallback: bool = False
+    dispatch_payload_store: DispatchPayloadStore | None = None
+    is_cancelled_fn: Callable[[], Awaitable[bool]] | None = None
     current_step_id: str = ""
     parent_step_id: str | None = None
     subagent_id: str | None = None
     phase: str = ""
     event_sink: EventSink | None = None
+
+    async def is_cancelled(self) -> bool:
+        """统一异步检查当前轮次是否已被外部取消（供插件及工具安全探测，无需读写私有回调）。"""
+        return bool(self.is_cancelled_fn is not None and await self.is_cancelled_fn())
 
     async def emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
         """向当前活跃运行流推送实时嵌套事件（如 subagent_step / custom_artifact），未绑定流时安全静默返回。"""

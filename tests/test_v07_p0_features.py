@@ -21,7 +21,6 @@ from tidaltolabs.agent_protocol import StepStartPayload
 
 from tidaltolabs.agent_core import (
     AgentContext,
-    AgentLoopEngine,
     AgentRuntimeApp,
     AllowAllAccessPolicy,
     CompactionConfig,
@@ -30,6 +29,7 @@ from tidaltolabs.agent_core import (
     DeclarativePackRouterHook,
     ModeSpec,
     ReadOnlyPolicy,
+    ReconcileLoopKernel,
     RiskApprovalBeforeToolHook,
     StandardRiskPolicy,
     ToolRegistry,
@@ -190,7 +190,7 @@ async def test_declarative_pack_router_hook_and_fail_open() -> None:
     verdict1 = await hook.route(TurnInput(message="查任务和议题"), mode, ctx1)
     assert verdict1.kind == "continue"
     assert verdict1.candidate_hints["initial_packs"] == ["core", "task", "issue"]
-    assert ctx1.metadata["pack_router_fallback"] is False
+    assert ctx1.pack_router_fallback is False
 
     # 预设 active_packs 透传
     ctx2 = AgentContext(
@@ -201,7 +201,7 @@ async def test_declarative_pack_router_hook_and_fail_open() -> None:
         conversation_uid="c2",
         run_id="r2",
         llm=router,
-        metadata={"active_packs": ["report"]},
+        active_packs=["report"],
     )
     verdict2 = await hook.route(TurnInput(message="查日报"), mode, ctx2)
     assert verdict2.kind == "continue"
@@ -221,7 +221,7 @@ async def test_declarative_pack_router_hook_and_fail_open() -> None:
     verdict3 = await hook.route(TurnInput(message="查任务"), mode, ctx3)
     assert verdict3.kind == "continue"
     assert verdict3.candidate_hints["initial_packs"] == ["core", "task", "report", "issue"]
-    assert ctx3.metadata["pack_router_fallback"] is True
+    assert ctx3.pack_router_fallback is True
     await client.aclose()
 
 
@@ -296,7 +296,7 @@ async def test_progressive_pack_engine_callbacks_and_ui_contract() -> None:
         is_meta=True,
     )
     async def _expand(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
-        ctx.metadata["active_packs"] = ["core", str(args["pack"])]
+        ctx.active_packs = ["core", str(args["pack"])]
         return ToolResult(ok=True, text="已扩展", summary={"refresh_tools": True})
 
     @local_tool(
@@ -324,10 +324,15 @@ async def test_progressive_pack_engine_callbacks_and_ui_contract() -> None:
             return [LlmMessage.text("user", "补充上下文：请继续")]
         return []
 
+    ctx = app.create_context(user_id="u", username="u", mode="m")
+    ctx.active_packs = ["core"]
+
     frames = [
         f
-        async for f in app.run_turn(
-            TurnInput(message="执行变更", mode="m", metadata={"active_packs": ["core"]}),
+        async for f in app.kernel.stream_turn(
+            TurnInput(message="执行变更", mode="m"),
+            mode,
+            ctx,
             before_step=before_step,
             on_step_persisted=on_persisted,
         )
@@ -391,7 +396,7 @@ async def test_engine_cancel_fills_unhandled_tool_calls() -> None:
         return ToolResult(ok=True, text="done")
 
     registry.register(_w1)
-    engine = AgentLoopEngine(registry=registry, pipeline=DecisionPipeline())
+    kernel = ReconcileLoopKernel(registry=registry, pipeline=DecisionPipeline())
     mode = ModeSpec(
         name="m",
         system_prompt="sys",
@@ -418,7 +423,7 @@ async def test_engine_cancel_fills_unhandled_tool_calls() -> None:
 
     frames = [
         f
-        async for f in engine.stream_turn(
+        async for f in kernel.stream_turn(
             TurnInput(message="run", mode="m"),
             mode,
             ctx,

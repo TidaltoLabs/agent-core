@@ -112,12 +112,7 @@ class ReplyLanguageExitGateHook:
             resolved = self._user_text_resolver(ctx)
             if resolved:
                 return str(resolved)
-        return str(
-            ctx.metadata.get("latest_user_text")
-            or ctx.extras.get("_latest_user_text")
-            or ctx.metadata.get("user_message")
-            or ""
-        )
+        return str(ctx.latest_user_text or "")
 
     async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
         if not draft_text:
@@ -205,7 +200,7 @@ class UnfinishedTenseExitGateHook:
         if self._require_tool_activity:
             wm = ctx.working_memory
             has_activity = bool(
-                ctx.extras.get("_executed_tool_steps")
+                ctx.executed_tool_steps
                 or wm.read_cache
                 or wm.failed_signatures
                 or wm.tripped_scopes

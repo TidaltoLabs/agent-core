@@ -19,7 +19,6 @@ from tidaltolabs.agent_protocol import (
     SseEventFrame,
     TransitionRecord,
     TurnPhase,
-    build_sse_frame,
     validate_transition,
 )
 
@@ -58,15 +57,8 @@ from tidaltolabs.agent_core.tool_batch import (
     StepPresentation,
     StepPresentationResolver,
     ToolBatchExecutor,
-)
-from tidaltolabs.agent_core.tool_batch import (
-    _make_queue_sink as _make_queue_sink,
-)
-from tidaltolabs.agent_core.tool_batch import (
-    compose_tool_observation as compose_tool_observation,
-)
-from tidaltolabs.agent_core.tool_batch import (
-    normalize_tool_args as normalize_tool_args,
+    compose_tool_observation,
+    normalize_tool_args,
 )
 from tidaltolabs.agent_core.tool_graph import ToolGraph, annotate_tool_parameters
 from tidaltolabs.agent_core.tools import ToolRegistry, ToolSpec
@@ -101,7 +93,14 @@ class ThinkingDowngradePolicy:
         return True
 
 
-_normalize_tool_args = normalize_tool_args
+#: 内置 StateReconciler 标准执行顺序槽位常量（自定义扩展推荐锚定在 60 或前后空隙区间）
+RECONCILER_ORDER_EXTERNAL_MESSAGES = 10
+RECONCILER_ORDER_BUDGET_NUDGE = 15
+RECONCILER_ORDER_TOOL_VISIBILITY = 20
+RECONCILER_ORDER_CONTEXT_BUDGET = 30
+RECONCILER_ORDER_THINKING_POLICY = 40
+RECONCILER_ORDER_PROTOCOL_PAIRING = 50
+RECONCILER_ORDER_CUSTOM_DEFAULT = 60
 
 
 @dataclass(frozen=True)
@@ -163,6 +162,7 @@ class LoopConfig:
     on_micro_compacted: MicroCompactedCallback | None = None
     run_started_extra_builder: RunStartedExtraBuilder | None = None
     stream_synthesis: bool = False
+    max_reconcile_passes: int = 2
 
 
 @dataclass(frozen=True)
@@ -188,6 +188,9 @@ class TurnSpec:
     budget_nudge_enabled: bool = True
     synthesis_prompt_override: str | None = None
     context_window: int | None = None
+    micro_compact_trigger_tokens: int | None = None
+    overflow_hard_limit_tokens: int | None = None
+    annotate_tool_graph: bool = True
     initial_user_suffix_blocks: tuple[str, ...] = ()
 
 
@@ -202,12 +205,12 @@ class TurnState:
     transitions: list[TransitionRecord] = field(default_factory=list)
     step: int = 0
     messages: list[LlmMessage] = field(default_factory=list)
+    ephemeral_tail_messages: list[LlmMessage] = field(default_factory=list)
     route_hints: dict[str, Any] = field(default_factory=dict)
     tools_dirty: bool = True
     cached_visible_specs: list[ToolSpec] = field(default_factory=list)
     cached_openai_tools: list[dict[str, Any]] = field(default_factory=list)
     budget_tier: BudgetTier = 0
-    compaction_helped_last: bool = True
     tier1_compaction_helped_last: bool = True
     tier2_compaction_helped_last: bool = True
     disable_tools_for_step: bool = False
@@ -218,11 +221,7 @@ class TurnState:
     total_completion_tokens: int = 0
     total_cached_tokens: int = 0
     last_step_observations: list[str] = field(default_factory=list)
-    # beta.2 强类型收敛字段：消除热路径魔法 metadata/extras 键并保持与 ctx.metadata 双向同步
-    active_packs: list[str] | None = None
-    extra_tool_names: list[str] = field(default_factory=list)
     context_window_override: int | None = None
-    latest_user_text: str = ""
     desired_tool_fingerprint: str = ""
     resolved_tool_fingerprint: str = ""
     pending_tool_calls: tuple[ToolCall, ...] = ()
@@ -239,107 +238,36 @@ class TurnState:
     rolling_summary: str | None = None
     compacted_layers: list[str] = field(default_factory=list)
     budget_nudged_steps: set[int] = field(default_factory=set)
-    _synced_active_packs: list[str] | None = field(default=None, init=False, repr=False)
-    _synced_extra_tool_names: list[str] = field(default_factory=list, init=False, repr=False)
+
+    @property
+    def active_packs(self) -> list[str] | None:
+        return self.ctx.active_packs
+
+    @active_packs.setter
+    def active_packs(self, value: list[str] | None) -> None:
+        self.ctx.active_packs = list(value) if value is not None else None
+
+    @property
+    def extra_tool_names(self) -> list[str]:
+        return self.ctx.extra_tool_names
+
+    @extra_tool_names.setter
+    def extra_tool_names(self, value: list[str]) -> None:
+        self.ctx.extra_tool_names = list(value)
+
+    @property
+    def latest_user_text(self) -> str:
+        return self.ctx.latest_user_text
+
+    @latest_user_text.setter
+    def latest_user_text(self, value: str) -> None:
+        self.ctx.latest_user_text = value
 
     def __post_init__(self) -> None:
-        if not self.latest_user_text:
-            self.latest_user_text = self.spec.turn_input.message
-        if self.latest_user_text:
-            self.ctx.metadata["latest_user_text"] = self.latest_user_text
-
-        turn_meta = self.spec.turn_input.metadata
-        if self.active_packs is None:
-            raw_packs = self.ctx.metadata.get("active_packs", turn_meta.get("active_packs"))
-            if raw_packs is not None:
-                self.active_packs = list(raw_packs)
-        if self.active_packs is not None:
-            self.ctx.metadata["active_packs"] = list(self.active_packs)
-            self._synced_active_packs = list(self.active_packs)
-
-        if not self.extra_tool_names:
-            raw_extra = self.ctx.metadata.get("extra_tool_names") or turn_meta.get("extra_tool_names")
-            if raw_extra:
-                self.extra_tool_names = list(raw_extra)
-        if self.extra_tool_names:
-            self.ctx.metadata["extra_tool_names"] = list(self.extra_tool_names)
-            self._synced_extra_tool_names = list(self.extra_tool_names)
-
-        if self.context_window_override is None:
-            raw_win = self.ctx.metadata.get("_context_window", turn_meta.get("_context_window"))
-            if raw_win is not None:
-                self.context_window_override = int(raw_win)
-
-    @staticmethod
-    def _merge_synced_list(base: list[str], left: list[str], right: list[str]) -> list[str]:
-        """当状态字段与 ctx.metadata 相对基线同时被修改时，按保序增量合并双方改动而不互相抹除。"""
-        base_set = set(base)
-        left_set = set(left)
-        right_set = set(right)
-        merged: list[str] = []
-        for item in (*left, *right):
-            if item in merged:
-                continue
-            if item in base_set:
-                if item in left_set and item in right_set:
-                    merged.append(item)
-            else:
-                merged.append(item)
-        return merged
-
-    def sync_packs_and_extra_metadata(self) -> None:
-        """基于上次同步快照双向校准 active_packs 与 extra_tool_names，双方并发新增时执行合并。"""
-        cur_meta_packs = self.ctx.metadata.get("active_packs")
-        meta_packs_list = list(cur_meta_packs) if cur_meta_packs is not None else None
-        state_packs_changed = self.active_packs != self._synced_active_packs
-        meta_packs_changed = meta_packs_list != self._synced_active_packs
-        if state_packs_changed and meta_packs_changed:
-            if self.active_packs is not None and meta_packs_list is not None:
-                merged_packs = self._merge_synced_list(
-                    self._synced_active_packs or [],
-                    self.active_packs,
-                    meta_packs_list,
-                )
-                self.active_packs = merged_packs
-                self.ctx.metadata["active_packs"] = list(merged_packs)
-            else:
-                chosen = self.active_packs if self.active_packs is not None else meta_packs_list
-                self.active_packs = list(chosen) if chosen is not None else None
-                if self.active_packs is not None:
-                    self.ctx.metadata["active_packs"] = list(self.active_packs)
-                else:
-                    self.ctx.metadata.pop("active_packs", None)
-        elif state_packs_changed:
-            if self.active_packs is not None:
-                self.ctx.metadata["active_packs"] = list(self.active_packs)
-            else:
-                self.ctx.metadata.pop("active_packs", None)
-        elif meta_packs_changed:
-            self.active_packs = list(meta_packs_list) if meta_packs_list is not None else None
-        self._synced_active_packs = list(self.active_packs) if self.active_packs is not None else None
-
-        cur_meta_extra = list(self.ctx.metadata.get("extra_tool_names") or ())
-        state_extra_changed = self.extra_tool_names != self._synced_extra_tool_names
-        meta_extra_changed = cur_meta_extra != self._synced_extra_tool_names
-        if state_extra_changed and meta_extra_changed:
-            merged_extra = self._merge_synced_list(
-                self._synced_extra_tool_names,
-                self.extra_tool_names,
-                cur_meta_extra,
-            )
-            self.extra_tool_names = merged_extra
-            if merged_extra:
-                self.ctx.metadata["extra_tool_names"] = list(merged_extra)
-            else:
-                self.ctx.metadata.pop("extra_tool_names", None)
-        elif state_extra_changed:
-            if self.extra_tool_names:
-                self.ctx.metadata["extra_tool_names"] = list(self.extra_tool_names)
-            else:
-                self.ctx.metadata.pop("extra_tool_names", None)
-        elif meta_extra_changed:
-            self.extra_tool_names = list(cur_meta_extra)
-        self._synced_extra_tool_names = list(self.extra_tool_names)
+        if not self.ctx.latest_user_text and self.spec.turn_input.message:
+            self.ctx.latest_user_text = self.spec.turn_input.message
+        if self.context_window_override is None and self.spec.context_window is not None:
+            self.context_window_override = int(self.spec.context_window)
 
     def transition_to(
         self,
@@ -369,18 +297,20 @@ class TurnState:
 
 @dataclass(frozen=True)
 class ReconcileResult:
-    """单个 `StateReconciler` 调谐动作的结果说明。"""
+    """单个 `StateReconciler` 调谐动作的结果说明；`requeue=True` 可请求在本步触发二趟收敛。"""
 
     changed: bool = False
     reason: str = ""
-    extra_messages: tuple[LlmMessage, ...] = ()
+    requeue: bool = False
     events: tuple[tuple[str, dict[str, Any]], ...] = ()
 
 
 class StateReconciler(Protocol):
     """K8s 水平触发状态协调器协议：在每步模型调用前校准真实运行状态至期望稳态。"""
 
+    name: str
     order: int
+    failure_policy: FailurePolicy
 
     async def reconcile(self, state: TurnState) -> ReconcileResult | None: ...
 
@@ -394,7 +324,8 @@ class TransitionListener(Protocol):
 class ExternalMessageReconciler:
     """内置协调器（order=10）：排空并注入步间到达的外部插话/补偿消息。"""
 
-    order: int = 10
+    name: str = "external_messages"
+    order: int = RECONCILER_ORDER_EXTERNAL_MESSAGES
     failure_policy: FailurePolicy = "fail_open"
 
     async def reconcile(self, state: TurnState) -> ReconcileResult | None:
@@ -407,9 +338,10 @@ class ExternalMessageReconciler:
 
 
 class BudgetNudgeReconciler:
-    """内置协调器（order=15）：统一在调谐阶段注入剩余步数预算收敛提示，使后续裁剪与配对生效。"""
+    """内置协调器（order=15）：以投影尾注形式注入当步剩余步数收敛提示，用完即消零历史残留。"""
 
-    order: int = 15
+    name: str = "budget_nudge"
+    order: int = RECONCILER_ORDER_BUDGET_NUDGE
     failure_policy: FailurePolicy = "fail_open"
 
     def __init__(self, config: LoopConfig) -> None:
@@ -440,14 +372,15 @@ class BudgetNudgeReconciler:
             if notes:
                 nudge = f"{nudge}\n\n{notes}"
             msg = LlmMessage.text("user", nudge)
-        state.messages.append(msg)
-        return ReconcileResult(changed=True, reason="budget_nudge_injected", extra_messages=(msg,))
+        state.ephemeral_tail_messages.append(msg)
+        return ReconcileResult(changed=True, reason="budget_nudge_injected")
 
 
 class ToolVisibilityReconciler:
     """内置协调器（order=20）：基于期望工具指纹变化重算可见工具并更新 OpenAI Schema。"""
 
-    order: int = 20
+    name: str = "tool_visibility"
+    order: int = RECONCILER_ORDER_TOOL_VISIBILITY
     failure_policy: FailurePolicy = "fail_closed"
 
     def __init__(
@@ -466,14 +399,14 @@ class ToolVisibilityReconciler:
     def _read_packs_and_extra(self, state: TurnState) -> tuple[list[str] | None, tuple[str, ...]]:
         packs = state.active_packs
         if packs is None:
-            raw_packs = state.ctx.metadata.get("active_packs", state.route_hints.get("initial_packs"))
+            raw_packs = state.route_hints.get("initial_packs")
             packs = list(raw_packs) if raw_packs is not None else None
-        extra_names = tuple(state.extra_tool_names or state.ctx.metadata.get("extra_tool_names") or ())
+        extra_names = tuple(state.extra_tool_names)
         return packs, extra_names
 
     def _compute_fingerprint(self, state: TurnState) -> str:
         packs, extra_names = self._read_packs_and_extra(state)
-        annotate_flag = bool(self._tool_graph is not None and state.ctx.metadata.get("_annotate_tool_graph", True))
+        annotate_flag = bool(self._tool_graph is not None and state.spec.annotate_tool_graph)
         payload = {
             "mode": state.mode.name,
             "packs": list(packs) if packs is not None else None,
@@ -516,14 +449,13 @@ class ToolVisibilityReconciler:
         return selected
 
     async def reconcile(self, state: TurnState) -> ReconcileResult | None:
-        state.sync_packs_and_extra_metadata()
         fp = self._compute_fingerprint(state)
         state.desired_tool_fingerprint = fp
         if not state.tools_dirty and fp == state.resolved_tool_fingerprint:
             return None
         specs = self._resolve_visible_specs(state)
         state.cached_visible_specs = specs
-        if self._tool_graph is not None and state.ctx.metadata.get("_annotate_tool_graph", True):
+        if self._tool_graph is not None and state.spec.annotate_tool_graph:
             state.cached_openai_tools = [
                 {
                     "type": "function",
@@ -545,7 +477,8 @@ class ToolVisibilityReconciler:
 class ContextBudgetReconciler:
     """内置协调器（order=30）：含 tools_schema 常量偏移的 4 档预算评估、Tier 2 摘要、防空转裁剪与微压缩。"""
 
-    order: int = 30
+    name: str = "context_budget"
+    order: int = RECONCILER_ORDER_CONTEXT_BUDGET
     failure_policy: FailurePolicy = "fail_open"
 
     def __init__(
@@ -558,72 +491,37 @@ class ContextBudgetReconciler:
         self._on_micro_compacted = on_micro_compacted
 
     def _resolve_window(self, state: TurnState) -> int:
-        explicit = state.ctx.metadata.get("_context_window")
-        if explicit is not None:
-            return int(explicit)
         if state.context_window_override is not None:
-            return int(state.context_window_override)
-        if state.spec.context_window is not None:
-            return int(state.spec.context_window)
-        cfg_default = self._compaction._cfg.default_context_window
-        slot = state.active_llm_slot or state.spec.default_slot or state.mode.model_slots.get("main", "chat.main")
-        try:
-            cap = state.ctx.llm.resolve_capability(slot, is_slot=True)
-            if cap.context_window > 0:
-                if getattr(cap, "window_source", None) is not None:
-                    return int(cap.context_window)
-                # window_source 为 None 时：区分“未知模型默认 32K 兜底”与“ModelSpec/compat 显式声明小窗/大窗”
-                if int(cap.context_window) not in {32_000, 32_768}:
-                    return int(cap.context_window)
-                # 若 cap 恰好为 32K 兜底值，进一步核查底层 ModelSpec 是否显式配置了该窗口
-                cfg_obj = getattr(state.ctx.llm, "config", None)
-                slots_map = getattr(cfg_obj, "slots", None)
-                models_map = getattr(cfg_obj, "models", None)
-                raw_overrides = getattr(state.ctx.llm, "_slot_overrides", None)
-                slot_overrides = (
-                    raw_overrides.get()
-                    if raw_overrides is not None
-                    and hasattr(raw_overrides, "get")
-                    and not isinstance(raw_overrides, Mapping)
-                    else raw_overrides
-                )
-                if isinstance(slots_map, Mapping) and isinstance(models_map, Mapping):
-                    override_target = slot_overrides.get(slot) if isinstance(slot_overrides, Mapping) else None
-                    binding = slots_map.get(slot)
-                    target_id = override_target or (getattr(binding, "primary", None) if binding is not None else slot)
-                    spec_obj = models_map.get(target_id) if target_id else None
-                    if spec_obj is not None:
-                        compat_map = getattr(spec_obj, "compat", None)
-                        has_compat_ctx = (
-                            isinstance(compat_map, Mapping)
-                            and compat_map.get("context_window") is not None
-                        )
-                        spec_ctx = getattr(spec_obj, "context_window", 128_000)
-                        if has_compat_ctx or (isinstance(spec_ctx, int) and spec_ctx != 128_000):
-                            return int(cap.context_window)
-        except Exception:
-            pass
-        return cfg_default
+            win = int(state.context_window_override)
+        elif state.spec.context_window is not None:
+            win = int(state.spec.context_window)
+        else:
+            cfg_default = self._compaction.config.default_context_window
+            slot = state.active_llm_slot or state.spec.default_slot or state.mode.model_slots.get("main", "chat.main")
+            try:
+                win = int(state.ctx.llm.resolve_context_window(slot, is_slot=True, default=cfg_default))
+            except Exception:
+                win = cfg_default
+        if state.mode.context_window_budget is not None and state.mode.context_window_budget > 0:
+            win = min(win, int(state.mode.context_window_budget))
+        return win
 
     def compute_hard_limit(self, state: TurnState, *, tools_tokens: int) -> int:
         """结合显式覆写或当前窗口与 tools_schema 偏移计算硬截断阈值。"""
-        hard_limit_override = state.ctx.metadata.get("_overflow_hard_limit_tokens")
-        if hard_limit_override is not None:
-            return int(hard_limit_override)
-        cfg = self._compaction._cfg
+        if state.spec.overflow_hard_limit_tokens is not None:
+            return int(state.spec.overflow_hard_limit_tokens)
+        cfg = self._compaction.config
         window = self._resolve_window(state)
         return min(cfg.overflow_hard_limit_tokens, max(512, int(window * cfg.hard_budget_ratio) - tools_tokens))
 
     async def reconcile(self, state: TurnState) -> ReconcileResult | None:
         state.disable_tools_for_step = False
-        extra_notes: list[LlmMessage] = []
         triggered_layers: list[str] = []
         changed = False
         before_tokens = estimate_messages_tokens(state.messages)
 
         # 当本轮有新消息追加时重置常规增益锁；若 Tier 2 已故障熔断则本轮不再解锁重复报错
         if len(state.messages) > state.last_compacted_msg_count:
-            state.compaction_helped_last = True
             state.tier1_compaction_helped_last = True
             if not state.tier2_compaction_failed:
                 state.tier2_compaction_helped_last = True
@@ -632,7 +530,7 @@ class ContextBudgetReconciler:
         micro_notified = False
         state.messages, compacted_cnt = self._compaction.maybe_micro_compact(
             state.messages,
-            trigger_tokens=state.ctx.metadata.get("_micro_compact_trigger_tokens"),
+            trigger_tokens=state.spec.micro_compact_trigger_tokens,
         )
         if compacted_cnt > 0:
             changed = True
@@ -645,11 +543,10 @@ class ContextBudgetReconciler:
                 micro_notified = True
                 if notes:
                     state.messages.extend(notes)
-                    extra_notes.extend(notes)
                     state.last_compacted_msg_count = len(state.messages)
 
         # 2. 计入 tools_schema 常量偏移核算真实上下文占用
-        cfg = self._compaction._cfg
+        cfg = self._compaction.config
         window = self._resolve_window(state)
         tools_tokens = estimate_tools_tokens(state.cached_openai_tools)
         msg_tokens = estimate_messages_tokens(state.messages)
@@ -664,7 +561,7 @@ class ContextBudgetReconciler:
 
         # KV 前缀缓存守护：在未达硬水位（tier < 3）且消息量仍低于 micro_compact_trigger_tokens 时，
         # 禁止 Tier 1 抢跑裁剪历史工具输出，确保 0 ~ micro_compact_trigger_tokens 区间零误剪
-        raw_micro_override = state.ctx.metadata.get("_micro_compact_trigger_tokens")
+        raw_micro_override = state.spec.micro_compact_trigger_tokens
         micro_trigger = max(
             64,
             int(raw_micro_override if raw_micro_override is not None else cfg.micro_compact_trigger_tokens),
@@ -692,7 +589,6 @@ class ContextBudgetReconciler:
                     micro_notified = True
                     if notes:
                         state.messages.extend(notes)
-                        extra_notes.extend(notes)
                         state.last_compacted_msg_count = len(state.messages)
                 # Tier 1 裁剪完成后重算真实水位档位再决定是否进入 Tier 2
                 tier = decide_budget_tier(
@@ -757,10 +653,9 @@ class ContextBudgetReconciler:
                     triggered_layers.append("tier2_summary")
                 else:
                     state.tier2_compaction_helped_last = False
-                    state.compaction_helped_last = False
                     state.last_compacted_msg_count = len(state.messages)
 
-        # 3. 硬熔断与档位 3 诚实无工具降级（兼容 _overflow_hard_limit_tokens 显式覆写）
+        # 3. 硬熔断与档位 3 诚实无工具降级
         eff_hard_limit = self.compute_hard_limit(state, tools_tokens=tools_tokens)
         state.messages, trimmed = self._compaction.enforce_overflow_guard(
             state.messages,
@@ -804,7 +699,6 @@ class ContextBudgetReconciler:
             ReconcileResult(
                 changed=True,
                 reason=f"budget_tier_{tier}",
-                extra_messages=tuple(extra_notes),
                 events=events,
             )
             if changed
@@ -813,9 +707,10 @@ class ContextBudgetReconciler:
 
 
 class ProtocolPairingReconciler:
-    """内置协调器（order=40）：强保证唯一头部 system 及每条 tool_call ↔ tool 结果配对。"""
+    """内置协调器（order=50）：强保证唯一头部 system 及每条 tool_call ↔ tool 结果配对。"""
 
-    order: int = 40
+    name: str = "protocol_pairing"
+    order: int = RECONCILER_ORDER_PROTOCOL_PAIRING
     failure_policy: FailurePolicy = "fail_closed"
 
     async def reconcile(self, state: TurnState) -> ReconcileResult | None:
@@ -831,9 +726,10 @@ class ProtocolPairingReconciler:
 
 
 class ThinkingPolicyReconciler:
-    """内置协调器（order=50）：依据步数及窗口水位统一计算当步是否开启 Thinking。"""
+    """内置协调器（order=40）：依据步数及窗口水位统一计算当步是否开启 Thinking。"""
 
-    order: int = 50
+    name: str = "thinking_policy"
+    order: int = RECONCILER_ORDER_THINKING_POLICY
     failure_policy: FailurePolicy = "fail_open"
 
     def __init__(self, config: LoopConfig) -> None:
@@ -889,8 +785,8 @@ class ReconcileLoopKernel:
             BudgetNudgeReconciler(self._cfg),
             self._visibility_reconciler,
             self._budget_reconciler,
-            ProtocolPairingReconciler(),
             ThinkingPolicyReconciler(self._cfg),
+            ProtocolPairingReconciler(),
         ]
         self._custom_reconcilers: list[StateReconciler] = []
         for rec in reconcilers:
@@ -907,6 +803,11 @@ class ReconcileLoopKernel:
             "finalize": FinalizePhaseHandler(),
         }
 
+    @property
+    def pipeline(self) -> DecisionPipeline:
+        """只读返回当前内核绑定的 System 0 决策链。"""
+        return self._pipeline
+
     def set_tool_graph(self, tool_graph: ToolGraph | None) -> None:
         """为内核与工具可见性协调器动态注入最新的 ToolGraph。"""
         self._tool_graph = tool_graph
@@ -916,7 +817,7 @@ class ReconcileLoopKernel:
         """注册自定义 `StateReconciler` 并按 `order` 排序。"""
         self._custom_reconcilers.append(reconciler)
         self._reconcilers.append(reconciler)
-        self._reconcilers.sort(key=lambda r: getattr(r, "order", 100))
+        self._reconcilers.sort(key=lambda r: r.order)
 
     def with_pipeline(self, pipeline: DecisionPipeline) -> ReconcileLoopKernel:
         """基于当前内核完整继承注册表、配置、ToolGraph、监听器与自定义协调器，仅替换 Hook 责任链。"""
@@ -961,30 +862,34 @@ class ReconcileLoopKernel:
         return rec
 
     async def _reconcile_all(self, state: TurnState) -> list[ReconcileResult]:
+        state.ephemeral_tail_messages.clear()
         results: list[ReconcileResult] = []
-        for rec in self._reconcilers:
-            policy: FailurePolicy = getattr(rec, "failure_policy", "fail_open")
-            try:
-                res = await rec.reconcile(state)
-                if res is not None:
-                    results.append(res)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "[agent-core] StateReconciler %s 执行异常（policy=%s）：%s",
-                    type(rec).__name__,
-                    policy,
-                    exc,
-                    exc_info=True,
-                )
-                if policy == "fail_closed":
+        max_passes = max(1, int(self._cfg.max_reconcile_passes))
+        for pass_idx in range(max_passes):
+            should_requeue = False
+            for rec in self._reconcilers:
+                policy: FailurePolicy = rec.failure_policy
+                try:
+                    res = await rec.reconcile(state)
+                    if res is not None:
+                        results.append(res)
+                        if res.requeue:
+                            should_requeue = True
+                except asyncio.CancelledError:
                     raise
+                except Exception as exc:
+                    logger.warning(
+                        "[agent-core] StateReconciler %s 执行异常（policy=%s）：%s",
+                        getattr(rec, "name", type(rec).__name__),
+                        policy,
+                        exc,
+                        exc_info=True,
+                    )
+                    if policy == "fail_closed":
+                        raise
+            if not should_requeue or pass_idx + 1 >= max_passes:
+                break
         return results
-
-    @staticmethod
-    def _make_frame(seq: int, event_name: str, payload: dict[str, Any]) -> SseEventFrame:
-        return build_sse_frame(seq, event_name, payload)
 
     async def _resolve_step_llm(
         self,
@@ -1077,17 +982,15 @@ class ReconcileLoopKernel:
             on_step_persisted_fn=on_step_persisted,
         )
 
-        # 向 ctx.extras 注入当前取消探测回调、真实 ModeSpec 与单轮唯一 _turn_id（供子代理及钩子按轮次隔离状态）
-        had_cancel_key = "_is_cancelled" in ctx.extras
-        prev_cancel_val = ctx.extras.get("_is_cancelled")
-        had_mode_key = "_active_mode_spec" in ctx.extras
-        prev_mode_val = ctx.extras.get("_active_mode_spec")
-        had_turn_id_key = "_turn_id" in ctx.extras
-        prev_turn_id_val = ctx.extras.get("_turn_id")
+        # 向强类型 AgentContext 注入当前轮次的取消探测回调、ModeSpec 与单轮唯一 turn_id
+        prev_cancel_fn = ctx.is_cancelled_fn
+        prev_active_mode = ctx.active_mode
+        prev_turn_id = ctx.turn_id
         if is_cancelled is not None:
-            ctx.extras["_is_cancelled"] = is_cancelled
-        ctx.extras["_active_mode_spec"] = mode
-        ctx.extras["_turn_id"] = uuid.uuid4().hex[:12]
+            ctx.is_cancelled_fn = is_cancelled
+        ctx.active_mode = mode
+        ctx.turn_id = uuid.uuid4().hex[:12]
+        ctx.executed_tool_steps = 0
 
         try:
             while state.phase not in TERMINAL_TURN_PHASES:
@@ -1123,21 +1026,19 @@ class ReconcileLoopKernel:
                 },
             )
         finally:
-            if had_cancel_key:
-                ctx.extras["_is_cancelled"] = prev_cancel_val
-            else:
-                ctx.extras.pop("_is_cancelled", None)
-            if had_mode_key:
-                ctx.extras["_active_mode_spec"] = prev_mode_val
-            else:
-                ctx.extras.pop("_active_mode_spec", None)
-            if had_turn_id_key:
-                ctx.extras["_turn_id"] = prev_turn_id_val
-            else:
-                ctx.extras.pop("_turn_id", None)
+            ctx.is_cancelled_fn = prev_cancel_fn
+            ctx.active_mode = prev_active_mode
+            ctx.turn_id = prev_turn_id
 
 
 __all__ = [
+    "RECONCILER_ORDER_BUDGET_NUDGE",
+    "RECONCILER_ORDER_CONTEXT_BUDGET",
+    "RECONCILER_ORDER_CUSTOM_DEFAULT",
+    "RECONCILER_ORDER_EXTERNAL_MESSAGES",
+    "RECONCILER_ORDER_PROTOCOL_PAIRING",
+    "RECONCILER_ORDER_THINKING_POLICY",
+    "RECONCILER_ORDER_TOOL_VISIBILITY",
     "BeforeStepCallback",
     "BudgetNudgeReconciler",
     "ContextBudgetReconciler",
@@ -1162,8 +1063,6 @@ __all__ = [
     "TransitionListener",
     "TurnSpec",
     "TurnState",
-    "_make_queue_sink",
-    "_normalize_tool_args",
     "compose_tool_observation",
     "normalize_tool_args",
 ]

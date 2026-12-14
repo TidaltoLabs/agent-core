@@ -6,13 +6,12 @@ import importlib
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from tidaltolabs.agent_llm import (
     JudgmentInput,
     JudgmentSpec,
-    ToolCall,
     Verdict,
     is_malformed_tool_args,
     run_judgment,
@@ -129,7 +128,7 @@ def validate_tool_arguments(
     """按 JSON Schema 校验工具入参，返回人类可读的带路径错误列表；空列表表示校验通过。"""
     args = dict(arguments or {})
     if is_malformed_tool_args(args):
-        raw_val = args.get("_raw") if "_raw" in args else args.get("__malformed_arguments__")
+        raw_val = args.get("_raw")
         return [_malformed_arguments_message(raw_val)]
 
     if use_jsonschema and _jsonschema is not None:
@@ -142,27 +141,6 @@ def validate_tool_arguments(
         return formatted
 
     return _builtin_validate(schema, args)
-
-
-def pick_repaired_tool_call(
-    tool_calls: Sequence[ToolCall],
-    expected_name: str,
-    *,
-    tolerate_name_drift: bool = True,
-    schema: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """从修复调用返回的 tool_calls 中提取参数；开启名字漂移容错时兼容「参数名当函数名」。"""
-    if not tool_calls:
-        return None
-    for tc in tool_calls:
-        if tc.name == expected_name and isinstance(tc.arguments, dict) and not is_malformed_tool_args(tc.arguments):
-            return dict(tc.arguments)
-
-    if tolerate_name_drift and len(tool_calls) == 1:
-        only = tool_calls[0]
-        if only.name and isinstance(only.arguments, dict) and not is_malformed_tool_args(only.arguments):
-            return dict(only.arguments)
-    return None
 
 
 class SchemaValidateAndRepairHook:

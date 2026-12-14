@@ -153,6 +153,7 @@ class ModeSpec:
 
     name: str
     system_prompt: str | Callable[[AgentContext], str]
+    description: str = ""
     access_policy: AccessPolicy = field(default_factory=AllowAllAccessPolicy)
     risk_policy: ToolRiskPolicy = field(default_factory=StandardRiskPolicy)
     model_slots: dict[str, str] = field(
@@ -165,7 +166,7 @@ class ModeSpec:
         }
     )
     default_max_steps: int = 16
-    context_window_budget: int = 128_000
+    context_window_budget: int | None = None
     allow_subagent: bool = True
 
     def resolve_system_prompt(self, ctx: AgentContext) -> str:

@@ -330,7 +330,6 @@ class SubagentRunner:
             step_options_resolver=step_options_resolver,
             step_presentation_resolver=step_presentation_resolver,
         )
-        self._external_kernel = kernel
         self._kernel = kernel or ReconcileLoopKernel(
             registry=self._registry,
             pipeline=self._pipeline,
@@ -347,8 +346,8 @@ class SubagentRunner:
         if spec.preserve_tool_prefix:
             # 开启 KV 前缀保护：对齐主循环当前可见工具集合（含渐进披露 active_packs/extra_tool_names），
             # 委派防递归改由 BeforeToolHook 拦截，确保 tools 前缀与主循环字节一致
-            raw_packs = ctx.metadata.get("active_packs")
-            raw_extra = ctx.metadata.get("extra_tool_names")
+            raw_packs = ctx.active_packs
+            raw_extra = ctx.extra_tool_names
             active_packs = (
                 set(raw_packs)
                 if isinstance(raw_packs, (list, set, tuple, frozenset)) and raw_packs
@@ -431,6 +430,12 @@ class SubagentRunner:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> SubagentResult:
         started = time.monotonic()
+        if not mode.allow_subagent:
+            return SubagentResult(
+                ok=False,
+                summary=f"当前模式 {mode.name!r} 禁止委派子代理（allow_subagent=False）。",
+                steps=0,
+            )
         if parent_ctx.depth >= self.max_depth:
             return SubagentResult(
                 ok=False,
@@ -439,7 +444,7 @@ class SubagentRunner:
             )
 
         # 兜底继承父轮取消探针，避免直接调用 SubagentRunner.run() 未显式传参时子代理失控
-        eff_is_cancelled = is_cancelled if is_cancelled is not None else parent_ctx.extras.get("_is_cancelled")
+        eff_is_cancelled = is_cancelled if is_cancelled is not None else parent_ctx.is_cancelled_fn
         try:
             return await asyncio.wait_for(
                 self._run_inner(
@@ -499,16 +504,15 @@ class SubagentRunner:
             run_id=parent_ctx.run_id,
             llm=parent_ctx.llm,
             depth=parent_ctx.depth + 1,
-            metadata=self._clone_isolated_dict(
-                parent_ctx.metadata,
-                drop_keys=frozenset({"_seen_tool_result_hashes", "_refresh_tools"}),
-            ),
-            extras=self._clone_isolated_dict(
-                parent_ctx.extras,
-                drop_keys=frozenset(
-                    {"emitted_chart_ids", "emitted_artifact_ids", "_budget_nudged_steps", "_executed_tool_steps"}
-                ),
-            ),
+            metadata=self._clone_isolated_dict(parent_ctx.metadata),
+            extras=self._clone_isolated_dict(parent_ctx.extras),
+            turn_id=f"{parent_ctx.turn_id}:{subagent_id}" if parent_ctx.turn_id else subagent_id,
+            latest_user_text=parent_ctx.latest_user_text,
+            active_mode=mode,
+            active_packs=list(parent_ctx.active_packs) if parent_ctx.active_packs is not None else None,
+            extra_tool_names=list(parent_ctx.extra_tool_names),
+            dispatch_payload_store=parent_ctx.dispatch_payload_store,
+            is_cancelled_fn=is_cancelled,
             parent_step_id=parent_step_id or parent_ctx.current_step_id or None,
             subagent_id=subagent_id,
             phase="subagent",
@@ -517,7 +521,8 @@ class SubagentRunner:
         visible_specs, picked_packs, routing_mode = await self._select_tools(spec, mode, child_ctx)
         sub_slot = mode.model_slots.get("subagent", "chat.subagent")
         main_slot = mode.model_slots.get("main", "chat.main")
-        if sub_slot not in child_ctx.llm.config.slots and main_slot in child_ctx.llm.config.slots:
+        chat_slots = child_ctx.llm.list_slots(kind="chat")
+        if sub_slot not in chat_slots and main_slot in chat_slots:
             sub_slot = main_slot
 
         # 构造静态系统前缀与下沉至 user 尾部的动态指令块，保护 vLLM 前缀 KV 缓存复用
@@ -563,10 +568,10 @@ class SubagentRunner:
         needs_per_run_hooks = bool(
             (spec.preserve_tool_prefix and spec.delegate_tool_names) or run_collectors
         )
-        base_kernel = self._external_kernel or self._kernel
+        base_kernel = self._kernel
         run_kernel = base_kernel
         if needs_per_run_hooks:
-            per_run_pipeline = base_kernel._pipeline.clone()
+            per_run_pipeline = base_kernel.pipeline.clone()
             if spec.preserve_tool_prefix and spec.delegate_tool_names:
                 per_run_pipeline.register(_SubagentRecursionGuardHook(spec.delegate_tool_names))
             if run_collectors:
@@ -736,7 +741,7 @@ class PolymorphicSubtaskDispatcher:
             ctx,
             parent_step_id=parent_step_id,
             event_callback=event_callback,
-            is_cancelled=is_cancelled if is_cancelled is not None else ctx.extras.get("_is_cancelled"),
+            is_cancelled=is_cancelled if is_cancelled is not None else ctx.is_cancelled_fn,
         )
 
     def build_tool(
@@ -784,7 +789,7 @@ class PolymorphicSubtaskDispatcher:
                 payload=pl,
                 parent_step_id=ctx.current_step_id,
                 event_callback=ctx.emit_event,
-                is_cancelled=ctx.extras.get("_is_cancelled"),
+                is_cancelled=ctx.is_cancelled_fn,
             )
             return ToolResult(
                 ok=res.ok,

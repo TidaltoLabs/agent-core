@@ -20,6 +20,7 @@ from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
     DecisionPipeline,
+    FailurePolicy,
     ModeSpec,
     SubagentArtifactCollector,
     SubagentSpec,
@@ -350,7 +351,9 @@ async def test_subagent_with_pipeline_preserves_tool_graph_listeners_reconcilers
     custom_reconciler_hits = 0
 
     class _CountingReconciler:
+        name = "counting"
         order = 95
+        failure_policy: FailurePolicy = "fail_open"
 
         async def reconcile(self, state: TurnState) -> ReconcileResult | None:
             nonlocal custom_reconciler_hits
@@ -440,7 +443,7 @@ async def test_subagent_with_pipeline_preserves_tool_graph_listeners_reconcilers
 
     ctx = app.create_context(user_id=4, username="u4", mode="data")
     # 模拟主循环启用了渐进披露 active_packs=["core"]
-    ctx.metadata["active_packs"] = ["core"]
+    ctx.active_packs = ["core"]
 
     tool_res = await dispatch_tool.handler(
         {"subagent_type": "probe", "title": "探针任务", "goal": "查A"},

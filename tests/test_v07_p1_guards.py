@@ -16,13 +16,13 @@ from tidaltolabs.agent_llm import (
 
 from tidaltolabs.agent_core import (
     AgentContext,
-    AgentLoopEngine,
     AllowAllAccessPolicy,
     DecisionPipeline,
     ExitAccept,
     ExitForceContinue,
     LoopConfig,
     ModeSpec,
+    ReconcileLoopKernel,
     ReplyLanguageExitGateHook,
     SchemaValidateAndRepairHook,
     StandardRiskPolicy,
@@ -237,7 +237,7 @@ async def test_reply_language_and_unfinished_tense_exit_gates() -> None:
         conversation_uid="c_lang1",
         run_id="r_lang1",
         llm=router,
-        metadata={"latest_user_text": "帮我查进度"},
+        latest_user_text="帮我查进度",
     )
     v1 = await lang_hook.check_exit(
         "I cannot access this resource because you do not have permission.",
@@ -255,7 +255,7 @@ async def test_reply_language_and_unfinished_tense_exit_gates() -> None:
         conversation_uid="c_lang2",
         run_id="r_lang2",
         llm=router,
-        metadata={"latest_user_text": "你好"},
+        latest_user_text="你好",
     )
     v2 = await lang_hook.check_exit("This is a pure english response long enough to check.", mode, ctx_fail)
     assert isinstance(v2, ExitAccept) and v2.final_text == "This is a pure english response long enough to check."
@@ -283,13 +283,13 @@ async def test_reply_language_and_unfinished_tense_exit_gates() -> None:
         conversation_uid="c_lang_fb",
         run_id="r_lang_fb",
         llm=eng_router,
-        metadata={"latest_user_text": "你好"},
+        latest_user_text="你好",
     )
     v_fb = await lang_hook.check_exit("This is another long English text that fails rewrite.", mode, ctx_fb)
     assert isinstance(v_fb, ExitAccept) and v_fb.final_text == "固定中文兜底"
     await eng_client.aclose()
 
-    # 3. UnfinishedTenseExitGateHook 联合 AgentLoopEngine 收敛测试
+    # 3. UnfinishedTenseExitGateHook 联合 ReconcileLoopKernel 收敛测试
     loop_call = 0
 
     def loop_handler(req: httpx.Request) -> httpx.Response:
@@ -334,7 +334,7 @@ async def test_reply_language_and_unfinished_tense_exit_gates() -> None:
     reg.register(_noop)
     pipe = DecisionPipeline()
     pipe.register(tense_hook)
-    engine = AgentLoopEngine(registry=reg, pipeline=pipe, config=LoopConfig(max_exit_nudges=1))
+    kernel = ReconcileLoopKernel(registry=reg, pipeline=pipe, config=LoopConfig(max_exit_nudges=1))
     loop_ctx = AgentContext(
         user_id="u",
         username="u",
@@ -344,7 +344,7 @@ async def test_reply_language_and_unfinished_tense_exit_gates() -> None:
         run_id="r_tense",
         llm=loop_router,
     )
-    frames = [f async for f in engine.stream_turn(TurnInput(message="查进展", mode="m"), mode, loop_ctx)]
+    frames = [f async for f in kernel.stream_turn(TurnInput(message="查进展", mode="m"), mode, loop_ctx)]
     text = "".join(
         f.payload.delta  # type: ignore[union-attr]
         for f in frames

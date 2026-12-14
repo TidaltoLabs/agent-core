@@ -213,7 +213,7 @@ async def test_engine_malformed_draft_retry_and_step5_exception_fallback() -> No
         app.register_mode(ModeSpec(name="default", system_prompt="sys", default_max_steps=4))
         frames = [
             f
-            async for f in app.engine.stream_turn(
+            async for f in app.kernel.stream_turn(
                 TurnInput(message="查各厂在册人数"),
                 app.get_mode("default"),
                 app.create_context(user_id=1, username="u"),
@@ -271,7 +271,7 @@ async def test_engine_malformed_draft_retry_and_step5_exception_fallback() -> No
         app2.register_mode(ModeSpec(name="default", system_prompt="sys", default_max_steps=4))
         frames2 = [
             f
-            async for f in app2.engine.stream_turn(
+            async for f in app2.kernel.stream_turn(
                 TurnInput(message="统计采油厂产量"),
                 app2.get_mode("default"),
                 app2.create_context(user_id=1, username="u"),

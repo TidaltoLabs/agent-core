@@ -295,7 +295,7 @@ async def test_turn_finalize_summary_phase_exit_gate_sink_and_guard_signals() ->
                 return GuardRefuse(
                     "BLOCKED",
                     "触发拦截",
-                    enriched_signals={"guard_source": "safety"},
+                    enriched_signals={"guardSource": "safety"},
                 )
             return GuardAllow()
 
@@ -355,7 +355,7 @@ async def test_turn_finalize_summary_phase_exit_gate_sink_and_guard_signals() ->
     refuse_telem = frames_refuse[-1].payload.telemetry  # type: ignore[union-attr]
     assert isinstance(refuse_telem, dict)
     assert refuse_telem["trace_tag"] == "from_first_guard"
-    assert refuse_telem["guard_source"] == "safety"
+    assert refuse_telem["guardSource"] == "safety"
 
 
 async def test_subagent_cancel_inheritance_emit_phase_flag_and_hitl_revise_directive() -> None:
@@ -428,7 +428,7 @@ async def test_subagent_cancel_inheritance_emit_phase_flag_and_hitl_revise_direc
     async def _always_cancelled() -> bool:
         return True
 
-    parent_ctx.extras["_is_cancelled"] = _always_cancelled
+    parent_ctx.is_cancelled_fn = _always_cancelled
     res_cancel = await runner_no_phase.run(
         SubagentSpec(title="取消子代理", goal="总结", system_prompt="sys"),
         mode,
