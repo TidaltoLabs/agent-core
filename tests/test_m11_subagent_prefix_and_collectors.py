@@ -168,7 +168,7 @@ async def test_subagent_static_prefix_and_recursion_guard_preserve_tools() -> No
             title="体重明细取证",
             goal="查询 2026 年体重明细",
             system_prompt="仅输出客观明细结论",
-            static_system_prefix=mode.system_prompt,
+            static_system_prefix="MAIN_STATIC_SYSTEM_PROMPT_V1",
             user_context_blocks=("当前日期：2026-12-14", "候选空间：org.weight_drilldown"),
             preserve_tool_prefix=True,
             delegate_tool_names=frozenset({"delegate_subtask"}),
