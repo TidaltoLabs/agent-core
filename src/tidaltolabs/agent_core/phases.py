@@ -599,47 +599,51 @@ class CallLlmPhaseHandler:
         )
 
         state.llm_calls += 1
-        if spec.stream_llm:
-            async for chunk in chat_client.stream(
-                llm_messages,
-                tools=effective_tools,
-                options=step_options,
-            ):
+        try:
+            if spec.stream_llm:
+                async for chunk in chat_client.stream(
+                    llm_messages,
+                    tools=effective_tools,
+                    options=step_options,
+                ):
+                    if await run.is_cancelled():
+                        cancelled_mid_stream = True
+                        break
+                    if chunk.kind == "thinking_delta" and chunk.delta:
+                        if think_started_at is None:
+                            think_started_at = time.monotonic()
+                        step_think_parts.append(chunk.delta)
+                        yield run.next_frame("thinking_delta", {"delta": chunk.delta})
+                    elif chunk.kind == "content_delta" and chunk.delta:
+                        if step_think_parts and not think_done_emitted:
+                            elapsed_ms = int((time.monotonic() - (think_started_at or time.monotonic())) * 1000)
+                            yield run.next_frame("thinking_delta", {"delta": "", "done": True, "elapsedMs": elapsed_ms})
+                            think_done_emitted = True
+                        step_text_parts.append(chunk.delta)
+                        yield run.next_frame("content_delta", {"delta": chunk.delta})
+                    elif chunk.kind == "done":
+                        step_tool_calls = chunk.tool_calls
+                        if chunk.usage is not None:
+                            step_usage = chunk.usage
+            else:
+                comp_resp = await chat_client.complete(
+                    llm_messages,
+                    tools=effective_tools,
+                    options=step_options,
+                )
                 if await run.is_cancelled():
                     cancelled_mid_stream = True
-                    break
-                if chunk.kind == "thinking_delta" and chunk.delta:
-                    if think_started_at is None:
-                        think_started_at = time.monotonic()
-                    step_think_parts.append(chunk.delta)
-                    yield run.next_frame("thinking_delta", {"delta": chunk.delta})
-                elif chunk.kind == "content_delta" and chunk.delta:
-                    if step_think_parts and not think_done_emitted:
-                        elapsed_ms = int((time.monotonic() - (think_started_at or time.monotonic())) * 1000)
-                        yield run.next_frame("thinking_delta", {"delta": "", "done": True, "elapsedMs": elapsed_ms})
-                        think_done_emitted = True
-                    step_text_parts.append(chunk.delta)
-                    yield run.next_frame("content_delta", {"delta": chunk.delta})
-                elif chunk.kind == "done":
-                    step_tool_calls = chunk.tool_calls
-                    if chunk.usage is not None:
-                        step_usage = chunk.usage
-        else:
-            comp_resp = await chat_client.complete(
-                llm_messages,
-                tools=effective_tools,
-                options=step_options,
-            )
-            if await run.is_cancelled():
-                cancelled_mid_stream = True
-            else:
-                if comp_resp.thinking:
-                    step_think_parts.append(comp_resp.thinking)
-                if comp_resp.content:
-                    step_text_parts.append(comp_resp.content)
-                    yield run.next_frame("content_delta", {"delta": comp_resp.content})
-                step_tool_calls = comp_resp.tool_calls
-                step_usage = comp_resp.usage
+                else:
+                    if comp_resp.thinking:
+                        step_think_parts.append(comp_resp.thinking)
+                    if comp_resp.content:
+                        step_text_parts.append(comp_resp.content)
+                        yield run.next_frame("content_delta", {"delta": comp_resp.content})
+                    step_tool_calls = comp_resp.tool_calls
+                    step_usage = comp_resp.usage
+        finally:
+            # 消费完成后立即清空瞬态尾注，避免带入下一步 pre_est 或后续轮次
+            state.ephemeral_tail_messages.clear()
 
         state.total_prompt_tokens += step_usage.prompt_tokens
         state.total_completion_tokens += step_usage.completion_tokens
@@ -838,7 +842,11 @@ class ExitGatePhaseHandler:
             ):
                 yield ev_frame
             gate_verdict = gate_box[0]
-            if isinstance(gate_verdict, ExitForceContinue) and run.exit_nudge_count < cfg.max_exit_nudges:
+            if (
+                isinstance(gate_verdict, ExitForceContinue)
+                and run.exit_nudge_count < cfg.max_exit_nudges
+                and step < run.max_steps
+            ):
                 run.exit_nudge_count += 1
                 state.retry_budget["exit_nudge"] = run.exit_nudge_count
                 if step_text:
@@ -924,30 +932,30 @@ class SynthesisPhaseHandler:
             chart_ids=chart_ids,
             extra_hard_rules=[notes] if notes else (),
         )
-        synth_client, synth_opts, synth_slot = await run.kernel._resolve_step_llm(
-            state=state,
-            is_synthesis=True,
-            default_slot=run.main_slot,
-        )
-        state.active_llm_slot = synth_slot
-        synth_provider_attr = getattr(getattr(synth_client, "model", None), "provider", None)
-        if isinstance(synth_provider_attr, str) and synth_provider_attr:
-            state.active_provider_id = synth_provider_attr
-        synth_hard_limit = run.kernel._budget_reconciler.compute_hard_limit(state, tools_tokens=0)
-        synth_messages, _ = run.kernel._compaction.enforce_overflow_guard(
-            state.messages + [LlmMessage.text("user", summary_prompt)],
-            hard_limit_tokens=synth_hard_limit,
-            ensure_pairing=True,
-        )
-
         synth_raw = ""
         streamed_deltas = False
         cancelled_in_synth = False
-        state.llm_calls += 1
-        if cfg.stream_synthesis and spec.stream_llm:
-            synth_parts: list[str] = []
-            synth_usage = TokenUsage()
-            try:
+        try:
+            synth_client, synth_opts, synth_slot = await run.kernel._resolve_step_llm(
+                state=state,
+                is_synthesis=True,
+                default_slot=run.main_slot,
+            )
+            state.active_llm_slot = synth_slot
+            synth_provider_attr = getattr(getattr(synth_client, "model", None), "provider", None)
+            if isinstance(synth_provider_attr, str) and synth_provider_attr:
+                state.active_provider_id = synth_provider_attr
+            synth_hard_limit = run.kernel._budget_reconciler.compute_hard_limit(state, tools_tokens=0)
+            synth_messages, _ = run.kernel._compaction.enforce_overflow_guard(
+                state.messages + [LlmMessage.text("user", summary_prompt)],
+                hard_limit_tokens=synth_hard_limit,
+                ensure_pairing=True,
+            )
+
+            state.llm_calls += 1
+            if cfg.stream_synthesis and spec.stream_llm:
+                synth_parts: list[str] = []
+                synth_usage = TokenUsage()
                 async for chunk in synth_client.stream(
                     synth_messages,
                     tools=(),
@@ -966,12 +974,7 @@ class SynthesisPhaseHandler:
                 state.total_completion_tokens += synth_usage.completion_tokens
                 state.total_cached_tokens += synth_usage.cached_tokens
                 synth_raw = "".join(synth_parts)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                synth_raw = ""
-        else:
-            try:
+            else:
                 resp = await synth_client.complete(
                     synth_messages,
                     tools=(),
@@ -984,10 +987,10 @@ class SynthesisPhaseHandler:
                     state.total_completion_tokens += resp.usage.completion_tokens
                     state.total_cached_tokens += resp.usage.cached_tokens
                     synth_raw = resp.content
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                synth_raw = ""
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            synth_raw = ""
 
         if cancelled_in_synth:
             if streamed_deltas:

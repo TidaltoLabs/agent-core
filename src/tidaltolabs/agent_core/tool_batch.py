@@ -286,6 +286,8 @@ class ToolBatchExecutor:
         step_end_payload = {
             "stepId": step_id,
             "status": "blocked",
+            "ok": False,
+            "toolCallId": tc.id,
             "latencyMs": latency_ms,
             "errorCode": verdict.error_code,
         }
@@ -428,6 +430,8 @@ class ToolBatchExecutor:
                     {
                         "stepId": ent["step_id"],
                         "status": "blocked",
+                        "ok": False,
+                        "toolCallId": ent["tc"].id,
                         "latencyMs": latency_ms,
                         "summary": summary_text,
                     },
@@ -538,6 +542,8 @@ class ToolBatchExecutor:
                             {
                                 "stepId": step_id,
                                 "status": "blocked",
+                                "ok": False,
+                                "toolCallId": tc.id,
                                 "latencyMs": int((time.monotonic() - t0) * 1000),
                                 "summary": "等待用户交互确认",
                             },

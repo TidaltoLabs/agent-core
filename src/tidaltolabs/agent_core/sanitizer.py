@@ -228,7 +228,10 @@ class TextSanitizer:
         for rule in self._rules:
             cleaned = rule.pattern.sub(rule.replacement, cleaned)
         if max_len > 0 and len(cleaned) > max_len:
-            return cleaned[:max_len] + self._truncate_suffix
+            suffix = self._truncate_suffix
+            if len(suffix) >= max_len:
+                return cleaned[:max_len]
+            return cleaned[: max_len - len(suffix)] + suffix
         return cleaned
 
     def sanitize_payload(

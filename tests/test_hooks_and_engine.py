@@ -666,3 +666,266 @@ async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
 
     await http_tool_client.aclose()
     await client.aclose()
+
+
+async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
+    """验证 b6-r2：KV 前缀守护、Tier2 顺序、尾注消费即清、步限与短路 step_end。"""
+    import time
+    from typing import Any
+
+    from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, LlmRouter
+
+    from tidaltolabs.agent_core import (
+        AgentContext,
+        BeforeToolHook,
+        CompactionConfig,
+        ContextBudgetReconciler,
+        LoopConfig,
+        PreExitGateHook,
+        StepLlmDirective,
+        TextSanitizer,
+        ToolBatchExecutor,
+        ToolProceed,
+        ToolShortCircuitErr,
+        ToolSpec,
+        TurnSpec,
+        TurnState,
+        canonical_args_key,
+    )
+
+    _ = canonical_args_key
+
+    # 1. TextSanitizer.sanitize_text(..., max_len=N) 严格 <= max_len
+    san = TextSanitizer()
+    short_out = san.sanitize_text("A" * 500, max_len=128)
+    assert len(short_out) <= 128
+    assert short_out.endswith("...[已截断]")
+    tiny_out = san.sanitize_text("A" * 50, max_len=4)
+    assert len(tiny_out) <= 4
+
+    # 2. ContextBudgetReconciler: 128K 窗口在 64K~79K 区间 Tier 2 不跳过 Tier 1 抢跑；32K 动态钳位
+    t2_calls = 0
+
+    def _compactor_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal t2_calls
+        t2_calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "浓缩摘要"}, "finish_reason": "stop"}]},
+        )
+
+    c_http = httpx.AsyncClient(transport=httpx.MockTransport(_compactor_handler))
+    router_128 = LlmRouter.from_dict(
+        {
+            "providers": {"p": {"base_url": "http://mock/v1", "api_key": "k"}},
+            "models": {
+                "m_big": {
+                    "provider": "p",
+                    "model_name": "m128",
+                    "kind": "chat",
+                    "api": "openai-completions",
+                    "context_window": 128_000,
+                },
+                "m_small": {
+                    "provider": "p",
+                    "model_name": "m32",
+                    "kind": "chat",
+                    "api": "openai-completions",
+                    "context_window": 32_000,
+                },
+            },
+            "slots": {
+                "chat.main": {"kind": "chat", "primary": "m_big"},
+                "chat.small": {"kind": "chat", "primary": "m_small"},
+            },
+        },
+        http_client=c_http,
+    )
+    app = AgentRuntimeApp(
+        llm=router_128,
+        compaction_config=CompactionConfig(
+            enable_tier1_pruning=True,
+            enable_tier2_summary=True,
+            micro_compact_trigger_tokens=80_000,
+            keep_recent_history_messages=2,
+        ),
+    )
+    app.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+    app.register_mode(ModeSpec(name="small", system_prompt="sys", model_slots={"main": "chat.small"}))
+    reconciler = ContextBudgetReconciler(app.compaction)
+
+    # 128K 下 ~70K tokens（tier=2 但 <80K）应零裁剪、零 Tier 2 摘要
+    big_tool_text = "x" * 100_000
+    msgs_70k = [
+        LlmMessage.text("system", "sys"),
+        LlmMessage.text("user", "u1"),
+        LlmMessage(role="assistant", blocks=(LlmContentBlock(type="tool_call", call_id="c1", name="t", arguments={}),)),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="c1", name="t", content=big_tool_text),),
+        ),
+        LlmMessage.text("user", "u2"),
+    ]
+    ctx_big = app.create_context(user_id="u1", username="u1")
+    st_big = TurnState(
+        spec=TurnSpec(mode=app._modes["default"], turn_input=TurnInput(message="hi")),
+        mode=app._modes["default"],
+        ctx=ctx_big,
+        messages=list(msgs_70k),
+        active_llm_slot="chat.main",
+    )
+    await reconciler.reconcile(st_big)
+    assert t2_calls == 0
+    assert st_big.rolling_summary is None
+
+    # 32K 小窗口 ~20K tokens（tier=2）：应解除 80K 锁死，允许 Tier 1 执行
+    small_tool_text = "y" * 62_000
+    msgs_20k = [
+        LlmMessage.text("system", "sys"),
+        LlmMessage.text("user", "u1"),
+        LlmMessage(role="assistant", blocks=(LlmContentBlock(type="tool_call", call_id="c1", name="t", arguments={}),)),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="c1", name="t", content=small_tool_text),),
+        ),
+        LlmMessage(role="assistant", blocks=(LlmContentBlock(type="tool_call", call_id="c2", name="t", arguments={}),)),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="c2", name="t", content=small_tool_text),),
+        ),
+        LlmMessage.text("user", "u2"),
+    ]
+    ctx_small = app.create_context(user_id="u1", username="u1")
+    st_small = TurnState(
+        spec=TurnSpec(mode=app._modes["small"], turn_input=TurnInput(message="hi")),
+        mode=app._modes["small"],
+        ctx=ctx_small,
+        messages=list(msgs_20k),
+        active_llm_slot="chat.small",
+    )
+    res_small = await reconciler.reconcile(st_small)
+    assert res_small is not None and res_small.changed is True
+
+    # 3. ToolBatchExecutor 短路 step_end 带 ok=False & toolCallId；ExitForceContinue 在 max_steps 不重跳回
+    class _AlwaysForceContinue(PreExitGateHook):
+        name = "force_cont"
+        order = 10
+
+        async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> Any:
+            return ExitForceContinue(nudge_message="再试一次")
+
+    class _ShortCircuitHook(BeforeToolHook):
+        name = "block_tool"
+        order = 5
+
+        async def before_tool(self, call: Any, spec: Any, mode: ModeSpec, ctx: AgentContext) -> Any:
+            if call.name == "echo_tool":
+                return ToolShortCircuitErr("POLICY_DENIED", "禁止调用")
+            return ToolProceed()
+
+    def _main_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        msgs = body["messages"]
+        if any(m.get("role") == "tool" for m in msgs):
+            return _sse_response([{"choices": [{"delta": {"content": "最终收口"}, "finish_reason": "stop"}]}])
+        return _sse_response(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_sc_1",
+                                        "type": "function",
+                                        "function": {"name": "echo_tool", "arguments": '{"msg":"x"}'},
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ]
+        )
+
+    c_main = httpx.AsyncClient(transport=httpx.MockTransport(_main_handler))
+    r_run = LlmRouter.from_dict(
+        {
+            "providers": {"p": {"base_url": "http://mock/v1", "api_key": "k"}},
+            "models": {"m": {"provider": "p", "model_name": "m", "kind": "chat", "api": "openai-completions"}},
+            "slots": {"chat.main": {"kind": "chat", "primary": "m"}},
+        },
+        http_client=c_main,
+    )
+
+    def _synth_bad_slot_clean(_sctx: Any, _m: ModeSpec, _c: AgentContext) -> StepLlmDirective:
+        return StepLlmDirective(slot="slot.does.not.exist", options=ChatOptions())
+
+    async def _echo_handler(_args: dict[str, Any], _ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="ok")
+
+    app2 = AgentRuntimeApp(llm=r_run)
+    app2.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+    app2.register_tool(
+        ToolSpec(
+            name="echo_tool",
+            description="echo",
+            parameters_schema={"type": "object", "properties": {"msg": {"type": "string"}}},
+            handler=_echo_handler,
+        )
+    )
+    app2.register_hook(_ShortCircuitHook())
+    app2.register_hook(_AlwaysForceContinue())
+
+    out_frames = [
+        f
+        async for f in app2.kernel.stream_spec(
+            TurnSpec(mode=app2._modes["default"], turn_input=TurnInput(message="触发工具与 max_steps"), max_steps=2),
+            app2.create_context(user_id="u1", username="u1"),
+        )
+    ]
+    blocked_ends = [
+        f for f in out_frames if f.event == "step_end" and getattr(f.payload, "status", None) == "blocked"
+    ]
+    assert len(blocked_ends) == 1
+    assert blocked_ends[0].payload.ok is False  # type: ignore[union-attr]
+    assert blocked_ends[0].payload.tool_call_id == "call_sc_1"  # type: ignore[union-attr]
+    assert not any(
+        f.event == "phase_changed" and getattr(f.payload, "reason", None) == "exit_nudge_retry"
+        for f in out_frames
+    )
+    assert out_frames[-1].event == "done"
+
+    # 验证 SynthesisPhaseHandler 在坏槽位下安全兜底
+    app3 = AgentRuntimeApp(llm=r_run, loop_config=LoopConfig(step_options_resolver=_synth_bad_slot_clean))
+    app3.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+    from tidaltolabs.agent_core.phases import SynthesisPhaseHandler, TurnRunContext
+
+    st_synth = TurnState(
+        spec=TurnSpec(mode=app3._modes["default"], turn_input=TurnInput(message="无法收口"), max_steps=1),
+        mode=app3._modes["default"],
+        ctx=app3.create_context(user_id="u1", username="u1"),
+        messages=[LlmMessage.text("system", "sys"), LlmMessage.text("user", "hi")],
+        phase="synthesis",
+        terminal_reason="max_steps",
+    )
+    run_ctx = TurnRunContext(
+        kernel=app3.kernel,
+        state=st_synth,
+        main_slot="chat.main",
+        max_steps=1,
+        turn_started=time.monotonic(),
+        batch_executor=ToolBatchExecutor(
+            registry=app3.registry,
+            pipeline=app3.pipeline,
+            compaction=app3.compaction,
+        ),
+    )
+    synth_frames = [f async for f in SynthesisPhaseHandler().handle(run_ctx)]
+    assert st_synth.phase == "finalize"
+    assert synth_frames
+
+    await c_http.aclose()
+    await c_main.aclose()

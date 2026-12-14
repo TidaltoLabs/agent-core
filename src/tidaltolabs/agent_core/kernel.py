@@ -562,22 +562,31 @@ class ContextBudgetReconciler:
         )
         state.budget_tier = tier
 
-        # KV 前缀缓存守护：在未达硬水位（tier < 3）且消息量仍低于 micro_compact_trigger_tokens 时，
-        # 禁止 Tier 1 抢跑裁剪历史工具输出，确保 0 ~ micro_compact_trigger_tokens 区间零误剪
+        # KV 前缀缓存守护：
+        # - 大窗口（window > base_micro_trigger）在 tier < 3 且仍低于 base_micro_trigger（默认 80K）时，
+        #   禁止 Tier 1 与 Tier 2 抢跑改写前缀，确保 0 ~ 80K 区间 KV 前缀缓存零误剪；
+        # - 小窗口（如 32K <= 80K）动态钳位有效水印至 min(base_micro_trigger, int(window * mid_budget_ratio))，
+        #   避免挡死低成本 Tier 1 而使高成本 Tier 2 提前介入。
         raw_micro_override = state.spec.micro_compact_trigger_tokens
-        micro_trigger = max(
+        base_micro_trigger = max(
             64,
             int(raw_micro_override if raw_micro_override is not None else cfg.micro_compact_trigger_tokens),
         )
-        tier1_allowed_by_watermark = msg_tokens >= micro_trigger or tier >= 3
+        eff_micro_trigger = (
+            base_micro_trigger
+            if window > base_micro_trigger
+            else min(base_micro_trigger, max(64, int(window * cfg.mid_budget_ratio)))
+        )
+        tier1_allowed_by_watermark = msg_tokens >= eff_micro_trigger or tier >= 3
 
         if cfg.enable_tier1_pruning and tier >= 1 and tier1_allowed_by_watermark and state.tier1_compaction_helped_last:
             keep_rounds = cfg.tightened_keep_tool_rounds if tier == 1 else max(1, cfg.tightened_keep_tool_rounds - 1)
+            before_pruned_tokens = estimate_messages_tokens(state.messages)
             pruned, p_cnt = apply_active_window_pruning(state.messages, keep_recent_tool_rounds=keep_rounds)
             if p_cnt > 0:
                 after_pruned_tokens = estimate_messages_tokens(pruned)
                 state.tier1_compaction_helped_last = compaction_helped(
-                    msg_tokens,
+                    before_pruned_tokens,
                     after_pruned_tokens,
                     min_gain_ratio=cfg.min_compact_gain_ratio,
                 )
@@ -616,6 +625,7 @@ class ContextBudgetReconciler:
         if (
             cfg.enable_tier2_summary
             and tier >= 2
+            and tier1_allowed_by_watermark
             and not state.tier2_compaction_failed
             and state.tier2_compaction_helped_last
             and len(non_sys) > keep_recent
@@ -751,7 +761,9 @@ class ThinkingPolicyReconciler:
         )
         eff = base_enable
         if self._cfg.thinking_policy is not None:
-            est_tokens = estimate_messages_tokens(state.messages)
+            est_tokens = estimate_messages_tokens(state.messages) + estimate_messages_tokens(
+                state.ephemeral_tail_messages
+            )
             eff = self._cfg.thinking_policy.should_enable_thinking(
                 base_enable=base_enable,
                 step=max(1, state.step),
@@ -909,7 +921,7 @@ class ReconcileLoopKernel:
         default_slot: str,
     ) -> tuple[Any, ChatOptions, str]:
         """解析单步推理或收口总结使用的模型客户端、ChatOptions 与真实生效槽位。"""
-        est_tokens = estimate_messages_tokens(state.messages)
+        est_tokens = estimate_messages_tokens(state.messages) + estimate_messages_tokens(state.ephemeral_tail_messages)
         base_enable = state.effective_enable_thinking if not is_synthesis else False
         if self._cfg.step_options_resolver is not None:
             step_ctx = StepOptionsContext(
