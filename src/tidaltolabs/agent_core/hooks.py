@@ -16,6 +16,7 @@ from tidaltolabs.agent_llm import DecisionQuestion
 from tidaltolabs.agent_protocol import (
     HitlOption,
     HitlRequestPayload,
+    TurnPhase,
     strip_dangling_artifact_placeholders,
     strip_dangling_chart_placeholders,
 )
@@ -247,6 +248,7 @@ class TurnFinalizeOutcome:
     emit_override_delta: bool = True
     telemetry_patch: dict[str, Any] = field(default_factory=dict)
     extra_done_fields: dict[str, Any] = field(default_factory=dict)
+    terminal_phase_override: TurnPhase | None = None
 
 
 class TurnFinalizeHook(Protocol):
@@ -563,6 +565,7 @@ class DecisionPipeline:
         merged = TurnFinalizeOutcome()
         cur_text = summary.final_text
         cur_telemetry = dict(summary.telemetry)
+        cur_phase = summary.phase
         for hook in self.turn_finalizers:
             cur_summary = TurnSummary(
                 final_text=cur_text,
@@ -573,7 +576,7 @@ class DecisionPipeline:
                 executed_tool_steps=summary.executed_tool_steps,
                 telemetry=cur_telemetry,
                 reason_detail=summary.reason_detail,
-                phase=summary.phase,
+                phase=cur_phase,
                 transitions=summary.transitions,
                 compacted_layers=summary.compacted_layers,
             )
@@ -606,6 +609,9 @@ class DecisionPipeline:
                 cur_text = part.final_text_override
                 merged.final_text_override = part.final_text_override
                 merged.emit_override_delta = part.emit_override_delta
+            if part.terminal_phase_override is not None:
+                merged.terminal_phase_override = part.terminal_phase_override
+                cur_phase = part.terminal_phase_override
         return merged
 
     async def run_turn_error_hooks(

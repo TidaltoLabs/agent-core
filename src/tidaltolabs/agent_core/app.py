@@ -8,6 +8,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from tidaltolabs.agent_llm import LlmRouter
@@ -39,12 +40,31 @@ from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec, lo
 
 @dataclass(frozen=True)
 class ArtifactResult:
-    """异步执行点生成的产出描述。"""
+    """异步执行点生成的产出描述（支持内存 bytes 或磁盘临时文件零内存落盘二选一）。"""
 
     filename: str
     mime_type: str
-    content: bytes
+    content: bytes | None = None
     summary_payload: dict[str, Any] = field(default_factory=dict)
+    file_path: Path | None = None
+    delete_source_after_save: bool = False
+
+    def __post_init__(self) -> None:
+        if self.file_path is not None and not isinstance(self.file_path, Path):
+            object.__setattr__(self, "file_path", Path(self.file_path))
+        has_content = self.content is not None  # b"" 为合法空字节产物，严禁 falsy 判空
+        has_file = self.file_path is not None
+        if not has_content and not has_file:
+            raise ValueError("ArtifactResult 必须提供 content 或 file_path 之一")
+        if has_content and has_file:
+            raise ValueError("ArtifactResult 的 content 与 file_path 互斥，不可同时指定")
+        if self.delete_source_after_save and not has_file:
+            raise ValueError("delete_source_after_save=True 仅允许在提供 file_path 时启用")
+
+    @property
+    def is_file_backed(self) -> bool:
+        """标识当前产出是否由磁盘临时文件零内存承载。"""
+        return self.file_path is not None
 
 
 class AsyncExecutionHandler(Protocol):

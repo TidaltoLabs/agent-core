@@ -97,6 +97,7 @@ class AgentContext:
     executed_tool_steps: int = 0
     emitted_chart_ids: set[str] = field(default_factory=set)
     emitted_artifact_ids: set[str] = field(default_factory=set)
+    emitted_task_uids: set[str] = field(default_factory=set)
     seen_tool_result_hashes: set[str] = field(default_factory=set)
     hitl_approval_consumed: bool = False
     pack_router_scores: dict[str, float] = field(default_factory=dict)

@@ -1,6 +1,12 @@
 # CHANGELOG
 
-## [1.0.0-beta.6] - Unreleased
+## [1.0.0-beta.7] - Unreleased
+
+### 新增与增强
+- **零内存文件产物契约（`app.py`）**：`ArtifactResult` 保持前 4 字段顺序完全向后兼容，支持 `content: bytes` 与 `file_path: Path`（及 `delete_source_after_save`）严格互斥（`b""` 视为有效字节内容），新增 `is_file_backed` 属性；
+- **异步任务去重与终态覆写接缝（`context.py` / `hooks.py` / `phases.py`）**：`AgentContext` 新增 `emitted_task_uids` 由 `next_frame` 自动登记并在 `emit_finalizers_and_done` 去重；`TurnFinalizeOutcome` 新增 `terminal_phase_override` 经 `validate_transition` 校验后支持终态钩子合法覆写至 `parked_hitl` 等协议终态。
+
+## [1.0.0-beta.6] - 2026-12-14
 
 ### 破坏性清理与 RC API 冻结准备
 - **强类型 `AgentContext` 收口 17 项魔法键（`C34`/`C35`）**：

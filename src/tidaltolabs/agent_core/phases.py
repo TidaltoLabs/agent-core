@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage, TokenUsage
 from tidaltolabs.agent_protocol import (
+    AsyncTaskCreatedPayload,
     ChartArtifactPayload,
     CustomArtifactPayload,
     SseEventFrame,
     TurnPhase,
     build_sse_frame,
+    validate_transition,
 )
 
 from tidaltolabs.agent_core.compaction import estimate_messages_tokens
@@ -84,6 +86,8 @@ class TurnRunContext:
             self.state.ctx.emitted_artifact_ids.add(frame.payload.artifact_id)
             if frame.payload.artifact_type:
                 self.state.ctx.emitted_artifact_ids.add(f"{frame.payload.artifact_type}:{frame.payload.artifact_id}")
+        elif isinstance(frame.payload, AsyncTaskCreatedPayload) and frame.payload.task_uid:
+            self.state.ctx.emitted_task_uids.add(frame.payload.task_uid)
         return frame
 
     async def is_cancelled(self) -> bool:
@@ -229,6 +233,9 @@ class TurnRunContext:
             ):
                 yield ev_frame
             fin_out = fin_box[0]
+            if fin_out.terminal_phase_override is not None:
+                validate_transition(self.state.phase, fin_out.terminal_phase_override)
+                terminal_phase = fin_out.terminal_phase_override
             if fin_out.final_text_override is not None and fin_out.final_text_override != final_text:
                 eff_final_text = fin_out.final_text_override
                 if fin_out.emit_override_delta:
@@ -239,6 +246,10 @@ class TurnRunContext:
             for extra_ev in fin_out.extra_events:
                 ev_type = str(extra_ev.get("event") or "custom_artifact")
                 ev_payload = dict(extra_ev.get("data") or extra_ev)
+                if ev_type == "async_task_created":
+                    raw_uid = str(ev_payload.get("taskUid") or "").strip()
+                    if raw_uid and raw_uid in ctx.emitted_task_uids:
+                        continue
                 yield self.next_frame(ev_type, ev_payload)
             if fin_out.telemetry_patch:
                 eff_telemetry.update(fin_out.telemetry_patch)
@@ -249,9 +260,14 @@ class TurnRunContext:
             await self.persist([LlmMessage.text("assistant", eff_final_text)], "final_answer")
 
         if self.state.phase != terminal_phase:
+            transition_reason = (
+                "turn_cancelled"
+                if terminal_phase == "cancelled"
+                else ("hitl_paused" if terminal_phase == "parked_hitl" and finish_reason == "stop" else finish_reason)
+            )
             p_frame = await self.transition(
                 terminal_phase,
-                reason="turn_cancelled" if terminal_phase == "cancelled" else finish_reason,
+                reason=transition_reason,
             )
             if p_frame is not None:
                 yield p_frame
