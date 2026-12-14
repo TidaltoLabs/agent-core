@@ -159,6 +159,7 @@ from tidaltolabs.agent_core.sanitizer import (
 )
 from tidaltolabs.agent_core.subagent import (
     PolymorphicSubtaskDispatcher,
+    SubagentArtifactCollector,
     SubagentFrameProjector,
     SubagentResult,
     SubagentRunner,
@@ -191,7 +192,7 @@ from tidaltolabs.agent_core.validation import (
     validate_tool_arguments,
 )
 
-__version__ = "1.0.0b4"
+__version__ = "1.0.0b5"
 
 __all__ = [
     "__version__",
@@ -288,6 +289,7 @@ __all__ = [
     "StepPresentation",
     "StepPresentationResolver",
     "StructuredFallbackBuilder",
+    "SubagentArtifactCollector",
     "SubagentFrameProjector",
     "SubagentResult",
     "SubagentRunner",

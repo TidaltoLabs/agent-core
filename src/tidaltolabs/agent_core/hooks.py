@@ -339,6 +339,18 @@ class DecisionPipeline:
             self.turn_error_hooks.append(hook)
             self.turn_error_hooks.sort(key=lambda h: getattr(h, "order", 100))
 
+    def clone(self) -> DecisionPipeline:
+        """浅复制当前责任链（各阶段列表独立），便于子代理按单次运行追加局部 Hook 且零并发竞态。"""
+        copied = DecisionPipeline()
+        copied.pre_turn_guards = list(self.pre_turn_guards)
+        copied.turn_routers = list(self.turn_routers)
+        copied.before_tool_hooks = list(self.before_tool_hooks)
+        copied.after_tool_hooks = list(self.after_tool_hooks)
+        copied.pre_exit_gates = list(self.pre_exit_gates)
+        copied.turn_finalizers = list(self.turn_finalizers)
+        copied.turn_error_hooks = list(self.turn_error_hooks)
+        return copied
+
     async def run_pre_turn_guards(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
         merged_signals: dict[str, Any] = {}
         for hook in self.pre_turn_guards:

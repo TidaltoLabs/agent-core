@@ -453,7 +453,10 @@ class RoutePhaseHandler:
             if spec.system_prompt_override is not None
             else mode.resolve_system_prompt(ctx)
         )
-        suffix_blocks = list(run.user_directives)
+        suffix_blocks = [
+            *(b for b in spec.initial_user_suffix_blocks if str(b or "").strip()),
+            *run.user_directives,
+        ]
         if turn.hitl_resolution is not None:
             h_res: HitlResolution = turn.hitl_resolution
             parts = [

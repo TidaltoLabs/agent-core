@@ -313,7 +313,7 @@ class McpToolAdapter:
                 "params": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "tidaltolabs-agent-core", "version": "1.0.0b4"},
+                    "clientInfo": {"name": "tidaltolabs-agent-core", "version": "1.0.0b5"},
                 },
             }
             resp, data_obj = await self._post_jsonrpc(init_payload, ctx, scope_key)

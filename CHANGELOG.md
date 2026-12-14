@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [1.0.0-beta.5] - 2026-12-14
+
+### 新增与加固
+- **Subagent 静态前缀 KV 缓存复用与防递归守卫（`subagent.py` / `kernel.py` / `phases.py`）**：
+  - `TurnSpec` 新增 `initial_user_suffix_blocks: tuple[str, ...] = ()`，由 `RoutePhaseHandler` 并入首轮 `user` 尾部，确保 `run_turn_routers=False` 的子代理也能承载易变指令与上下文而不污染 `system[0]`；
+  - `SubagentSpec` 新增 `static_system_prefix`、`user_context_blocks`、`preserve_tool_prefix`（对齐主循环 `active_packs`/`extra_tool_names` 与 `ToolGraph` 注解，通过每任务隔离挂载的 `_SubagentRecursionGuardHook` 拦截 `SUBAGENT_RECURSION_FORBIDDEN`）与 `artifact_collectors`；
+  - 新增 `SubagentArtifactCollector` 协议与 `SubagentResult.artifacts`（支持单收集器异常隔离、并发隔离并经 `PolymorphicSubtaskDispatcher.build_tool` 与 `AgentRuntimeApp.register_subagent_tool` 透传）；
+- **内核克隆与轮次隔离原语（`kernel.py` / `hooks.py`）**：
+  - 新增 `DecisionPipeline.clone()` 与 `ReconcileLoopKernel.with_pipeline(pipeline)`（完整继承注册表、配置、`ToolGraph`、跃迁监听器与自定义协调器）；
+  - `ReconcileLoopKernel.stream_spec` 按轮次注入并还原 `ctx.extras["_turn_id"]`，供下游钩子实现轮次级状态隔离。
+
 ## [1.0.0-beta.4] - 2026-12-13
 
 ### 新增与加固

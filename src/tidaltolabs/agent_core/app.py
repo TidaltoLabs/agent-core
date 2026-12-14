@@ -300,6 +300,7 @@ class AgentRuntimeApp:
                     "steps": res.steps,
                     "routedPacks": list(res.routed_packs),
                     "routingMode": res.routing_mode,
+                    "artifacts": dict(res.artifacts),
                 },
             )
 

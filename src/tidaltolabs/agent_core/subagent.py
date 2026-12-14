@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_llm import DecisionQuestion
 from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import ContextGovernance
-from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnInput
-from tidaltolabs.agent_core.hooks import DecisionPipeline
+from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult, TurnInput
+from tidaltolabs.agent_core.hooks import (
+    AfterToolOutcome,
+    BeforeToolVerdict,
+    DecisionPipeline,
+    FailurePolicy,
+    ToolProceed,
+    ToolShortCircuitErr,
+)
 from tidaltolabs.agent_core.kernel import (
     LoopConfig,
     ReconcileLoopKernel,
@@ -28,6 +37,84 @@ from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.tools import ToolRegistry, ToolSpec, local_tool
 
 SubagentEventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
+logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class SubagentArtifactCollector(Protocol):
+    """子代理工具产物收集器扩展点：以并发隔离方式监听子代理工具结果并汇总结构化产物。"""
+
+    def on_tool_result(
+        self,
+        call: ToolCallRequest,
+        result: ToolResult,
+        ctx: AgentContext,
+    ) -> None | Awaitable[None]:
+        """每次子代理工具执行完毕后回调。"""
+        ...
+
+    def finalize(self, ctx: AgentContext) -> Mapping[str, Any]:
+        """子代理收口时返回需合入 `SubagentResult.artifacts` 的结构化产物映射。"""
+        ...
+
+
+class _SubagentRecursionGuardHook:
+    """当开启 `preserve_tool_prefix=True` 时，在工具执行前硬阻断委派递归调用而不破坏工具 Schema 前缀。"""
+
+    order: int = 1
+    failure_policy: FailurePolicy = "fail_closed"
+
+    def __init__(self, forbidden_tool_names: frozenset[str]) -> None:
+        self._forbidden = frozenset(forbidden_tool_names)
+
+    async def before_tool(
+        self,
+        call: ToolCallRequest,
+        spec: ToolSpec | None,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> BeforeToolVerdict:
+        _ = spec, mode, ctx
+        if call.name in self._forbidden:
+            return ToolShortCircuitErr(
+                error_code="SUBAGENT_RECURSION_FORBIDDEN",
+                hint=f"子代理禁止嵌套调用委派工具「{call.name}」，请直接使用已有只读工具完成当前子目标。",
+            )
+        return ToolProceed()
+
+
+class _SubagentArtifactCollectorHook:
+    """将一组 `SubagentArtifactCollector` 桥接至内核标准 `AfterToolHook` 责任链。"""
+
+    order: int = 90
+    failure_policy: FailurePolicy = "fail_open"
+
+    def __init__(self, collectors: Sequence[SubagentArtifactCollector]) -> None:
+        self._collectors = tuple(collectors)
+
+    async def after_tool(
+        self,
+        call: ToolCallRequest,
+        result: ToolResult,
+        spec: ToolSpec | None,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> AfterToolOutcome:
+        _ = spec, mode
+        for collector in self._collectors:
+            try:
+                maybe = collector.on_tool_result(call, result, ctx)
+                if inspect.isawaitable(maybe):
+                    await maybe
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "[agent-core] SubagentArtifactCollector %s 执行异常已隔离",
+                    type(collector).__name__,
+                    exc_info=True,
+                )
+        return AfterToolOutcome(observation_text=result.text)
 
 
 @dataclass(frozen=True)
@@ -47,6 +134,10 @@ class SubagentSpec:
     enable_thinking: bool = False
     timeout_sec: float = 60.0
     enable_decision_quality_guard: bool = True
+    static_system_prefix: str | None = None
+    user_context_blocks: tuple[str, ...] = ()
+    preserve_tool_prefix: bool = False
+    artifact_collectors: tuple[SubagentArtifactCollector, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +152,7 @@ class SubagentResult:
     latency_ms: int = 0
     usage: dict[str, int] = field(default_factory=dict)
     cancelled: bool = False
+    artifacts: dict[str, Any] = field(default_factory=dict)
 
 
 class SubagentFrameProjector:
@@ -223,6 +315,7 @@ class SubagentRunner:
         step_presentation_resolver: StepPresentationResolver | None = None,
         kernel: ReconcileLoopKernel | None = None,
         emit_phase_changed: bool = True,
+        artifact_collectors: Sequence[SubagentArtifactCollector] = (),
     ) -> None:
         self._registry = registry
         self._compaction = compaction or ContextGovernance()
@@ -230,16 +323,19 @@ class SubagentRunner:
         self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1)
         self._surface_guard = surface_guard or OutputSurfaceGuard()
         self._emit_phase_changed = emit_phase_changed
+        self._artifact_collectors = tuple(artifact_collectors)
+        self._loop_config = LoopConfig(
+            output_retry_policy=self._retry_policy,
+            surface_guard=self._surface_guard,
+            step_options_resolver=step_options_resolver,
+            step_presentation_resolver=step_presentation_resolver,
+        )
+        self._external_kernel = kernel
         self._kernel = kernel or ReconcileLoopKernel(
             registry=self._registry,
             pipeline=self._pipeline,
             compaction=self._compaction,
-            config=LoopConfig(
-                output_retry_policy=self._retry_policy,
-                surface_guard=self._surface_guard,
-                step_options_resolver=step_options_resolver,
-                step_presentation_resolver=step_presentation_resolver,
-            ),
+            config=self._loop_config,
         )
 
     async def _select_tools(
@@ -248,6 +344,37 @@ class SubagentRunner:
         mode: ModeSpec,
         ctx: AgentContext,
     ) -> tuple[list[ToolSpec], tuple[str, ...], str]:
+        if spec.preserve_tool_prefix:
+            # 开启 KV 前缀保护：对齐主循环当前可见工具集合（含渐进披露 active_packs/extra_tool_names），
+            # 委派防递归改由 BeforeToolHook 拦截，确保 tools 前缀与主循环字节一致
+            raw_packs = ctx.metadata.get("active_packs")
+            raw_extra = ctx.metadata.get("extra_tool_names")
+            active_packs = (
+                set(raw_packs)
+                if isinstance(raw_packs, (list, set, tuple, frozenset)) and raw_packs
+                else None
+            )
+            extra_names = (
+                {str(n) for n in raw_extra if str(n)}
+                if isinstance(raw_extra, (list, set, tuple, frozenset)) and raw_extra
+                else set()
+            )
+            if active_packs is None and not extra_names:
+                preserved = self._registry.list_tools(mode, ctx)
+            else:
+                preserved = []
+                seen_names: set[str] = set()
+                if active_packs is not None:
+                    for item in self._registry.list_tools(mode, ctx, packs=active_packs):
+                        if item.name not in seen_names:
+                            preserved.append(item)
+                            seen_names.add(item.name)
+                if extra_names:
+                    for item in self._registry.list_tools(mode, ctx):
+                        if item.name in extra_names and item.name not in seen_names:
+                            preserved.append(item)
+                            seen_names.add(item.name)
+            return preserved, (), "preserved_prefix"
         full_specs = self._registry.list_tools(
             mode,
             ctx,
@@ -393,18 +520,31 @@ class SubagentRunner:
         if sub_slot not in child_ctx.llm.config.slots and main_slot in child_ctx.llm.config.slots:
             sub_slot = main_slot
 
+        # 构造静态系统前缀与下沉至 user 尾部的动态指令块，保护 vLLM 前缀 KV 缓存复用
+        user_suffix_blocks: list[str] = []
+        if spec.static_system_prefix is not None and spec.static_system_prefix.strip():
+            effective_system_prompt = spec.static_system_prefix
+            if str(spec.system_prompt or "").strip():
+                user_suffix_blocks.append(f"【子任务执行约束】\n{spec.system_prompt.strip()}")
+        else:
+            effective_system_prompt = spec.system_prompt
+        for blk in spec.user_context_blocks:
+            if str(blk or "").strip():
+                user_suffix_blocks.append(str(blk).strip())
+
+        effective_excluded = frozenset() if spec.preserve_tool_prefix else spec.delegate_tool_names
         turn_spec = TurnSpec(
             turn_input=TurnInput(
                 message=f"子任务标题：{spec.title}\n子任务目标：{spec.goal}",
                 mode=mode.name,
             ),
             mode=mode,
-            system_prompt_override=spec.system_prompt,
+            system_prompt_override=effective_system_prompt,
             max_steps=max(1, spec.max_steps),
             default_slot=sub_slot,
             enable_thinking=spec.enable_thinking,
             locked_tools=visible_specs,
-            excluded_tool_names=spec.delegate_tool_names,
+            excluded_tool_names=effective_excluded,
             is_subagent=True,
             stream_llm=False,
             allow_hitl=False,
@@ -415,7 +555,39 @@ class SubagentRunner:
             emit_run_started=True,
             budget_nudge_enabled=False,
             synthesis_prompt_override="子任务步数已达上限，请直接总结已取得的结果。",
+            initial_user_suffix_blocks=tuple(user_suffix_blocks),
         )
+
+        # 按单次子任务隔离构造 Hook 责任链（完整继承外部内核配置、ToolGraph、监听器与自定义协调器）
+        run_collectors = (*self._artifact_collectors, *spec.artifact_collectors)
+        needs_per_run_hooks = bool(
+            (spec.preserve_tool_prefix and spec.delegate_tool_names) or run_collectors
+        )
+        base_kernel = self._external_kernel or self._kernel
+        run_kernel = base_kernel
+        if needs_per_run_hooks:
+            per_run_pipeline = base_kernel._pipeline.clone()
+            if spec.preserve_tool_prefix and spec.delegate_tool_names:
+                per_run_pipeline.register(_SubagentRecursionGuardHook(spec.delegate_tool_names))
+            if run_collectors:
+                per_run_pipeline.register(_SubagentArtifactCollectorHook(run_collectors))
+            run_kernel = base_kernel.with_pipeline(per_run_pipeline)
+
+        def _collect_artifacts() -> dict[str, Any]:
+            merged: dict[str, Any] = {}
+            for collector in run_collectors:
+                try:
+                    data = collector.finalize(child_ctx)
+                except Exception:
+                    logger.warning(
+                        "[agent-core] SubagentArtifactCollector %s finalize 异常已隔离",
+                        type(collector).__name__,
+                        exc_info=True,
+                    )
+                    continue
+                if isinstance(data, Mapping):
+                    merged.update(data)
+            return merged
 
         projector = SubagentFrameProjector(
             subagent_id=subagent_id,
@@ -425,7 +597,7 @@ class SubagentRunner:
             emit_phase_changed=self._emit_phase_changed,
         )
         try:
-            async for frame in self._kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled):
+            async for frame in run_kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled):
                 await projector.handle_frame(frame)
         except asyncio.CancelledError:
             raise
@@ -438,8 +610,10 @@ class SubagentRunner:
                 routing_mode=routing_mode,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 usage=projector.usage,
+                artifacts=_collect_artifacts(),
             )
 
+        collected_artifacts = _collect_artifacts()
         latency_ms = int((time.monotonic() - started) * 1000)
         if projector.finish_reason == "cancelled":
             return SubagentResult(
@@ -451,6 +625,7 @@ class SubagentRunner:
                 latency_ms=latency_ms,
                 usage=projector.usage,
                 cancelled=True,
+                artifacts=collected_artifacts,
             )
 
         if projector.failed:
@@ -463,6 +638,7 @@ class SubagentRunner:
                 routing_mode=routing_mode,
                 latency_ms=latency_ms,
                 usage=projector.usage,
+                artifacts=collected_artifacts,
             )
 
         final_text = projector.final_text
@@ -483,6 +659,7 @@ class SubagentRunner:
             routing_mode=routing_mode,
             latency_ms=latency_ms,
             usage=projector.usage,
+            artifacts=collected_artifacts,
         )
 
 
@@ -541,6 +718,10 @@ class PolymorphicSubtaskDispatcher:
                 enable_thinking=tpl.enable_thinking,
                 timeout_sec=tpl.timeout_sec,
                 enable_decision_quality_guard=tpl.enable_decision_quality_guard,
+                static_system_prefix=tpl.static_system_prefix,
+                user_context_blocks=tpl.user_context_blocks,
+                preserve_tool_prefix=tpl.preserve_tool_prefix,
+                artifact_collectors=tpl.artifact_collectors,
             )
             if tpl is not None
             else SubagentSpec(
@@ -614,6 +795,7 @@ class PolymorphicSubtaskDispatcher:
                     "routedPacks": list(res.routed_packs),
                     "routingMode": res.routing_mode,
                     "usage": dict(res.usage),
+                    "artifacts": dict(res.artifacts),
                 },
             )
 

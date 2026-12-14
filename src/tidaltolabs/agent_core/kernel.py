@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -187,6 +188,7 @@ class TurnSpec:
     budget_nudge_enabled: bool = True
     synthesis_prompt_override: str | None = None
     context_window: int | None = None
+    initial_user_suffix_blocks: tuple[str, ...] = ()
 
 
 @dataclass
@@ -890,6 +892,7 @@ class ReconcileLoopKernel:
             ProtocolPairingReconciler(),
             ThinkingPolicyReconciler(self._cfg),
         ]
+        self._custom_reconcilers: list[StateReconciler] = []
         for rec in reconcilers:
             self.register_reconciler(rec)
         self._transition_listeners: list[TransitionListener] = list(transition_listeners)
@@ -911,8 +914,21 @@ class ReconcileLoopKernel:
 
     def register_reconciler(self, reconciler: StateReconciler) -> None:
         """注册自定义 `StateReconciler` 并按 `order` 排序。"""
+        self._custom_reconcilers.append(reconciler)
         self._reconcilers.append(reconciler)
         self._reconcilers.sort(key=lambda r: getattr(r, "order", 100))
+
+    def with_pipeline(self, pipeline: DecisionPipeline) -> ReconcileLoopKernel:
+        """基于当前内核完整继承注册表、配置、ToolGraph、监听器与自定义协调器，仅替换 Hook 责任链。"""
+        return ReconcileLoopKernel(
+            registry=self._registry,
+            pipeline=pipeline,
+            compaction=self._compaction,
+            config=self._cfg,
+            reconcilers=tuple(self._custom_reconcilers),
+            transition_listeners=tuple(self._transition_listeners),
+            tool_graph=self._tool_graph,
+        )
 
     def add_transition_listener(self, listener: TransitionListener) -> None:
         """添加阶段跃迁监听器（幂等去重）。"""
@@ -1061,14 +1077,17 @@ class ReconcileLoopKernel:
             on_step_persisted_fn=on_step_persisted,
         )
 
-        # 向 ctx.extras 注入当前取消探测回调与真实 ModeSpec（供子代理及元工具安全读取）
+        # 向 ctx.extras 注入当前取消探测回调、真实 ModeSpec 与单轮唯一 _turn_id（供子代理及钩子按轮次隔离状态）
         had_cancel_key = "_is_cancelled" in ctx.extras
         prev_cancel_val = ctx.extras.get("_is_cancelled")
         had_mode_key = "_active_mode_spec" in ctx.extras
         prev_mode_val = ctx.extras.get("_active_mode_spec")
+        had_turn_id_key = "_turn_id" in ctx.extras
+        prev_turn_id_val = ctx.extras.get("_turn_id")
         if is_cancelled is not None:
             ctx.extras["_is_cancelled"] = is_cancelled
         ctx.extras["_active_mode_spec"] = mode
+        ctx.extras["_turn_id"] = uuid.uuid4().hex[:12]
 
         try:
             while state.phase not in TERMINAL_TURN_PHASES:
@@ -1112,6 +1131,10 @@ class ReconcileLoopKernel:
                 ctx.extras["_active_mode_spec"] = prev_mode_val
             else:
                 ctx.extras.pop("_active_mode_spec", None)
+            if had_turn_id_key:
+                ctx.extras["_turn_id"] = prev_turn_id_val
+            else:
+                ctx.extras.pop("_turn_id", None)
 
 
 __all__ = [
