@@ -182,7 +182,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "1.0.0b7"
+    assert pkg.__version__ == "1.0.0b8"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
@@ -454,3 +454,75 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
 
     await poly_app.aclose()
     await app.aclose()
+
+
+async def test_subagent_projector_isomorphic_four_fields() -> None:
+    """验证 SubagentFrameProjector 实时透传 stepIndex/phase/category/resultSummary 且通过协议强校验。"""
+    from tidaltolabs.agent_protocol import (
+        SseEventFrame,
+        StepEndPayload,
+        StepStartPayload,
+        SubagentStepPayload,
+    )
+
+    from tidaltolabs.agent_core import SubagentFrameProjector
+
+    emitted: list[tuple[str, dict[str, object]]] = []
+
+    async def _capture(ev: str, payload: dict[str, object]) -> None:
+        emitted.append((ev, payload))
+
+    proj = SubagentFrameProjector(
+        subagent_id="sub_iso",
+        subagent_title="同构分析",
+        parent_step_id="step_main_1",
+        event_callback=_capture,
+    )
+
+    await proj.handle_frame(
+        SseEventFrame(
+            event="step_start",
+            seq=1,
+            payload=StepStartPayload(
+                seq=1,
+                step_id="inner_1",
+                tool_name="ws_run_sql",
+                title="查询明细",
+                step_index=2,
+                phase="execute_query",
+                category="data_query",
+                args_summary={"limit": 50},
+            ),
+        )
+    )
+    await proj.handle_frame(
+        SseEventFrame(
+            event="step_end",
+            seq=2,
+            payload=StepEndPayload(
+                seq=2,
+                step_id="inner_1",
+                status="ok",
+                latency_ms=18,
+                summary="命中 50 行",
+                ok=True,
+                result_summary={"rowCount": 50, "truncated": False},
+            ),
+        )
+    )
+
+    assert len(emitted) == 2
+    ev1, p1 = emitted[0]
+    ev2, p2 = emitted[1]
+    assert ev1 == "subagent_step" and ev2 == "subagent_step"
+
+    parsed_start = SubagentStepPayload.model_validate({"seq": 10, **p1})
+    parsed_end = SubagentStepPayload.model_validate({"seq": 11, **p2})
+    assert parsed_start.step_index == 2
+    assert parsed_start.phase == "execute_query"
+    assert parsed_start.category == "data_query"
+    assert parsed_start.args_summary == {"limit": 50}
+    assert parsed_end.step_index == 2
+    assert parsed_end.phase == "execute_query"
+    assert parsed_end.category == "data_query"
+    assert parsed_end.result_summary == {"rowCount": 50, "truncated": False}

@@ -177,6 +177,9 @@ class SubagentFrameProjector:
         self._step_id_map: dict[str, str] = {}
         self._step_tool_name: dict[str, str] = {}
         self._step_title: dict[str, str] = {}
+        self._step_index: dict[str, int] = {}
+        self._step_phase: dict[str, str] = {}
+        self._step_category: dict[str, str] = {}
         self._content_parts: list[str] = []
         self.steps: int = 0
         self.finish_reason: str = "stop"
@@ -208,15 +211,26 @@ class SubagentFrameProjector:
 
         if ev == "step_start":
             raw_id = str(data.get("stepId") or "")
-            step_idx = int(data.get("stepIndex") or 1)
-            self._step_counters[step_idx] += 1
-            ordinal = self._step_counters[step_idx]
-            proj_id = f"{self._subagent_id}_s{step_idx}_{ordinal}"
+            raw_step_idx = data.get("stepIndex")
+            if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool) and raw_step_idx >= 0:
+                step_idx = raw_step_idx
+            else:
+                step_idx = int(raw_step_idx or 1)
+            self._step_counters[max(1, step_idx)] += 1
+            ordinal = self._step_counters[max(1, step_idx)]
+            proj_id = f"{self._subagent_id}_s{max(1, step_idx)}_{ordinal}"
             self._step_id_map[raw_id] = proj_id
             tool_name = str(data.get("toolName") or "")
             title = str(data.get("title") or f"执行 {tool_name}")
             self._step_tool_name[raw_id] = tool_name
             self._step_title[raw_id] = title
+            self._step_index[raw_id] = step_idx
+            phase_val = str(data.get("phase") or "")
+            if phase_val:
+                self._step_phase[raw_id] = phase_val
+            cat_val = str(data.get("category") or "")
+            if cat_val:
+                self._step_category[raw_id] = cat_val
 
             if self._event_callback is not None:
                 start_ev: dict[str, Any] = {
@@ -227,7 +241,12 @@ class SubagentFrameProjector:
                     "status": "running",
                     "title": title,
                     "toolName": tool_name,
+                    "stepIndex": step_idx,
                 }
+                if phase_val:
+                    start_ev["phase"] = phase_val
+                if cat_val:
+                    start_ev["category"] = cat_val
                 if data.get("argsSummary") is not None:
                     start_ev["argsSummary"] = data["argsSummary"]
                 await self._event_callback("subagent_step", start_ev)
@@ -252,6 +271,14 @@ class SubagentFrameProjector:
                     "latencyMs": int(data.get("latencyMs") or 0),
                     "ok": bool(data.get("ok", norm_status == "ok")),
                 }
+                if raw_id in self._step_index:
+                    end_ev["stepIndex"] = self._step_index[raw_id]
+                if raw_id in self._step_phase:
+                    end_ev["phase"] = self._step_phase[raw_id]
+                if raw_id in self._step_category:
+                    end_ev["category"] = self._step_category[raw_id]
+                if isinstance(data.get("resultSummary"), dict):
+                    end_ev["resultSummary"] = dict(data["resultSummary"])
                 if data.get("errorCode"):
                     end_ev["errorCode"] = data["errorCode"]
                 await self._event_callback("subagent_step", end_ev)

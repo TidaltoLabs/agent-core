@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## [1.0.0-beta.8] - 2026-12-15
+
+### 新增与加固
+- **Depth=0/1 子代理步骤同构实时透传（`subagent.py`）**：`SubagentFrameProjector` 在处理子代理 `step_start` 与 `step_end` 时，同步透传并增量保留 `stepIndex`、`phase`、`category` 与 `resultSummary` 至父流 `subagent_step` 事件，并与全仓 `1.0.0b8` 锁步对齐。
+
 ## [1.0.0-beta.7] - 2026-12-14
 
 ### 新增与增强
