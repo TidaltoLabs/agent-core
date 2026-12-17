@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## [1.0.0-beta.10] - 2026-12-17
+
+### 版本同步
+- 依 `TidaltoLabs/agent-kit` 全生态严格锁步发版纪律，将 `tidaltolabs-agent-protocol` 与 `tidaltolabs-agent-llm` 依赖下界对齐至 `>=1.0.0b10`，随 `v1.0.0-beta.10`（PEP 440 `1.0.0b10`）统一升版。
+
 ## [1.0.0-beta.9] - 2026-12-17
 
 ### 版本同步
