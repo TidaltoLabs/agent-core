@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from tidaltolabs.agent_llm import JudgmentInput, JudgmentSpec, Verdict, run_judgment
@@ -40,6 +41,7 @@ UNFINISHED_OPENING = re.compile(
 _DEFAULT_OPENING_WINDOW = 80
 
 UserTextResolverFn = Callable[[AgentContext], str | None]
+LanguageEnforcedCallback = Callable[[AgentContext, str, str, bool], Awaitable[None] | None]
 
 
 def language_ratio(
@@ -97,6 +99,8 @@ class ReplyLanguageExitGateHook:
         max_tokens: int = 2048,
         fallback_reply: str = DEFAULT_LANGUAGE_FALLBACK_REPLY,
         user_text_resolver: UserTextResolverFn | None = None,
+        on_enforced: LanguageEnforcedCallback | None = None,
+        fallback_on_exception: bool = False,
     ) -> None:
         self.order = order
         self._rewrite_slot = rewrite_slot
@@ -106,6 +110,25 @@ class ReplyLanguageExitGateHook:
         self._max_tokens = max(128, int(max_tokens))
         self._fallback_reply = fallback_reply
         self._user_text_resolver = user_text_resolver
+        self._on_enforced = on_enforced
+        self._fallback_on_exception = bool(fallback_on_exception)
+
+    async def _notify_enforced(
+        self,
+        ctx: AgentContext,
+        original_text: str,
+        final_text: str,
+        used_fallback: bool,
+    ) -> None:
+        """安全触发语言门禁生效回调（兼容同步/异步，回调异常不阻断回复）。"""
+        if self._on_enforced is None:
+            return
+        try:
+            res = self._on_enforced(ctx, original_text, final_text, used_fallback)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.warning("[agent-core] 回复语言门禁 on_enforced 回调执行失败", exc_info=True)
 
     def _resolve_user_text(self, ctx: AgentContext) -> str:
         if self._user_text_resolver is not None:
@@ -163,15 +186,27 @@ class ReplyLanguageExitGateHook:
                 slot=slot,
             )
         except Exception:
+            if self._fallback_on_exception:
+                logger.warning("[agent-core] 回复语言门禁改写异常（回落固定中文兜底）", exc_info=True)
+                await self._notify_enforced(ctx, draft_text, self._fallback_reply, True)
+                return ExitAccept(final_text=self._fallback_reply)
             logger.warning("[agent-core] 回复语言门禁改写异常（Fail-Open 放行原回复）", exc_info=True)
             return ExitAccept(final_text=draft_text)
 
         if j_res.outcome == "ok" and isinstance(j_res.value, str):
-            return ExitAccept(final_text=j_res.value.strip())
+            rewritten = j_res.value.strip()
+            await self._notify_enforced(ctx, draft_text, rewritten, False)
+            return ExitAccept(final_text=rewritten)
         if j_res.error == "exception":
+            if self._fallback_on_exception:
+                logger.warning("[agent-core] 回复语言门禁改写调用失败（回落固定中文兜底）", exc_info=j_res.exception)
+                await self._notify_enforced(ctx, draft_text, self._fallback_reply, True)
+                return ExitAccept(final_text=self._fallback_reply)
             logger.warning("[agent-core] 回复语言门禁改写调用失败（Fail-Open 放行原回复）", exc_info=j_res.exception)
             return ExitAccept(final_text=draft_text)
-        return ExitAccept(final_text=str(j_res.value or self._fallback_reply))
+        fallback_text = str(j_res.value or self._fallback_reply)
+        await self._notify_enforced(ctx, draft_text, fallback_text, True)
+        return ExitAccept(final_text=fallback_text)
 
 
 class UnfinishedTenseExitGateHook:

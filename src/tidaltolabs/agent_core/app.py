@@ -31,6 +31,7 @@ from tidaltolabs.agent_core.kernel import (
     ReconcileLoopKernel,
     StateReconciler,
     TransitionListener,
+    TurnSpec,
 )
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentSpec
@@ -390,8 +391,9 @@ class AgentRuntimeApp:
         run_id: str = "",
         turn: TurnInput | None = None,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+        llm: Any | None = None,
     ) -> AgentContext:
-        """构造单轮运行时强类型 AgentContext。"""
+        """构造单轮运行时强类型 AgentContext（支持按轮次覆写 `llm`）。"""
         metadata = dict(turn.metadata) if turn else {}
         return AgentContext(
             user_id=user_id,
@@ -400,7 +402,7 @@ class AgentRuntimeApp:
             principal=principal,
             conversation_uid=conversation_uid or f"conv_{uuid.uuid4().hex[:10]}",
             run_id=run_id or f"run_{uuid.uuid4().hex[:10]}",
-            llm=self.llm,
+            llm=llm if llm is not None else self.llm,
             hitl_resolution=turn.hitl_resolution if turn else None,
             metadata=metadata,
             latest_user_text=turn.message if turn else "",
@@ -421,8 +423,14 @@ class AgentRuntimeApp:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
+        llm: Any | None = None,
+        system_prompt_override: str | None = None,
+        context_window: int | None = None,
+        micro_compact_trigger_tokens: int | None = None,
+        overflow_hard_limit_tokens: int | None = None,
+        on_context_created: Callable[[AgentContext], None] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
-        """运行单轮对话并流式返回强类型 SSE v1 事件帧。"""
+        """运行单轮对话并流式返回强类型 SSE v1 事件帧（支持按轮次注入 `llm` 与动态上下文预算）。"""
         mode = self.get_mode(turn.mode)
         ctx = self.create_context(
             user_id=user_id,
@@ -433,10 +441,20 @@ class AgentRuntimeApp:
             run_id=run_id,
             turn=turn,
             is_cancelled=is_cancelled,
+            llm=llm,
         )
-        async for frame in self.kernel.stream_turn(
-            turn,
-            mode,
+        if on_context_created is not None:
+            on_context_created(ctx)
+        spec = TurnSpec(
+            turn_input=turn,
+            mode=mode,
+            system_prompt_override=system_prompt_override,
+            context_window=context_window,
+            micro_compact_trigger_tokens=micro_compact_trigger_tokens,
+            overflow_hard_limit_tokens=overflow_hard_limit_tokens,
+        )
+        async for frame in self.kernel.stream_spec(
+            spec,
             ctx,
             is_cancelled=is_cancelled,
             before_step=before_step,

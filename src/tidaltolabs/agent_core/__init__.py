@@ -43,6 +43,7 @@ from tidaltolabs.agent_core.disclosure import (
 from tidaltolabs.agent_core.egress_guards import (
     DEFAULT_LANGUAGE_FALLBACK_REPLY,
     UNFINISHED_OPENING,
+    LanguageEnforcedCallback,
     ReplyLanguageExitGateHook,
     UnfinishedTenseExitGateHook,
     UserTextResolverFn,
@@ -214,7 +215,7 @@ from tidaltolabs.agent_core.validation import (
     validate_tool_arguments,
 )
 
-__version__ = "1.0.0b10"
+__version__ = "1.0.0b11"
 
 __all__ = [
     "__version__",
@@ -281,6 +282,7 @@ __all__ = [
     "HttpApiEndpoint",
     "HttpApiToolAdapter",
     "IntentGuardHook",
+    "LanguageEnforcedCallback",
     "LocalToolAdapter",
     "LoopConfig",
     "LoopPolicy",

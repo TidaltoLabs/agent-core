@@ -182,7 +182,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "1.0.0b10"
+    assert pkg.__version__ == "1.0.0b11"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
@@ -526,3 +526,82 @@ async def test_subagent_projector_isomorphic_four_fields() -> None:
     assert parsed_end.phase == "execute_query"
     assert parsed_end.category == "data_query"
     assert parsed_end.result_summary == {"rowCount": 50, "truncated": False}
+
+
+async def test_app_run_turn_per_turn_llm_budget_prefix_override_and_context_hook() -> None:
+    """验证 AgentRuntimeApp.run_turn 支持 per-turn llm、TurnSpec 预算、on_context_created 与 system_prefix_override。"""
+    from tidaltolabs.agent_core import TurnInput
+
+    seen_prompts_main: list[str] = []
+    seen_prompts_override: list[str] = []
+
+    def _make_router(bucket: list[str]) -> tuple[LlmRouter, httpx.AsyncClient]:
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            sys_msgs = [m.get("content") for m in body.get("messages", []) if m.get("role") == "system"]
+            bucket.append(str(sys_msgs[0] if sys_msgs else ""))
+            sse = (
+                'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+                'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+        cfg = LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
+            models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+        )
+        hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        return LlmRouter(cfg, http_client=hc), hc
+
+    default_llm, default_hc = _make_router(seen_prompts_main)
+    override_llm, override_hc = _make_router(seen_prompts_override)
+    app = AgentRuntimeApp(llm=default_llm)
+    app.register_mode(ModeSpec(name="default", system_prompt="DEFAULT_SYS"))
+
+    captured_ctxs: list[object] = []
+
+    def _on_ctx(c: object) -> None:
+        captured_ctxs.append(c)
+
+    # 通过 TurnInput.metadata["system_prefix_override"] + per-turn llm 覆写驱动执行
+    frames = [
+        f
+        async for f in app.run_turn(
+            TurnInput(
+                message="你好",
+                mode="default",
+                metadata={"system_prefix_override": "META_PREFIX_OVERRIDE"},
+            ),
+            llm=override_llm,
+            context_window=64000,
+            micro_compact_trigger_tokens=16000,
+            overflow_hard_limit_tokens=50000,
+            on_context_created=_on_ctx,
+        )
+    ]
+    assert any(f.event == "done" for f in frames)
+    assert len(captured_ctxs) == 1
+    assert seen_prompts_main == []
+    assert seen_prompts_override == ["META_PREFIX_OVERRIDE"]
+
+    # system_prompt_override 显式入参优先级高于 ctx.metadata["system_prefix_override"]
+    frames_explicit = [
+        f
+        async for f in app.run_turn(
+            TurnInput(
+                message="你好",
+                mode="default",
+                metadata={"system_prefix_override": "META_PREFIX_OVERRIDE"},
+            ),
+            llm=override_llm,
+            system_prompt_override="EXPLICIT_PREFIX",
+        )
+    ]
+    assert any(f.event == "done" for f in frames_explicit)
+    assert seen_prompts_override[-1] == "EXPLICIT_PREFIX"
+
+    await override_hc.aclose()
+    await app.aclose()
+    await default_hc.aclose()

@@ -40,7 +40,7 @@ SchemaResolverFn = Callable[[ToolSpec, AgentContext], Mapping[str, Any]]
 ShouldRepairFn = Callable[[ToolCallRequest, ToolSpec, ModeSpec, AgentContext], bool]
 PostRepairValidatorFn = Callable[
     [ToolCallRequest, dict[str, Any], ToolSpec, AgentContext],
-    Awaitable[str | None] | str | None,
+    Awaitable[BeforeToolVerdict | str | None] | BeforeToolVerdict | str | None,
 ]
 
 
@@ -200,7 +200,7 @@ class SchemaValidateAndRepairHook:
         errors: list[str],
         mode: ModeSpec,
         ctx: AgentContext,
-    ) -> dict[str, Any] | None:
+    ) -> BeforeToolVerdict | None:
         slot = mode.model_slots.get("repair", self._repair_slot)
         try:
             ctx.llm.resolve_capability(slot, is_slot=True)
@@ -273,7 +273,9 @@ class SchemaValidateAndRepairHook:
                 router=ctx.llm,
                 slot=slot,
             )
-            return dict(j_res.value) if j_res.outcome == "ok" and isinstance(j_res.value, dict) else None
+            if j_res.outcome == "ok" and isinstance(j_res.value, dict):
+                return ToolProceed(override_args=dict(j_res.value))
+            return None
 
         def _build_step_input(
             sa: dict[str, Any],
@@ -317,15 +319,19 @@ class SchemaValidateAndRepairHook:
                 cur_errors = cand_errors
                 continue
 
-            post_err = self._post_repair_validator(call, candidate, spec, ctx)
-            if inspect.isawaitable(post_err):
-                post_err = await post_err
-            if post_err:
+            post_verdict = self._post_repair_validator(call, candidate, spec, ctx)
+            if inspect.isawaitable(post_verdict):
+                post_verdict = await post_verdict
+            if isinstance(post_verdict, ToolProceed):
+                return post_verdict if post_verdict.override_args is not None else ToolProceed(override_args=candidate)
+            if isinstance(post_verdict, BeforeToolVerdict):
+                return post_verdict
+            if post_verdict:
                 cur_args = candidate
-                cur_errors = [post_err]
+                cur_errors = [post_verdict]
                 continue
 
-            return candidate
+            return ToolProceed(override_args=candidate)
         return None
 
     async def before_tool(
@@ -358,7 +364,7 @@ class SchemaValidateAndRepairHook:
                 hint=f"调用工具 {call.name} 的参数不正确：" + "；".join(errors),
             )
 
-        repaired = await self._repair_arguments(
+        repaired_verdict = await self._repair_arguments(
             call=call,
             spec=spec,
             schema=schema,
@@ -366,9 +372,9 @@ class SchemaValidateAndRepairHook:
             mode=mode,
             ctx=ctx,
         )
-        if repaired is None:
+        if repaired_verdict is None:
             return ToolShortCircuitErr(
                 error_code="INVALID_ARGUMENTS",
                 hint=f"调用工具 {call.name} 的参数不正确：" + "；".join(errors),
             )
-        return ToolProceed(override_args=repaired)
+        return repaired_verdict

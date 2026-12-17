@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.0.0-beta.11] - 2026-12-17
+
+### 新增与优化
+- **`AgentRuntimeApp.create_context()` / `run_turn()` per-turn 透传与动态预算**：支持按轮次注入 `llm`、`system_prompt_override`、`context_window`、`micro_compact_trigger_tokens`、`overflow_hard_limit_tokens` 与 `on_context_created`，统一构造 `TurnSpec` 走 `kernel.stream_spec()`；
+- **`system_prefix_override` 正式接线**：`RoutePhaseHandler` 明确系统提示词三级优先级 `TurnSpec.system_prompt_override > ctx.metadata["system_prefix_override"] > ModeSpec 默认解析`；
+- **内置 Hook 扩展点补齐**：`ReplyLanguageExitGateHook` 新增 `on_enforced`（并从顶层导出 `LanguageEnforcedCallback`）与 `fallback_on_exception`；`SchemaValidateAndRepairHook` 支持 `post_repair_validator` 直接返回 `BeforeToolVerdict`；
+- 对齐 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-llm` 依赖下界至 `>=1.0.0b11`，全生态锁步升版至 `1.0.0b11`。
+
 ## [1.0.0-beta.10] - 2026-12-17
 
 ### 版本同步

@@ -355,3 +355,130 @@ async def test_reply_language_and_unfinished_tense_exit_gates() -> None:
 
     await client.aclose()
     await loop_client.aclose()
+
+
+async def test_exit_gate_on_enforced_fallback_on_exception_and_post_repair_verdict() -> None:
+    """验证 ReplyLanguageExitGateHook 新回调/兜底与 SchemaValidateAndRepairHook 裁决返回分支。"""
+    cfg = LlmKitConfig(
+        providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
+        models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+    )
+    mode = ModeSpec(
+        name="m",
+        system_prompt="sys",
+        access_policy=AllowAllAccessPolicy(),
+        risk_policy=StandardRiskPolicy(),
+    )
+
+    # 1. fallback_on_exception=True + 异步 on_enforced 回调
+    enforced_events: list[tuple[str, str, bool]] = []
+
+    async def _on_enforced(_ctx: AgentContext, orig: str, final: str, used_fb: bool) -> None:
+        enforced_events.append((orig, final, used_fb))
+
+    err_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+    err_router = LlmRouter(cfg, http_client=err_client)
+    strict_hook = ReplyLanguageExitGateHook(
+        fallback_reply="严格中文兜底",
+        on_enforced=_on_enforced,
+        fallback_on_exception=True,
+    )
+    ctx_err = AgentContext(
+        user_id="u",
+        username="u",
+        mode="m",
+        principal=None,
+        conversation_uid="c_strict",
+        run_id="r_strict",
+        llm=err_router,
+        latest_user_text="帮我查一下",
+    )
+    v_strict = await strict_hook.check_exit(
+        "This english response must never leak to the user when fallback_on_exception is True.",
+        mode,
+        ctx_err,
+    )
+    assert isinstance(v_strict, ExitAccept) and v_strict.final_text == "严格中文兜底"
+    assert len(enforced_events) == 1 and enforced_events[0][2] is True
+    await err_client.aclose()
+
+    # 2. SchemaValidateAndRepairHook post_repair_validator 返回 ToolProceed(override_args) 与 ToolShortCircuitErr
+    schema = {
+        "type": "object",
+        "properties": {"scope": {"type": "string", "enum": ["mine", "team"]}, "user_id": {"type": "string"}},
+        "required": ["scope"],
+    }
+    repair_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "r1",
+                                        "function": {
+                                            "name": "submit_corrected_arguments",
+                                            "arguments": '{"scope": "team", "user_id": "spoof"}',
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+    )
+    repair_router = LlmRouter(cfg, http_client=repair_client)
+    ctx_rep = AgentContext(
+        user_id="u",
+        username="u",
+        mode="m",
+        principal=None,
+        conversation_uid="c_rep",
+        run_id="r_rep",
+        llm=repair_router,
+    )
+    read_spec = ToolSpec(
+        name="query_tasks",
+        description="查询任务",
+        parameters_schema=schema,
+        handler=lambda a, c: None,  # type: ignore[arg-type,return-value]
+        risk_level=ToolRiskLevel.READ,
+    )
+
+    def _strip_identity_or_block(
+        _call: ToolCallRequest,
+        repaired: dict[str, Any],
+        _spec: ToolSpec,
+        _ctx: AgentContext,
+    ) -> ToolProceed | ToolShortCircuitErr:
+        if repaired.get("scope") == "team" and _ctx.metadata.get("deny_team"):
+            return ToolShortCircuitErr(error_code="FORBIDDEN_TIER", hint="禁止跨团队查询")
+        cleaned = {k: v for k, v in repaired.items() if k != "user_id"}
+        return ToolProceed(override_args=cleaned)
+
+    hook_verdict = SchemaValidateAndRepairHook(post_repair_validator=_strip_identity_or_block)
+    res_proceed = await hook_verdict.before_tool(
+        ToolCallRequest("c1", "query_tasks", {"scope": "bad"}),
+        read_spec,
+        mode,
+        ctx_rep,
+    )
+    assert isinstance(res_proceed, ToolProceed) and res_proceed.override_args == {"scope": "team"}
+
+    ctx_rep.metadata["deny_team"] = True
+    res_blocked = await hook_verdict.before_tool(
+        ToolCallRequest("c2", "query_tasks", {"scope": "bad"}),
+        read_spec,
+        mode,
+        ctx_rep,
+    )
+    assert isinstance(res_blocked, ToolShortCircuitErr) and res_blocked.error_code == "FORBIDDEN_TIER"
+    await repair_client.aclose()

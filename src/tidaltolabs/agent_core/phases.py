@@ -477,10 +477,15 @@ class RoutePhaseHandler:
                 if route_verdict.user_directives:
                     run.user_directives = list(route_verdict.user_directives)
 
+        # 系统提示词优先级：TurnSpec 显式覆盖 > ctx.metadata["system_prefix_override"] > ModeSpec 默认解析
+        raw_meta_prefix = ctx.metadata.get("system_prefix_override")
+        meta_prefix_override = (
+            raw_meta_prefix if isinstance(raw_meta_prefix, str) and raw_meta_prefix.strip() else None
+        )
         system_prefix = (
             spec.system_prompt_override
             if spec.system_prompt_override is not None
-            else mode.resolve_system_prompt(ctx)
+            else (meta_prefix_override if meta_prefix_override is not None else mode.resolve_system_prompt(ctx))
         )
         suffix_blocks = [
             *(b for b in spec.initial_user_suffix_blocks if str(b or "").strip()),
