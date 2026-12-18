@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## [1.0.0-rc.1] - 2026-12-18
+
+- 内部 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-llm` 依赖收紧至 `>=1.0.0rc1,<2.0`（附带主版本上界）；
+- 全生态进入 `v1.0.0-rc.1` 公开 API 冻结期（`1.0.0rc1`）。
+
 ## [1.0.0-beta.12] - 2026-12-18
 
 ### 新增与优化
