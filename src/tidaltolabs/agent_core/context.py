@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from tidaltolabs.agent_llm import LlmMessage, LlmRouter
+from tidaltolabs.agent_llm import LlmMessage
 
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
 
@@ -83,7 +83,7 @@ class AgentContext:
     principal: Any
     conversation_uid: str
     run_id: str
-    llm: LlmRouter
+    llm: Any
     working_memory: LoopWorkingMemory = field(default_factory=LoopWorkingMemory)
     depth: int = 0
     hitl_resolution: HitlResolution | None = None

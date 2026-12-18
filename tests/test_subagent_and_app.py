@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
+import pytest
 from tidaltolabs.agent_llm import (
     LlmKitConfig,
     LlmRouter,
@@ -182,7 +184,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "1.0.0b11"
+    assert pkg.__version__ == "1.0.0b12"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
@@ -605,3 +607,78 @@ async def test_app_run_turn_per_turn_llm_budget_prefix_override_and_context_hook
     await override_hc.aclose()
     await app.aclose()
     await default_hc.aclose()
+
+
+async def test_app_without_default_llm_guard_prefix_append_and_async_context_hook() -> None:
+    """验证 AgentRuntimeApp(llm=None)、GuardAllow.system_prefix_append 拼接与异步 on_context_created。"""
+    from tidaltolabs.agent_core import GuardAllow, TurnInput
+    from tidaltolabs.agent_core.errors import CoreError
+
+    seen_sys: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        sys_msgs = [m.get("content") for m in body.get("messages", []) if m.get("role") == "system"]
+        seen_sys.append(str(sys_msgs[0] if sys_msgs else ""))
+        sse = (
+            'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    cfg = LlmKitConfig(
+        providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
+        models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+    )
+    hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    per_turn_router = LlmRouter(cfg, http_client=hc)
+
+    app_no_llm = AgentRuntimeApp()
+    app_no_llm.register_mode(ModeSpec(name="default", system_prompt="DEFAULT_SYS"))
+
+    with pytest.raises(CoreError) as exc_info:
+        app_no_llm.create_context(user_id="u1", username="alice", mode="default")
+    assert exc_info.value.error_code == "LLM_NOT_CONFIGURED"
+
+    class _AppendGuardA:
+        order = 1
+
+        async def evaluate(self, _turn: object, _mode: object, ctx: object) -> GuardAllow:
+            ctx.metadata["system_prefix_override"] = "GUARD_META_BASE"  # type: ignore[attr-defined]
+            return GuardAllow(system_prefix_append="[群聊背景] A")
+
+    class _AppendGuardB:
+        order = 2
+
+        async def evaluate(self, _turn: object, _mode: object, _ctx: object) -> GuardAllow:
+            return GuardAllow(system_prefix_append="[附加约束] B")
+
+    app_no_llm.register_hook(_AppendGuardA())
+    app_no_llm.register_hook(_AppendGuardB())
+
+    async_hook_called: list[str] = []
+
+    async def _async_on_ctx(ctx: object) -> None:
+        await asyncio.sleep(0)
+        async_hook_called.append(str(getattr(ctx, "run_id", "")))
+
+    frames = [
+        f
+        async for f in app_no_llm.run_turn(
+            TurnInput(
+                message="你好",
+                mode="default",
+                metadata={"system_prefix_override": "PREPARED_BASE"},
+            ),
+            llm=per_turn_router,
+            on_context_created=_async_on_ctx,
+        )
+    ]
+    assert any(f.event == "done" for f in frames)
+    assert len(async_hook_called) == 1
+    assert seen_sys[-1] == "GUARD_META_BASE\n\n[群聊背景] A\n\n[附加约束] B"
+
+    await app_no_llm.aclose()
+    await per_turn_router.aclose()

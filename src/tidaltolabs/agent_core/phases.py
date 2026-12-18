@@ -70,6 +70,7 @@ class TurnRunContext:
     seq: int = 0
     enriched_signals: dict[str, Any] = field(default_factory=dict)
     user_directives: list[str] = field(default_factory=list)
+    guard_system_prefix_append: str | None = None
     persist_final_answer: bool = True
     empty_retry_count: int = 0
     exit_nudge_count: int = 0
@@ -366,6 +367,8 @@ class IngressPhaseHandler:
             assert isinstance(guard_verdict, GuardAllow)
             run.enriched_signals.update(guard_verdict.enriched_signals)
             run.enriched_signals.setdefault("guardVerdict", "allow")
+            if isinstance(guard_verdict.system_prefix_append, str) and guard_verdict.system_prefix_append.strip():
+                run.guard_system_prefix_append = guard_verdict.system_prefix_append.strip()
 
         f = await run.transition("route", reason="turn_routing")
         if f is not None:
@@ -477,7 +480,8 @@ class RoutePhaseHandler:
                 if route_verdict.user_directives:
                     run.user_directives = list(route_verdict.user_directives)
 
-        # 系统提示词优先级：TurnSpec 显式覆盖 > ctx.metadata["system_prefix_override"] > ModeSpec 默认解析
+        # 系统提示词优先级：TurnSpec 显式覆盖 > ctx.metadata["system_prefix_override"] > ModeSpec 默认解析；
+        # 最后依次拼接 PreTurnGuardHook 通过 GuardAllow.system_prefix_append 追加的上下文片段
         raw_meta_prefix = ctx.metadata.get("system_prefix_override")
         meta_prefix_override = (
             raw_meta_prefix if isinstance(raw_meta_prefix, str) and raw_meta_prefix.strip() else None
@@ -487,6 +491,12 @@ class RoutePhaseHandler:
             if spec.system_prompt_override is not None
             else (meta_prefix_override if meta_prefix_override is not None else mode.resolve_system_prompt(ctx))
         )
+        if run.guard_system_prefix_append:
+            system_prefix = (
+                f"{system_prefix}\n\n{run.guard_system_prefix_append}"
+                if system_prefix
+                else run.guard_system_prefix_append
+            )
         suffix_blocks = [
             *(b for b in spec.initial_user_suffix_blocks if str(b or "").strip()),
             *run.user_directives,

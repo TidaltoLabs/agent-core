@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [1.0.0-beta.12] - 2026-12-18
+
+### 新增与优化
+- **`GuardAllow.system_prefix_append` 与 Hook 增量拼接**：`DecisionPipeline.run_pre_turn_guards` 与 `RoutePhaseHandler` 支持按 Hook `order` 以 `"\n\n"` 拼接附加提示词并叠加以后的基础 `system_prefix`（同时兼容 `PreTurnGuardHook` 对 `ctx.metadata["system_prefix_override"]` 的增量修改）；
+- **`AgentRuntimeApp` 无默认 `llm` 与类型契约对齐**：`AgentRuntimeApp.__init__` 支持 `llm: Any | None = None`，缺省时抛 `CoreError("LLM_NOT_CONFIGURED")`、`aclose()` 安全跳过 `self.llm is None`、`on_context_created` 支持同步与异步回调；`AgentContext.llm` 与 `maybe_compact_history` 放宽兼容 `SupportsJudgmentRouter`；
+- 对齐 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-llm` 依赖下界至 `>=1.0.0b12`，全生态锁步升版至 `1.0.0b12`。
+
 ## [1.0.0-beta.11] - 2026-12-17
 
 ### 新增与优化

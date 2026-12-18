@@ -39,6 +39,7 @@ FailurePolicy = Literal["fail_open", "fail_closed"]
 class GuardAllow:
     kind: Literal["allow"] = "allow"
     enriched_signals: dict[str, Any] = field(default_factory=dict)
+    system_prefix_append: str | None = None
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,7 @@ class DecisionPipeline:
 
     async def run_pre_turn_guards(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
         merged_signals: dict[str, Any] = {}
+        prefix_appends: list[str] = []
         for hook in self.pre_turn_guards:
             policy = getattr(hook, "failure_policy", "fail_open")
             try:
@@ -391,7 +393,12 @@ class DecisionPipeline:
                     enriched_signals=combined,
                 )
             merged_signals.update(verdict.enriched_signals)
-        return GuardAllow(enriched_signals=merged_signals)
+            if isinstance(verdict.system_prefix_append, str) and verdict.system_prefix_append.strip():
+                prefix_appends.append(verdict.system_prefix_append.strip())
+        return GuardAllow(
+            enriched_signals=merged_signals,
+            system_prefix_append="\n\n".join(prefix_appends) if prefix_appends else None,
+        )
 
     async def run_turn_routers(
         self,

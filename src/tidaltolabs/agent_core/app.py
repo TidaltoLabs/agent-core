@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
 from collections import OrderedDict
@@ -11,7 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from tidaltolabs.agent_llm import LlmRouter
 from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import CompactionConfig, ContextGovernance
@@ -160,12 +160,12 @@ class AgentRuntimeApp:
     def __init__(
         self,
         *,
-        llm: LlmRouter,
+        llm: Any | None = None,
         compaction_config: CompactionConfig | None = None,
         loop_config: LoopConfig | None = None,
         dispatch_payload_store: DispatchPayloadStore | None = None,
     ) -> None:
-        self.llm = llm
+        self.llm: Any | None = llm
         self.registry = ToolRegistry()
         self.pipeline = DecisionPipeline()
         self.compaction = ContextGovernance(compaction_config)
@@ -394,6 +394,13 @@ class AgentRuntimeApp:
         llm: Any | None = None,
     ) -> AgentContext:
         """构造单轮运行时强类型 AgentContext（支持按轮次覆写 `llm`）。"""
+        eff_llm = llm if llm is not None else self.llm
+        if eff_llm is None:
+            raise CoreError(
+                "LLM_NOT_CONFIGURED",
+                "AgentRuntimeApp 未配置默认 llm，且本次调用未通过参数注入轮次 llm。",
+                status_code=500,
+            )
         metadata = dict(turn.metadata) if turn else {}
         return AgentContext(
             user_id=user_id,
@@ -402,7 +409,7 @@ class AgentRuntimeApp:
             principal=principal,
             conversation_uid=conversation_uid or f"conv_{uuid.uuid4().hex[:10]}",
             run_id=run_id or f"run_{uuid.uuid4().hex[:10]}",
-            llm=llm if llm is not None else self.llm,
+            llm=eff_llm,
             hitl_resolution=turn.hitl_resolution if turn else None,
             metadata=metadata,
             latest_user_text=turn.message if turn else "",
@@ -428,7 +435,7 @@ class AgentRuntimeApp:
         context_window: int | None = None,
         micro_compact_trigger_tokens: int | None = None,
         overflow_hard_limit_tokens: int | None = None,
-        on_context_created: Callable[[AgentContext], None] | None = None,
+        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """运行单轮对话并流式返回强类型 SSE v1 事件帧（支持按轮次注入 `llm` 与动态上下文预算）。"""
         mode = self.get_mode(turn.mode)
@@ -444,7 +451,9 @@ class AgentRuntimeApp:
             llm=llm,
         )
         if on_context_created is not None:
-            on_context_created(ctx)
+            ctx_res = on_context_created(ctx)
+            if inspect.isawaitable(ctx_res):
+                await ctx_res
         spec = TurnSpec(
             turn_input=turn,
             mode=mode,
@@ -463,7 +472,12 @@ class AgentRuntimeApp:
             yield frame
 
     async def aclose(self) -> None:
-        """释放全部工具适配器与模型路由连接池。"""
+        """释放全部工具适配器与默认模型路由连接池（若已配置）。"""
         for adapter in self._adapters:
             await adapter.aclose()
-        await self.llm.aclose()
+        if self.llm is not None:
+            close_fn = getattr(self.llm, "aclose", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res

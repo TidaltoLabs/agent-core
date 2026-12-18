@@ -13,6 +13,7 @@ from tidaltolabs.agent_llm import (
     LlmContentBlock,
     LlmMessage,
     LlmRouter,
+    SupportsJudgmentRouter,
     coerce_llm_message,
     run_judgment,
 )
@@ -374,7 +375,7 @@ class ContextGovernance:
     async def maybe_compact_history(
         self,
         *,
-        llm: LlmRouter,
+        llm: SupportsJudgmentRouter | LlmRouter,
         compactor_slot: str,
         existing_summary: str | None,
         history: Sequence[LlmMessage | dict[str, Any]],
