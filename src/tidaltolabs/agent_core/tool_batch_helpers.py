@@ -103,8 +103,8 @@ async def close_unrun_entries(
         await registry.emit_audit_event(
             ToolAuditEvent(
                 tool_name=tc.name,
-                pack=spec.pack if spec else "unknown",
-                risk_level=spec.risk_level.value if spec else "unknown",
+                pack=spec.pack if spec is not None else "core",
+                risk_level=spec.risk_level.value if spec is not None else "read",
                 status="blocked",
                 ok=False,
                 latency_ms=latency_ms,
@@ -113,7 +113,7 @@ async def close_unrun_entries(
                 step_id=ent["step_id"],
                 parent_step_id=ctx.parent_step_id,
                 subagent_id=ctx.subagent_id,
-                phase=ctx.phase,
+                phase=ctx.phase or (spec.stage if spec is not None else ""),
             ),
             ctx,
         )

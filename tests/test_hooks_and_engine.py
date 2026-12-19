@@ -675,34 +675,13 @@ async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
     await client.aclose()
 
 
-async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
-    """验证 b6-r2：KV 前缀守护、Tier2 顺序、尾注消费即清、步限与短路 step_end。"""
-    import time
-    from typing import Any
-
-    from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, LlmRouter
-
-    from tidaltolabs.agent_core import (
-        AgentContext,
-        BeforeToolHook,
-        CompactionConfig,
-        LoopConfig,
-        PreExitGateHook,
-        TextSanitizer,
-        ToolProceed,
-        ToolShortCircuitErr,
-        ToolSpec,
-        TurnSpec,
-        TurnState,
-    )
+def test_b6_r2_text_sanitizer_max_len() -> None:
+    """验证 b6-r2：TextSanitizer.sanitize_text 严格 <= max_len 且支持中英文目录。"""
+    from tidaltolabs.agent_core import TextSanitizer
     from tidaltolabs.agent_core.memory import canonical_args_key
-    from tidaltolabs.agent_core.reconcilers import ContextBudgetReconciler
-    from tidaltolabs.agent_core.state import StepLlmDirective
-    from tidaltolabs.agent_core.tool_batch import ToolBatchExecutor
 
     _ = canonical_args_key
 
-    # 1. TextSanitizer.sanitize_text(..., max_len=N) 严格 <= max_len（默认英文，注入中文目录切换）
     san = TextSanitizer()
     short_out = san.sanitize_text("A" * 500, max_len=128)
     assert len(short_out) <= 128
@@ -712,7 +691,14 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
     tiny_out = san.sanitize_text("A" * 50, max_len=4)
     assert len(tiny_out) <= 4
 
-    # 2. ContextBudgetReconciler: 128K 窗口在 64K~79K 区间 Tier 2 不跳过 Tier 1 抢跑；32K 动态钳位
+
+async def test_b6_r2_context_budget_tier2_order_and_clamp() -> None:
+    """验证 b6-r2：ContextBudgetReconciler 在 128K 下 Tier 2 不抢跑，32K 下动态钳位触发 Tier 1。"""
+    from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage, LlmRouter
+
+    from tidaltolabs.agent_core import CompactionConfig, TurnSpec, TurnState
+    from tidaltolabs.agent_core.reconcilers import ContextBudgetReconciler
+
     t2_calls = 0
 
     def _compactor_handler(_req: httpx.Request) -> httpx.Response:
@@ -814,11 +800,35 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
     )
     res_small = await reconciler.reconcile(st_small)
     assert res_small is not None and res_small.changed is True
+    await c_http.aclose()
 
-    # 3. ToolBatchExecutor 短路 step_end 带 ok=False & toolCallId；ExitForceContinue 在 max_steps 不重跳回
+
+async def test_b6_r2_tool_batch_short_circuit_and_synth_fallback() -> None:
+    """验证 b6-r2：短路 step_end 带 ok=False & toolCallId、max_steps 不重跳回与 SynthesisPhaseHandler 兜底。"""
+    import time
+    from typing import Any
+
+    from tidaltolabs.agent_llm import ChatOptions, LlmMessage, LlmRouter
+
+    from tidaltolabs.agent_core import (
+        AgentContext,
+        BeforeToolHook,
+        LoopConfig,
+        PreExitGateHook,
+        ToolProceed,
+        ToolShortCircuitErr,
+        ToolSpec,
+        TurnSpec,
+        TurnState,
+    )
+    from tidaltolabs.agent_core.phases import SynthesisPhaseHandler, TurnRunContext
+    from tidaltolabs.agent_core.state import StepLlmDirective
+    from tidaltolabs.agent_core.tool_batch import ToolBatchExecutor
+
     class _AlwaysForceContinue(PreExitGateHook):
         name = "force_cont"
         order = 10
+        failure_policy = "fail_open"
 
         async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> Any:
             return ExitForceContinue(nudge_message="再试一次")
@@ -826,6 +836,7 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
     class _ShortCircuitHook(BeforeToolHook):
         name = "block_tool"
         order = 5
+        failure_policy = "fail_closed"
 
         async def before_tool(self, call: Any, spec: Any, mode: ModeSpec, ctx: AgentContext) -> Any:
             if call.name == "echo_tool":
@@ -910,7 +921,6 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
     # 验证 SynthesisPhaseHandler 在坏槽位下安全兜底
     app3 = AgentRuntimeApp(llm=r_run, loop_config=LoopConfig(step_options_resolver=_synth_bad_slot_clean))
     app3.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
-    from tidaltolabs.agent_core.phases import SynthesisPhaseHandler, TurnRunContext
 
     st_synth = TurnState(
         spec=TurnSpec(mode=app3._modes["default"], turn_input=TurnInput(message="无法收口"), max_steps=1),
@@ -936,5 +946,4 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
     assert st_synth.phase == "finalize"
     assert synth_frames
 
-    await c_http.aclose()
     await c_main.aclose()

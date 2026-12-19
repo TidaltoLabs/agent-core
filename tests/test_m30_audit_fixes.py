@@ -661,8 +661,10 @@ async def test_p1_2_commit_executed_siblings_yields_incrementally_on_failure() -
     async def _never() -> bool:
         return False
 
+    persisted_msgs: list[LlmMessage] = []
+
     async def _persist(m: Any, _k: str) -> None:
-        return None
+        persisted_msgs.extend(m)
 
     with pytest.raises(RuntimeError, match="s2 after boom"):
         async for fr in executor.execute_step(
@@ -695,6 +697,111 @@ async def test_p1_2_commit_executed_siblings_yields_incrementally_on_failure() -
         for f in emitted
     )
     assert {b.call_id for m in msgs for b in m.blocks if b.type == "tool_result"} == {"c0", "c1", "c2"}
+    assert len(persisted_msgs) == 3
+    assert {b.call_id for m in persisted_msgs for b in m.blocks if b.type == "tool_result"} == {"c0", "c1", "c2"}
+
+
+async def test_p1_2_commit_executed_siblings_cancelled_and_persist() -> None:
+    """验证并发兄弟收口遇 CancelledError 时补写 TURN_CANCELLED 占位并通过 shield 完整落库。"""
+    from tidaltolabs.agent_llm import ToolCall
+
+    from tidaltolabs.agent_core.tool_batch import ToolBatchExecutor
+
+    app = make_app(lambda _r: make_sse_text("unused"))
+
+    @local_tool(name="p_c", description="p", parameters_schema={"type": "object"}, concurrency_safe=True)
+    async def p_c(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="pause")
+
+    @local_tool(name="s1_c", description="s1", parameters_schema={"type": "object"}, concurrency_safe=True)
+    async def s1_c(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(
+            ok=True,
+            text="s1_ok",
+            extra_events=[{"data": {"artifactId": "s1_art_c", "artifactType": "note", "title": "S1", "data": {}}}],
+        )
+
+    @local_tool(name="s2_c", description="s2", parameters_schema={"type": "object"}, concurrency_safe=True)
+    async def s2_c(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="s2_ok")
+
+    class _CancelOnSecondAfter:
+        order = 10
+
+        async def after_tool(
+            self,
+            call: ToolCallRequest,
+            res: ToolResult,
+            _s: Any,
+            _m: Any,
+            _c: Any,
+        ) -> AfterToolOutcome:
+            if call.name == "p_c":
+                return AfterToolOutcome(
+                    observation_text="pause",
+                    pause_hitl=HitlRequestPayload(
+                        request_id="rq_pc",
+                        kind="approval",
+                        prompt="ok?",
+                        options=[HitlOption(id="y", label="yes")],
+                    ),
+                )
+            if call.name == "s2_c":
+                raise asyncio.CancelledError("cancelled during s2 after")
+            return AfterToolOutcome(observation_text=res.text)
+
+    app.register_tool(p_c)
+    app.register_tool(s1_c)
+    app.register_tool(s2_c)
+    app.register_hook(_CancelOnSecondAfter())
+    executor = ToolBatchExecutor(registry=app.registry, pipeline=app.pipeline, compaction=app.compaction)
+    msgs: list[LlmMessage] = []
+    persisted_msgs: list[LlmMessage] = []
+    emitted: list[Any] = []
+    seq = 0
+
+    def _nf(ev: str, pl: dict[str, Any]) -> Any:
+        nonlocal seq
+        seq += 1
+        return build_sse_frame(seq, ev, pl)
+
+    async def _never() -> bool:
+        return False
+
+    async def _persist(m: Any, _k: str) -> None:
+        persisted_msgs.extend(m)
+
+    with pytest.raises(asyncio.CancelledError):
+        async for fr in executor.execute_step(
+            step=1,
+            norm_calls=[
+                (ToolCall(id="cc0", name="p_c", arguments={}), {}),
+                (ToolCall(id="cc1", name="s1_c", arguments={}), {}),
+                (ToolCall(id="cc2", name="s2_c", arguments={}), {}),
+            ],
+            mode=ModeSpec(name="default", system_prompt="sys"),
+            ctx=app.create_context(user_id="u", username="u"),
+            allow_hitl=True,
+            excluded_tool_names=frozenset(),
+            messages=msgs,
+            observations_out=[],
+            next_frame=_nf,
+            is_cancelled=_never,
+            persist=_persist,
+            outcome_box=[],
+        ):
+            emitted.append(fr)
+
+    assert any(f.event == "custom_artifact" for f in emitted)
+    assert any(f.event == "step_end" and getattr(f.payload, "tool_call_id", "") == "cc1" for f in emitted)
+    assert any(
+        f.event == "step_end"
+        and getattr(f.payload, "tool_call_id", "") == "cc2"
+        and getattr(f.payload, "error_code", None) == "TURN_CANCELLED"
+        for f in emitted
+    )
+    assert len(persisted_msgs) == 3
+    assert {b.call_id for m in persisted_msgs for b in m.blocks if b.type == "tool_result"} == {"cc0", "cc1", "cc2"}
 
 
 async def test_p2_seams_override_scope_guard_prefix_to_subagent_and_cancel_usage() -> None:
@@ -835,3 +942,90 @@ async def test_p2_seams_override_scope_guard_prefix_to_subagent_and_cancel_usage
         )
     ]
     assert ctx_sy.usage.prompt_tokens == 17 and ctx_sy.usage.completion_tokens == 5
+
+
+async def test_m33_p2_projector_ingress_and_close_unrun_audit() -> None:
+    """回归验证 M33 复核的 P2：projector 过滤 bool/负数、ingress 跨轮清理守卫前缀、close_unrun 审计回退一致。"""
+    from types import SimpleNamespace
+
+    from tidaltolabs.agent_llm import ToolCall
+
+    from tidaltolabs.agent_core import MAIN_TURN_PROFILE, GuardAllow
+    from tidaltolabs.agent_core.tool_batch_helpers import close_unrun_entries
+    from tidaltolabs.agent_core.tools import ToolAuditEvent
+
+    # 1. SubagentFrameProjector 过滤 bool 与负数 stepIndex
+    emitted_steps: list[dict[str, Any]] = []
+
+    async def _cap(_ev: str, pl: dict[str, Any]) -> None:
+        emitted_steps.append(pl)
+
+    def _raw(data: dict[str, Any]) -> Any:
+        return SimpleNamespace(event="step_start", payload=SimpleNamespace(model_dump=lambda **_kw: data))
+
+    proj = SubagentFrameProjector(subagent_id="sp", subagent_title="t", parent_step_id="p", event_callback=_cap)
+    await proj.handle_frame(_raw({"stepId": "s_ok", "toolName": "a", "stepIndex": 3}))
+    for bad_idx in (True, False, -2, "-5"):
+        await proj.handle_frame(_raw({"stepId": f"s_{bad_idx}", "toolName": "b", "stepIndex": bad_idx}))
+    assert [p["stepIndex"] for p in emitted_steps] == [3, 3, 3, 3, 3]
+
+    # 2. IngressPhaseHandler 跨轮复用同一 AgentContext 清理上一轮 guard_system_prefix_append
+    app = make_app(lambda _r: make_sse_text("ok"), system_prompt="ROOT")
+    appends = ["RULE_1", None, "RULE_3"]
+    call_idx = 0
+
+    class _ToggleGuard:
+        order = 1
+
+        async def evaluate(self, _t: TurnInput, _m: ModeSpec, _c: AgentContext) -> Any:
+            nonlocal call_idx
+            val = appends[call_idx]
+            call_idx += 1
+            return GuardAllow(system_prefix_append=val)
+
+    app.register_hook(_ToggleGuard())
+    ctx = app.create_context(user_id="u", username="u")
+    mode = ModeSpec(name="default", system_prompt="ROOT")
+    _ = [f async for f in app.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="1"), mode=mode), ctx)]
+    assert ctx.metadata.get("guard_system_prefix_append") == "RULE_1"
+    _ = [f async for f in app.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="2"), mode=mode), ctx)]
+    assert "guard_system_prefix_append" not in ctx.metadata
+    _ = [f async for f in app.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="3"), mode=mode), ctx)]
+    assert ctx.metadata.get("guard_system_prefix_append") == "RULE_3"
+    # run_pre_turn_guards=False 时不误清已有前缀
+    from dataclasses import replace
+
+    no_guard_prof = replace(MAIN_TURN_PROFILE, run_pre_turn_guards=False)
+    _ = [
+        f
+        async for f in app.kernel.stream_spec(
+            TurnSpec(turn_input=TurnInput(message="4"), mode=mode, profile=no_guard_prof),
+            ctx,
+        )
+    ]
+    assert ctx.metadata.get("guard_system_prefix_append") == "RULE_3"
+
+    # 3. close_unrun_entries 在 spec=None 时回退值与 _emit_short_circuit_audit 一致（core / read）
+    audits: list[ToolAuditEvent] = []
+
+    async def _audit_cb(ev: ToolAuditEvent, _c: AgentContext) -> None:
+        audits.append(ev)
+
+    app.registry.add_audit_listener(_audit_cb)
+    await close_unrun_entries(
+        entries=[
+            {
+                "tc": ToolCall(id="u1", name="missing_tool", arguments={}),
+                "spec": None,
+                "step_id": "su1",
+                "t0": 0.0,
+            }
+        ],
+        registry=app.registry,
+        ctx=ctx,
+        reject_reason="TURN_CANCELLED",
+        summary_text="cancelled",
+        next_frame=lambda ev, pl: build_sse_frame(1, ev, pl),
+    )
+    assert len(audits) == 1
+    assert audits[0].pack == "core" and audits[0].risk_level == "read"

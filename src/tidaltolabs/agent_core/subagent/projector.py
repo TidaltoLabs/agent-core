@@ -132,11 +132,15 @@ class SubagentFrameProjector:
 
         if ev == "step_start":
             raw_step_idx = data.get("stepIndex")
-            if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool) and raw_step_idx >= 0:
+            # 过滤 bool 与负数，避免 int(True)/int(-1) 污染步骤序号
+            if isinstance(raw_step_idx, bool) or raw_step_idx is None:
+                step_idx = max(1, self.steps)
+            elif isinstance(raw_step_idx, int) and raw_step_idx >= 0:
                 step_idx = raw_step_idx
             else:
                 try:
-                    step_idx = int(raw_step_idx) if raw_step_idx is not None else max(1, self.steps)
+                    parsed = int(raw_step_idx)
+                    step_idx = parsed if parsed >= 0 else max(1, self.steps)
                 except (TypeError, ValueError):
                     step_idx = max(1, self.steps)
             raw_id = str(data.get("stepId") or f"step_{step_idx}")

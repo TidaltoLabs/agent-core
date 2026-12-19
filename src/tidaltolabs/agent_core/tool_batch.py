@@ -298,7 +298,11 @@ class ToolBatchExecutor:
         persist: Callable[[Sequence[LlmMessage], str], Awaitable[None]],
         outcome_box: list[ToolBatchOutcome],
     ) -> AsyncIterator[SseEventFrame]:
-        """统一执行整步全部工具批次，实时产出 SSE 帧并将最终结论写入 `outcome_box`。"""
+        """统一执行整步全部工具批次，实时产出 SSE 帧并将最终结论写入 `outcome_box`。
+
+        注意：批执行器对 `ctx._approved_tool_calls` 执行条目级物理隔离，兄弟条目与外层预存令牌均不共享；
+        若调用方需要绕过 Hook 直接使用预先存入 `ctx` 的审批令牌，必须直调 `ToolRegistry.dispatch`。
+        """
         cat = self._catalog
         outcome = ToolBatchOutcome()
         handled_call_ids: set[str] = set()

@@ -56,6 +56,9 @@ class IngressPhaseHandler:
             yield run.next_frame("run_started", started_payload)
 
         if profile.run_pre_turn_guards:
+            # 跨轮复用同一 AgentContext 时先清理上一轮守卫追加前缀，避免残留泄漏至子代理
+            run.guard_system_prefix_append = None
+            ctx.metadata.pop("guard_system_prefix_append", None)
             guard_box: list[Any] = []
             async for ev_frame in run.iter_with_sink(
                 run.kernel._pipeline.run_pre_turn_guards(turn, mode, ctx),

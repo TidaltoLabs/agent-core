@@ -169,46 +169,16 @@ async def test_capability_install_idempotent() -> None:
     await app.aclose()
 
 
-async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent() -> None:
-    """回归验证 S-01~S-04 修复：extra_events 去重、overflow 保 call_id、HITL 消费与实时 subagent_step 流。"""
-    from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
-
-    import tidaltolabs.agent_core as pkg
-    from tidaltolabs.agent_core import (
-        CompactionConfig,
-        ContextGovernance,
-        HitlResolution,
-        RiskApprovalBeforeToolHook,
-        ToolResult,
-        ToolRiskLevel,
-        TurnInput,
-        WorkingMemoryToolHook,
-        local_tool,
+def _make_seamless_router_config() -> LlmKitConfig:
+    return LlmKitConfig(
+        providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
+        models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
     )
-    from tidaltolabs.agent_core.context import compute_tool_args_hash
-    from tidaltolabs.agent_core.policy import StandardRiskPolicy
 
-    assert pkg.__version__ == "1.0.0"
 
-    # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
-    gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=100))
-    msgs = [
-        LlmMessage.text("system", "sys"),
-        LlmMessage(
-            role="tool",
-            blocks=(LlmContentBlock(type="tool_result", call_id="call_keep_1", name="q", content="X" * 200),),
-        ),
-        LlmMessage.text("user", "next"),
-        LlmMessage.text("assistant", "ok"),
-    ]
-    trimmed_msgs, trimmed_flag = gov.enforce_overflow_guard(msgs)
-    assert trimmed_flag is True
-    tool_blk = trimmed_msgs[1].blocks[0]
-    assert tool_blk.type == "tool_result" and tool_blk.call_id == "call_keep_1" and tool_blk.name == "q"
-
-    # 2. 验证 register_subagent_tool 实时流式透传、WorkingMemory 不重复 extra_events、HITL 无 approved_tool 核销
+def _make_seamless_mock_handler(seen_last_user_texts: list[str]) -> object:
     chat_step = 0
-    seen_last_user_texts: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal chat_step
@@ -303,15 +273,51 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
             )
         return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "子代理结论"}}]})
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(
-        LlmKitConfig(
-            providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
-            models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
-            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
+    return handler
+
+
+def test_seamless_overflow_guard_preserves_call_id() -> None:
+    """回归验证 S-02：enforce_overflow_guard 保留 tool_result 的 call_id 与 name。"""
+    from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
+
+    import tidaltolabs.agent_core as pkg
+    from tidaltolabs.agent_core import CompactionConfig, ContextGovernance
+
+    assert pkg.__version__ == "1.1.0rc1"
+
+    # 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
+    gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=100))
+    msgs = [
+        LlmMessage.text("system", "sys"),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="call_keep_1", name="q", content="X" * 200),),
         ),
-        http_client=client,
+        LlmMessage.text("user", "next"),
+        LlmMessage.text("assistant", "ok"),
+    ]
+    trimmed_msgs, trimmed_flag = gov.enforce_overflow_guard(msgs)
+    assert trimmed_flag is True
+    tool_blk = trimmed_msgs[1].blocks[0]
+    assert tool_blk.type == "tool_result" and tool_blk.call_id == "call_keep_1" and tool_blk.name == "q"
+
+
+async def test_seamless_extra_events_hitl_and_realtime_subagent() -> None:
+    """回归验证 S-01/S-03/S-04 修复：extra_events 去重、HITL 参数哈希核销、实时 subagent_step 流与协作取消。"""
+    from tidaltolabs.agent_core import (
+        HitlResolution,
+        RiskApprovalBeforeToolHook,
+        ToolRiskLevel,
+        TurnInput,
+        WorkingMemoryToolHook,
     )
+    from tidaltolabs.agent_core.context import compute_tool_args_hash
+    from tidaltolabs.agent_core.policy import StandardRiskPolicy
+
+    seen_last_user_texts: list[str] = []
+    handler = _make_seamless_mock_handler(seen_last_user_texts)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[arg-type]
+    router = LlmRouter(_make_seamless_router_config(), http_client=client)
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys", risk_policy=StandardRiskPolicy()))
     app.register_hook(RiskApprovalBeforeToolHook())
@@ -410,10 +416,18 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         is_cancelled=_always_cancel,
     )
     assert cancelled_res.ok is False and cancelled_res.cancelled is True
+    await app.aclose()
 
-    # 验证 PolymorphicSubtaskDispatcher 与多工具同轮 step_id 唯一性（含 _tc_idx）
+
+async def test_polymorphic_subtask_dispatcher_unique_step_ids() -> None:
+    """验证 PolymorphicSubtaskDispatcher 自定义处理器与多工具同轮 step_id 唯一性（含 _tc_idx）。"""
     from tidaltolabs.agent_core import SubagentResult
     from tidaltolabs.agent_core.subagent import PolymorphicSubtaskDispatcher
+
+    @local_tool(name="sub_metric", description="子代理工具", parameters_schema={"type": "object"})
+    async def sub_metric(args: dict[str, object], ctx: object) -> ToolResult:
+        _ = (args, ctx)
+        return ToolResult(ok=True, text="指标=99")
 
     sub_step_ids: list[str] = []
     step_req_count = 0
@@ -442,7 +456,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "完成汇总"}}]})
 
     poly_client = httpx.AsyncClient(transport=httpx.MockTransport(poly_handler))
-    poly_app = AgentRuntimeApp(llm=LlmRouter(router.config, http_client=poly_client))
+    poly_app = AgentRuntimeApp(llm=LlmRouter(_make_seamless_router_config(), http_client=poly_client))
     poly_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     poly_app.register_tool(sub_metric)
 
@@ -482,7 +496,6 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
     assert sub_step_ids[0].endswith("_s1_1") and sub_step_ids[1].endswith("_s1_2")
 
     await poly_app.aclose()
-    await app.aclose()
 
 
 async def test_subagent_projector_isomorphic_four_fields() -> None:

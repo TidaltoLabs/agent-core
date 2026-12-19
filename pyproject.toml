@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-core"
-version = "1.0.0"
+version = "1.1.0rc1"
 description = "System 0/1/2 control-plane skeleton, decision hooks, KV-preserving compaction, level-triggered ReconcileLoopKernel and ReAct loop, subagent runner, and tool adapters for TidaltoLabs Agent Kit."
 readme = "README.md"
 license = "Apache-2.0"
@@ -34,8 +34,8 @@ classifiers = [
 ]
 dependencies = [
   "httpx>=0.27,<1.0",
-  "tidaltolabs-agent-protocol>=1.0.0,<2.0",
-  "tidaltolabs-agent-llm>=1.0.0,<2.0",
+  "tidaltolabs-agent-protocol>=1.1.0rc1,<2.0",
+  "tidaltolabs-agent-llm>=1.1.0rc1,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -85,4 +85,4 @@ warn_unused_ignores = true
 disallow_untyped_defs = true
 namespace_packages = true
 explicit_package_bases = true
-mypy_path = "src"
+mypy_path = ["src", "tests"]

@@ -425,7 +425,7 @@ async def test_subagent_depth_limit_and_no_inherited_hash_dedup() -> None:
     async def _noop_custom(*_a: Any) -> Any:
         return None
 
-    disp.register_handler("custom", _noop_custom)  # type: ignore[arg-type]
+    disp.register_handler("custom", _noop_custom)
     ctx_deep = make_context(app.llm, depth=1)  # type: ignore[arg-type]
     deep_res = await disp.dispatch(subagent_type="custom", title="t", goal="g", mode=mode, ctx=ctx_deep)
     assert not deep_res.ok and "depth" in deep_res.summary.lower()

@@ -135,6 +135,7 @@ async def test_turn_finalize_hook_across_normal_and_early_exits() -> None:
 
     class _FinHook(TurnFinalizeHook):
         order = 10
+        failure_policy = "fail_open"
 
         async def finalize_turn(
             self,
@@ -248,6 +249,7 @@ async def test_turn_error_hook_and_cancelled_error_passthrough() -> None:
 
     class _ErrAudit(TurnErrorHook):
         order = 1
+        failure_policy = "fail_open"
 
         def __init__(self) -> None:
             self.seen: list[str] = []
@@ -258,6 +260,7 @@ async def test_turn_error_hook_and_cancelled_error_passthrough() -> None:
 
     class _ErrMapper(TurnErrorHook):
         order = 2
+        failure_policy = "fail_open"
 
         async def on_turn_error(
             self,
