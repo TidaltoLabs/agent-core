@@ -21,18 +21,14 @@ from tidaltolabs.agent_protocol import DonePayload, TransitionRecord
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
-    BudgetAccount,
     CompactionConfig,
     DecisionPipeline,
+    DefaultZhPromptCatalog,
     FailurePolicy,
     GuardAllow,
     GuardRefuse,
     LoopConfig,
     ModeSpec,
-    ReconcileResult,
-    SchemaValidateAndRepairHook,
-    StandardRiskPolicy,
-    TimeContextSuffixHook,
     ToolCallRequest,
     ToolProceed,
     ToolResult,
@@ -41,16 +37,21 @@ from tidaltolabs.agent_core import (
     TurnInput,
     TurnSpec,
     TurnState,
-    annotate_tool_parameters,
-    apply_active_window_pruning,
-    build_tool_graph,
-    compaction_helped,
-    create_expand_tools_spec,
-    create_search_tools_spec,
-    decide_budget_tier,
     local_tool,
-    rank_tools,
 )
+from tidaltolabs.agent_core.compaction import (
+    BudgetAccount,
+    apply_active_window_pruning,
+    compaction_helped,
+    decide_budget_tier,
+)
+from tidaltolabs.agent_core.disclosure import create_expand_tools_spec, create_search_tools_spec
+from tidaltolabs.agent_core.hooks import TimeContextSuffixHook
+from tidaltolabs.agent_core.policy import StandardRiskPolicy
+from tidaltolabs.agent_core.reconcilers import RECONCILER_ORDER_CUSTOM_DEFAULT
+from tidaltolabs.agent_core.state import ReconcileResult
+from tidaltolabs.agent_core.tool_graph import annotate_tool_parameters, build_tool_graph, rank_tools
+from tidaltolabs.agent_core.validation import SchemaValidateAndRepairHook
 
 
 def _make_sse_response(chunks: list[dict[str, Any]]) -> httpx.Response:
@@ -160,8 +161,15 @@ def test_tool_graph_and_budget_account() -> None:
             blocks=(LlmContentBlock(type="tool_result", call_id="c3", name="t", content="C" * 500),),
         ),
     ]
-    pruned, cnt = apply_active_window_pruning(msgs, keep_recent_tool_rounds=2, stub_threshold_chars=400)
+    pruned, cnt = apply_active_window_pruning(
+        msgs,
+        keep_recent_tool_rounds=2,
+        stub_threshold_chars=400,
+        prompt_catalog=DefaultZhPromptCatalog(),
+    )
     assert cnt == 1 and "已微压缩" in pruned[2].blocks[0].content
+    pruned_en, cnt_en = apply_active_window_pruning(msgs, keep_recent_tool_rounds=2, stub_threshold_chars=400)
+    assert cnt_en == 1 and "[micro-compacted" in pruned_en[2].blocks[0].content
 
 
 async def test_progressive_disclosure_meta_tools_and_result_budget() -> None:
@@ -392,7 +400,7 @@ async def test_time_context_hook_failure_policy_and_reconciler_tier3() -> None:
         async def reconcile(self, state: TurnState) -> ReconcileResult | None:
             nonlocal reconciler_called
             reconciler_called = True
-            assert state.budget_tier == 3
+            assert state.compaction.budget_tier == 3
             return ReconcileResult(changed=True, reason="custom_checked")
 
     app3.register_reconciler(_CustomReconciler())
@@ -470,13 +478,12 @@ async def create_simple_tool() -> Any:
 async def test_m13_requeue_ephemeral_tail_dispatch_store_and_security_hardening() -> None:
     """验证 M13：requeue 二趟收敛、ephemeral 尾注零残留、DispatchPayloadStore 与安全脱敏。"""
     from tidaltolabs.agent_core import (
-        RECONCILER_ORDER_CUSTOM_DEFAULT,
         InMemoryDispatchPayloadStore,
         SubagentRunner,
         SubagentSpec,
         ToolAuditEvent,
-        ToolBatchExecutor,
     )
+    from tidaltolabs.agent_core.tool_batch import ToolBatchExecutor
 
     seen_prompts_per_call: list[list[str]] = []
 
@@ -547,8 +554,8 @@ async def test_m13_requeue_ephemeral_tail_dispatch_store_and_security_hardening(
         async def reconcile(self, state: TurnState) -> ReconcileResult | None:
             nonlocal reconcile_passes
             reconcile_passes += 1
-            if state.active_packs != ["core", "extra"]:
-                state.active_packs = ["core", "extra"]
+            if state.ctx.active_packs != ["core", "extra"]:
+                state.ctx.active_packs = ["core", "extra"]
                 return ReconcileResult(changed=True, reason="unlock_extra", requeue=True)
             return None
 
@@ -565,15 +572,15 @@ async def test_m13_requeue_ephemeral_tail_dispatch_store_and_security_hardening(
     ]
     assert frames[-1].event == "done"
     assert reconcile_passes >= 2
-    assert ctx.executed_tool_steps == 1
+    assert ctx.usage.executed_tool_steps == 1
     assert "extra" in (ctx.active_packs or [])
-    # 第 2 步注入了 ephemeral 预算尾注，但未落入持久历史；且步末不会残留旧尾注
-    assert any("系统预算提示" in s for s in seen_prompts_per_call[1])
+    # 第 2 步注入了英文中性 ephemeral 预算尾注，且未落入持久历史
+    assert any("Budget notice" in s for s in seen_prompts_per_call[1])
 
     # 2. allow_subagent=False 硬拦截
     sub_runner = SubagentRunner(registry=app.registry, kernel=app.kernel)
     denied = await sub_runner.run(SubagentSpec(title="s", goal="g"), mode, ctx)
-    assert denied.ok is False and "allow_subagent=False" in denied.summary
+    assert denied.ok is False and denied.error_code == "SUBAGENT_FORBIDDEN" and "disabled" in denied.summary
 
     # 3. InMemoryDispatchPayloadStore TTL 与 pop 一次性消费
     store = InMemoryDispatchPayloadStore(max_entries=2, default_ttl_seconds=1)

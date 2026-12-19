@@ -7,39 +7,47 @@ import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult
-from tidaltolabs.agent_core.hooks import AfterToolOutcome
+from tidaltolabs.agent_core.hooks import AfterToolOutcome, FailurePolicy
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
-from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph, rank_tools
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph, extract_consumed_entities, rank_tools
 from tidaltolabs.agent_core.tools import DisclosureDelta, ToolRegistry, ToolSpec, local_tool
 
 logger = logging.getLogger(__name__)
 
 
-def _truncate_text_boundary(text: str, max_chars: int) -> str:
+def _truncate_text_boundary(
+    text: str,
+    max_chars: int,
+    *,
+    catalog: PromptCatalog = DEFAULT_PROMPT_CATALOG,
+) -> str:
     limit = max(800, int(max_chars))
     if len(text) <= limit:
         return text
     head_len = limit - 120
     omitted = len(text) - head_len
-    return f"{text[:head_len]}\n\n... [单条工具结果超出 {limit} 字符已裁剪，省略 {omitted} 字符，请缩小查询范围]"
+    return f"{text[:head_len]}{catalog.tool_result_truncated(limit, omitted)}"
 
 
 class ToolResultBudgetHook:
-    """AfterToolHook：同轮大文本内容 SHA-256 去重折叠与单条工具返回字符上限裁剪。"""
+    """AfterToolHook（默认 order=20，位于 WorkingMemory(10) 之后以保障原文先入缓存）。"""
 
     def __init__(
         self,
         *,
-        order: int = 10,
+        order: int = 20,
         max_chars: int = 32_000,
         dedup_min_chars: int = 512,
-        failure_policy: Literal["fail_open", "fail_closed"] = "fail_open",
+        failure_policy: FailurePolicy = "fail_open",
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
         self.order = order
-        self.failure_policy = failure_policy
+        self.failure_policy: FailurePolicy = failure_policy
+        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._max_chars = max(800, int(max_chars))
         self._dedup_min_chars = max(128, int(dedup_min_chars))
 
@@ -51,9 +59,10 @@ class ToolResultBudgetHook:
         mode: ModeSpec,
         ctx: AgentContext,
     ) -> AfterToolOutcome:
+        cat = self._catalog
         raw_text = result.text if result.text else (result.error_message or "")
         limit = max(800, int(mode.max_single_tool_result_chars or self._max_chars))
-        trimmed = _truncate_text_boundary(raw_text, limit)
+        trimmed = _truncate_text_boundary(raw_text, limit, catalog=cat)
 
         seen: set[str] = ctx.seen_tool_result_hashes
         deduplicated = False
@@ -61,10 +70,7 @@ class ToolResultBudgetHook:
             digest = hashlib.sha256(trimmed.encode("utf-8", errors="replace")).hexdigest()
             if digest in seen:
                 first_line = next((ln.strip() for ln in trimmed.splitlines() if ln.strip()), "")[:80]
-                trimmed = (
-                    f"[本轮去重折叠 · 工具 `{call.name}` 返回了与前序步骤完全一致的 {len(trimmed)} 字符内容"
-                    f"（摘要：{first_line}），请直接复用前文已有数据]"
-                )
+                trimmed = cat.tool_result_dedup_folded(call.name, len(trimmed), first_line)
                 deduplicated = True
             else:
                 seen.add(digest)
@@ -77,7 +83,7 @@ class ToolResultBudgetHook:
 
 
 class ProgressiveDisclosureHook:
-    """AfterToolHook：消费 `ToolSpec.effect` 或 `result.summary.disclosure_delta`，扩容并刷新工具集。"""
+    """AfterToolHook（默认 order=30）：消费 `ToolSpec.effect` 或 `result.summary.disclosure_delta`。"""
 
     def __init__(
         self,
@@ -85,10 +91,10 @@ class ProgressiveDisclosureHook:
         order: int = 30,
         allowed_packs: Iterable[str] | None = None,
         registry: ToolRegistry | None = None,
-        failure_policy: Literal["fail_open", "fail_closed"] = "fail_open",
+        failure_policy: FailurePolicy = "fail_open",
     ) -> None:
         self.order = order
-        self.failure_policy = failure_policy
+        self.failure_policy: FailurePolicy = failure_policy
         self._allowed_packs = frozenset(allowed_packs) if allowed_packs is not None else None
         self._registry = registry
 
@@ -109,7 +115,11 @@ class ProgressiveDisclosureHook:
             try:
                 delta = spec.effect.apply(dict(call.arguments or {}), ctx)
             except Exception:
-                logger.warning("[agent-core] 工具 %s effect 计算失败，已按空增量忽略", call.name, exc_info=True)
+                logger.warning(
+                    "[agent-core] Tool %s effect computation failed; ignored as empty delta",
+                    call.name,
+                    exc_info=True,
+                )
                 delta = None
 
         raw_summary_delta = result.summary.get("disclosure_delta") if isinstance(result.summary, Mapping) else None
@@ -222,28 +232,30 @@ def create_search_tools_spec(
     auto_unlock: bool = True,
     max_results: int = 8,
     modes: Iterable[str] = (),
+    prompt_catalog: PromptCatalog | None = None,
 ) -> ToolSpec:
-    """构建开箱即用的 `search_tools` 元工具（按关键词+ToolGraph 检索并将解锁增量安全写入本次 ToolResult）。"""
+    """构建开箱即用的 `search_tools` 元工具（按关键词与 ToolGraph 检索并修复 producers 推导）。"""
+    cat = prompt_catalog or DEFAULT_PROMPT_CATALOG
     eff_limit = max(1, int(max_results))
     eff_allowed = list(allowed_packs) if allowed_packs is not None else None
 
     @local_tool(
         name=name,
-        description="按关键词或业务目标检索当前未加载的可用工具（支持自动按需暴露匹配工具以供下一步直接调用）。",
+        description=cat.search_tools_description,
         parameters_schema={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "需要寻找的工具能力关键词或动作描述"},
-                "limit": {"type": "integer", "description": f"最多返回候选数量，默认 {eff_limit}"},
+                "query": {"type": "string", "description": cat.search_tools_query_desc},
+                "limit": {"type": "integer", "description": cat.search_tools_limit_desc(eff_limit)},
             },
             "required": ["query"],
         },
         modes=modes,
         risk_level=ToolRiskLevel.READ,
         pack=pack,
-        stage="工具发现",
-        title="检索可用工具",
-        display_title="检索可用工具",
+        stage=cat.search_tools_stage,
+        title=cat.search_tools_title,
+        display_title=cat.search_tools_title,
         hidden_in_ui=True,
         is_meta=True,
         effect=None,
@@ -257,7 +269,7 @@ def create_search_tools_spec(
             return ToolResult(
                 ok=False,
                 error_code="MODE_NOT_RESOLVED",
-                error_message=f"未能解析当前运行模式 {ctx.mode!r}，出于最小权限原则拒绝检索未授权工具",
+                error_message=cat.mode_not_resolved_message(ctx.mode),
             )
         all_specs = registry.list_tools(mode_spec, ctx, packs=eff_allowed)
         graph = graph_provider() if graph_provider is not None else build_tool_graph(all_specs)
@@ -270,12 +282,9 @@ def create_search_tools_spec(
                 "title": s.effective_display_title,
                 "description": s.description[:160],
                 "producers": {
-                    k: list(v)
-                    for k, v in (
-                        (ent, graph.producers_of(ent))
-                        for ent in (s.produces_entities or ())
-                    )
-                    if v
+                    ent: list(prods)
+                    for ent in extract_consumed_entities(s)
+                    if (prods := graph.producers_of(ent))
                 },
             }
             for s in ranked
@@ -283,7 +292,6 @@ def create_search_tools_spec(
         summary_text = json.dumps({"matched": payload, "autoUnlocked": auto_unlock}, ensure_ascii=False)
         summary_payload: dict[str, Any] = {"matched_count": len(names)}
         if auto_unlock and names:
-            # 写入单次 ToolResult.summary，由 ProgressiveDisclosureHook 按步消费，避免并发共享 ctx.extras 覆写
             summary_payload["disclosure_delta"] = {"add_tools": names}
         return ToolResult(ok=True, data=payload, text=summary_text, summary=summary_payload)
 
@@ -299,25 +307,24 @@ def create_expand_tools_spec(
     name: str = "expand_tool_access",
     pack: str = "core",
     modes: Iterable[str] = (),
+    prompt_catalog: PromptCatalog | None = None,
 ) -> ToolSpec:
     """构建开箱即用的 `expand_tool_access` 元工具（按 Pack 名称批量解锁下一步可用工具组）。"""
+    cat = prompt_catalog or DEFAULT_PROMPT_CATALOG
     valid_packs = frozenset(allowed_packs if allowed_packs is not None else pack_descriptions.keys())
     packs_help = "\n".join(f"- {k}: {v}" for k, v in pack_descriptions.items() if k in valid_packs)
     effect = _ExpandPacksEffect(allowed_packs=valid_packs)
 
     @local_tool(
         name=name,
-        description=(
-            "按功能包（pack）名称扩展当前可用的工具集合，用于开启后续步骤需要的工具。\n"
-            f"可选功能包：\n{packs_help}"
-        ),
+        description=cat.expand_tools_description(packs_help),
         parameters_schema={
             "type": "object",
             "properties": {
                 "packs": {
                     "type": "array",
                     "items": {"type": "string", "enum": sorted(valid_packs)} if valid_packs else {"type": "string"},
-                    "description": "要解锁的功能包名称列表",
+                    "description": cat.expand_tools_packs_desc,
                 }
             },
             "required": ["packs"],
@@ -325,9 +332,9 @@ def create_expand_tools_spec(
         modes=modes,
         risk_level=ToolRiskLevel.READ,
         pack=pack,
-        stage="工具扩容",
-        title="扩展工具访问范围",
-        display_title="扩展工具访问范围",
+        stage=cat.expand_tools_stage,
+        title=cat.expand_tools_title,
+        display_title=cat.expand_tools_title,
         hidden_in_ui=True,
         is_meta=True,
         effect=effect,
@@ -342,7 +349,7 @@ def create_expand_tools_spec(
             return ToolResult(
                 ok=False,
                 error_code="MODE_NOT_RESOLVED",
-                error_message=f"未能解析当前运行模式 {ctx.mode!r}，出于最小权限原则拒绝扩展工具包",
+                error_message=cat.mode_not_resolved_message(ctx.mode),
             )
         unlocked_names = [
             s.name for s in registry.list_tools(mode_spec, ctx, packs=accepted) if not s.is_meta
@@ -351,7 +358,7 @@ def create_expand_tools_spec(
             return ToolResult(
                 ok=False,
                 error_code="INVALID_TOOL_PACK",
-                error_message=f"未知功能包 {rejected}，可用功能包：{sorted(valid_packs)}",
+                error_message=cat.invalid_tool_pack_message(rejected, sorted(valid_packs)),
             )
         text = json.dumps(
             {"acceptedPacks": accepted, "rejectedPacks": rejected, "unlockedTools": unlocked_names},

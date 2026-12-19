@@ -19,11 +19,10 @@ from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
     CompactionConfig,
+    DefaultZhPromptCatalog,
     ExitAccept,
-    ExitVerdict,
     GuardAllow,
     GuardRefuse,
-    GuardVerdict,
     HitlResolution,
     LoopConfig,
     ModeSpec,
@@ -35,6 +34,7 @@ from tidaltolabs.agent_core import (
     TurnSummary,
     local_tool,
 )
+from tidaltolabs.agent_core.hooks import ExitVerdict, GuardVerdict
 
 
 def _sse_response(chunks: list[dict[str, Any]]) -> httpx.Response:
@@ -140,13 +140,16 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
     assert len(seen_tool_lengths_step5) == 4
     assert all(n >= 10_000 for n in seen_tool_lengths_step5)
 
-    # 2. P0-2 真测：Tier 1 触发 on_micro_compacted 且仅触发一次/步；Tier 2 异常后严格熔断（3 轮工具仅调 1 次）
+    # 2. P0-2 真测：Tier 1 触发 on_micro_compacted；compactor 返回 HTTP 500 触发真 llm_failed 单轮熔断
     call_idx = 0
     compactor_calls = 0
 
     def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal call_idx
-        _ = req
+        nonlocal call_idx, compactor_calls
+        body = json.loads(req.content.decode("utf-8"))
+        if body.get("model") == "cmp":
+            compactor_calls += 1
+            return httpx.Response(500, json={"error": "compactor unavailable"})
         call_idx += 1
         if call_idx <= 3:
             return _sse_response(
@@ -197,6 +200,7 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
             enable_tier1_pruning=True,
             enable_tier2_summary=True,
             micro_compact_trigger_tokens=50,
+            history_compact_trigger_tokens=50,
             soft_budget_ratio=0.001,
             mid_budget_ratio=0.002,
             keep_recent_tool_rounds=1,
@@ -205,13 +209,6 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
         ),
         loop_config=LoopConfig(on_micro_compacted=_on_micro),
     )
-
-    async def _failing_compact(**_kwargs: Any) -> Any:
-        nonlocal compactor_calls
-        compactor_calls += 1
-        raise RuntimeError("compactor service unavailable")
-
-    app2.compaction.maybe_compact_history = _failing_compact  # type: ignore[method-assign]
     app2.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app2.register_tool(big_tool)
     frames2 = [f async for f in app2.run_turn(TurnInput(message="查数据"), user_id="u1")]
@@ -257,7 +254,6 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
             active_llm_slot=slot_name,
         )
         assert reconciler._resolve_window(st) == expected_win
-    # 覆盖 override_slot ContextVar 临时切至私有 32K 模型
     with priv_router.override_slot("sdef", "p/priv32"):
         st_ov = TurnState(
             ctx=priv_app.create_context(user_id="u1", username="u1", mode="default"),
@@ -267,7 +263,7 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
         )
         assert reconciler._resolve_window(st_ov) == 32_000
 
-    # 即使第 2、3 轮工具返回继续追加新消息，Tier 2 异常熔断后全轮严格只尝试 1 次
+    # 即使第 2、3 轮工具返回继续追加新消息，真 HTTP 500 触发 llm_failed 熔断后全轮严格只尝试 1 次
     assert compactor_calls == 1
 
 
@@ -414,6 +410,7 @@ async def test_subagent_cancel_inheritance_emit_phase_flag_and_hitl_revise_direc
     runner_no_phase = SubagentRunner(
         registry=app.registry,
         emit_phase_changed=False,
+        prompt_catalog=DefaultZhPromptCatalog(),
     )
     res_ok = await runner_no_phase.run(
         SubagentSpec(title="测试子代理", goal="总结", system_prompt="sys"),

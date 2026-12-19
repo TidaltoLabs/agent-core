@@ -9,6 +9,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+
 #: 保留 emoji ZWJ（零宽连接符），避免多码点组合 emoji 被拆散
 _KEEP_FORMAT_CHARS: frozenset[str] = frozenset({"\u200d"})
 
@@ -32,7 +34,7 @@ def sanitize_untrusted_line(text: str, fence_words: Sequence[str] = ()) -> str:
     cleaned = "".join(
         ch for ch in raw if unicodedata.category(ch) != "Cf" or ch in _KEEP_FORMAT_CHARS
     )
-    cleaned = " ".join(cleaned.split()).replace("[", "［").replace("]", "］")
+    cleaned = " ".join(cleaned.split()).replace("[", "\uff3b").replace("]", "\uff3d")
     words = tuple(w for w in fence_words if w)
     if words:
         previous: str | None = None
@@ -200,8 +202,10 @@ class TextSanitizer:
         *,
         extra_sensitive_keys: Iterable[str] = (),
         extra_non_secret_keys: Iterable[str] = (),
-        truncate_suffix: str = "...[已截断]",
+        truncate_suffix: str | None = None,
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
+        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._rules: tuple[SanitizerRule, ...] = DEFAULT_SANITIZER_RULES + tuple(extra_rules)
         self._sensitive_exact: frozenset[str] = DEFAULT_SENSITIVE_KEY_EXACT | frozenset(
             str(k).strip().lower().replace("-", "_") for k in extra_sensitive_keys if str(k).strip()
@@ -209,7 +213,9 @@ class TextSanitizer:
         self._non_secret_exact: frozenset[str] = DEFAULT_NON_SECRET_KEYS | frozenset(
             str(k).strip().lower().replace("-", "_") for k in extra_non_secret_keys if str(k).strip()
         )
-        self._truncate_suffix = truncate_suffix
+        self._truncate_suffix = (
+            truncate_suffix if truncate_suffix is not None else self._catalog.sanitizer_truncate_suffix
+        )
 
     def is_sensitive_key(self, key: str) -> bool:
         """判断字典键名是否属于凭据/密钥字段（排除已知 Token 计数字段）。"""
@@ -259,7 +265,7 @@ class TextSanitizer:
             out: dict[str, Any] = {}
             for idx, (k, v) in enumerate(obj.items()):
                 if idx >= max_items:
-                    out["_truncated"] = f"...共 {len(obj)} 项，已截断"
+                    out["_truncated"] = self._catalog.sanitizer_truncated_mapping(len(obj))
                     break
                 ks = str(k)
                 if redact_sensitive_keys and self.is_sensitive_key(ks):
@@ -288,6 +294,6 @@ class TextSanitizer:
                 for it in seq[:max_items]
             ]
             if len(seq) > max_items:
-                items.append(f"...(其余 {len(seq) - max_items} 项已省略)")
+                items.append(self._catalog.sanitizer_omitted_items(len(seq) - max_items))
             return tuple(items) if isinstance(obj, tuple) else items
         return self.sanitize_text(str(obj), max_len=max_str_len)

@@ -17,31 +17,29 @@ from tidaltolabs.agent_llm import (
     ProviderConfig,
     SlotBinding,
 )
+from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
 from tidaltolabs.agent_protocol import StepStartPayload
 
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
-    AllowAllAccessPolicy,
     CompactionConfig,
     ContextGovernance,
     DecisionPipeline,
-    DeclarativePackRouterHook,
     ModeSpec,
     ReadOnlyPolicy,
     ReconcileLoopKernel,
     RiskApprovalBeforeToolHook,
-    StandardRiskPolicy,
     ToolRegistry,
     ToolResult,
     ToolRiskLevel,
     TurnInput,
-    ensure_tool_call_pairing,
-    fenced_block,
     local_tool,
-    sanitize_untrusted_line,
-    strip_tag_characters,
 )
+from tidaltolabs.agent_core.compaction import ensure_tool_call_pairing
+from tidaltolabs.agent_core.hooks import DeclarativePackRouterHook
+from tidaltolabs.agent_core.policy import AllowAllAccessPolicy, StandardRiskPolicy
+from tidaltolabs.agent_core.sanitizer import fenced_block, sanitize_untrusted_line, strip_tag_characters
 
 
 def test_ensure_tool_call_pairing_and_overflow_preserves_tool_calls() -> None:
@@ -167,6 +165,7 @@ async def test_declarative_pack_router_hook_and_fail_open() -> None:
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(cfg, http_client=client)
+    register_systemone_adapter(router)
     hook = DeclarativePackRouterHook(
         {
             "task": DecisionQuestion(type="noul", instructions="是否涉及任务？"),
@@ -277,6 +276,7 @@ async def test_progressive_pack_engine_callbacks_and_ui_contract() -> None:
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(cfg, http_client=client)
+    register_systemone_adapter(router)
 
     app = AgentRuntimeApp(llm=router)
     mode = ModeSpec(
@@ -381,6 +381,7 @@ async def test_engine_cancel_fills_unhandled_tool_calls() -> None:
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(cfg, http_client=client)
+    register_systemone_adapter(router)
     registry = ToolRegistry()
     executed = 0
 
@@ -388,7 +389,7 @@ async def test_engine_cancel_fills_unhandled_tool_calls() -> None:
         name="w1",
         description="写",
         parameters_schema={"type": "object"},
-        risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+        risk_level=ToolRiskLevel.SAFE_WRITE,
     )
     async def _w1(_args: dict[str, Any], _ctx: AgentContext) -> ToolResult:
         nonlocal executed

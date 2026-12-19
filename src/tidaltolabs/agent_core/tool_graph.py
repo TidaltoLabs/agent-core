@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tidaltolabs.agent_core.policy import ToolRiskLevel
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
 from tidaltolabs.agent_core.tools import ToolSpec
 
 #: 识别 `<entity>_id` / `<entity>_ids` 参数命名模式
@@ -45,7 +46,8 @@ class ToolGraph:
         return out
 
 
-def _extract_consumed_entities(spec: ToolSpec) -> list[str]:
+def extract_consumed_entities(spec: ToolSpec) -> list[str]:
+    """提取工具 parameters_schema 中消费的 `<entity>_id` / `<entity>_ids` 实体名称列表。"""
     props = spec.parameters_schema.get("properties") if isinstance(spec.parameters_schema, Mapping) else None
     if not isinstance(props, Mapping):
         return []
@@ -55,6 +57,9 @@ def _extract_consumed_entities(spec: ToolSpec) -> list[str]:
         if match:
             entities.append(match.group("entity"))
     return entities
+
+
+_extract_consumed_entities = extract_consumed_entities
 
 
 def build_tool_graph(
@@ -85,7 +90,7 @@ def build_tool_graph(
             else:
                 domain_writers[eff_domain].append(spec.name)
 
-        ents = _extract_consumed_entities(spec)
+        ents = extract_consumed_entities(spec)
         consumed_by_tool[spec.name] = set(ents)
         for ent in ents:
             if spec.name not in consumers[ent]:
@@ -95,11 +100,9 @@ def build_tool_graph(
     for spec in tools:
         if spec.is_meta or spec.not_a_producer:
             continue
-        # 1. 显式声明 produces_entities 直接作为产出方
         for ent in spec.produces_entities:
             if ent and spec.name not in producers[ent]:
                 producers[ent].append(spec.name)
-        # 2. 结构化确定性推导：同域 + 只读 + 分页/有界列表 + 自身不消费该实体 ID
         if spec.risk_level != ToolRiskLevel.READ or spec.result_scale not in _PRODUCER_SCALES:
             continue
         eff_domain = (spec.domain or spec.pack or "").strip()
@@ -135,8 +138,16 @@ def build_tool_graph(
     )
 
 
-def annotate_tool_parameters(spec: ToolSpec, graph: ToolGraph) -> dict[str, Any]:
+def annotate_tool_parameters(
+    spec: ToolSpec,
+    graph: ToolGraph,
+    *,
+    hint_template: str | None = None,
+    prompt_catalog: PromptCatalog | None = None,
+) -> dict[str, Any]:
     """返回参数描述注入了 ID 获取指引的 `parameters_schema` 深拷贝（不改动原 Spec）。"""
+    cat = prompt_catalog or DEFAULT_PROMPT_CATALOG
+    tpl = hint_template if hint_template is not None else cat.tool_graph_id_hint_template
     schema = copy.deepcopy(spec.parameters_schema)
     props = schema.get("properties")
     if not isinstance(props, dict):
@@ -152,10 +163,10 @@ def annotate_tool_parameters(spec: ToolSpec, graph: ToolGraph) -> dict[str, Any]
         prod = graph.producers_of(entity)
         if not prod:
             continue
-        hint = f"（可先通过 {', '.join(prod)} 获取）"
+        hint = tpl.format(producers=", ".join(prod))
         existing_desc = str(prop_def.get("description") or "").strip()
         if hint not in existing_desc:
-            prop_def["description"] = f"{existing_desc}{hint}" if existing_desc else hint.strip("（）")
+            prop_def["description"] = f"{existing_desc}{hint}" if existing_desc else hint.strip(" ()")
     return schema
 
 
@@ -226,7 +237,6 @@ def rank_tools(
                 score += 1.5
         base_scores[spec.name] = score
 
-    # 图邻域加权传播：高分命中工具的写配对或 ID 产出邻居获得适量助推
     final_scores = dict(base_scores)
     if graph is not None:
         for name, sc in base_scores.items():
@@ -237,7 +247,7 @@ def rank_tools(
                 if wr in final_scores:
                     final_scores[wr] += sc * 0.25
             spec = spec_by_name[name]
-            for ent in _extract_consumed_entities(spec):
+            for ent in extract_consumed_entities(spec):
                 for prod in graph.producers_of(ent):
                     if prod in final_scores:
                         final_scores[prod] += sc * 0.35

@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -24,16 +24,18 @@ from tidaltolabs.agent_core.disclosure import (
 )
 from tidaltolabs.agent_core.errors import CoreError
 from tidaltolabs.agent_core.hooks import DecisionPipeline
-from tidaltolabs.agent_core.kernel import (
+from tidaltolabs.agent_core.kernel import ReconcileLoopKernel
+from tidaltolabs.agent_core.memory import LoopWorkingMemory
+from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.state import (
     BeforeStepCallback,
     LoopConfig,
     OnStepPersistedCallback,
-    ReconcileLoopKernel,
     StateReconciler,
     TransitionListener,
     TurnSpec,
 )
-from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentSpec
 from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph
 from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec, local_tool
@@ -56,11 +58,11 @@ class ArtifactResult:
         has_content = self.content is not None  # b"" 为合法空字节产物，严禁 falsy 判空
         has_file = self.file_path is not None
         if not has_content and not has_file:
-            raise ValueError("ArtifactResult 必须提供 content 或 file_path 之一")
+            raise ValueError("ArtifactResult requires either content or file_path")
         if has_content and has_file:
-            raise ValueError("ArtifactResult 的 content 与 file_path 互斥，不可同时指定")
+            raise ValueError("ArtifactResult content and file_path are mutually exclusive")
         if self.delete_source_after_save and not has_file:
-            raise ValueError("delete_source_after_save=True 仅允许在提供 file_path 时启用")
+            raise ValueError("delete_source_after_save=True is only allowed when file_path is provided")
 
     @property
     def is_file_backed(self) -> bool:
@@ -155,7 +157,7 @@ class InMemoryDispatchPayloadStore:
 
 
 class AgentRuntimeApp:
-    """控制平面统一装配入口，连接扩展点、决策点与水平触发内核。"""
+    """控制平面统一装配入口，连接扩展点、决策点、提示词目录与水平触发内核。"""
 
     def __init__(
         self,
@@ -164,42 +166,67 @@ class AgentRuntimeApp:
         compaction_config: CompactionConfig | None = None,
         loop_config: LoopConfig | None = None,
         dispatch_payload_store: DispatchPayloadStore | None = None,
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
+        self._catalog: PromptCatalog = (
+            prompt_catalog
+            or (loop_config.prompt_catalog if loop_config is not None else None)
+            or DEFAULT_PROMPT_CATALOG
+        )
+        eff_loop_cfg = (
+            replace(loop_config, prompt_catalog=self._catalog)
+            if (loop_config is not None and loop_config.prompt_catalog is None)
+            else (loop_config or LoopConfig(prompt_catalog=self._catalog))
+        )
         self.llm: Any | None = llm
-        self.registry = ToolRegistry()
-        self.pipeline = DecisionPipeline()
-        self.compaction = ContextGovernance(compaction_config)
+        self.registry = ToolRegistry(prompt_catalog=self._catalog)
+        self.pipeline = DecisionPipeline(prompt_catalog=self._catalog)
+        self.compaction = ContextGovernance(compaction_config, prompt_catalog=self._catalog)
         self.kernel = ReconcileLoopKernel(
             registry=self.registry,
             pipeline=self.pipeline,
             compaction=self.compaction,
-            config=loop_config,
+            config=eff_loop_cfg,
+            prompt_catalog=self._catalog,
         )
         self.subagent_runner = SubagentRunner(
             registry=self.registry,
             compaction=self.compaction,
             pipeline=self.pipeline,
-            retry_policy=loop_config.output_retry_policy if loop_config else None,
-            surface_guard=loop_config.surface_guard if loop_config else None,
-            step_options_resolver=loop_config.step_options_resolver if loop_config else None,
-            step_presentation_resolver=loop_config.step_presentation_resolver if loop_config else None,
+            loop_config=eff_loop_cfg,
             kernel=self.kernel,
+            prompt_catalog=self._catalog,
         )
         self._modes: dict[str, ModeSpec] = {}
         self._adapters: list[ToolAdapter] = []
         self._executors: dict[str, AsyncExecutionHandler] = {}
         self._capabilities: dict[str, Capability] = {}
+        self._auto_refresh_tool_graph: bool = False
+        self._defer_tool_graph_refresh: bool = False
         self.dispatch_payload_store: DispatchPayloadStore = (
             dispatch_payload_store or InMemoryDispatchPayloadStore()
         )
 
+    @property
+    def prompt_catalog(self) -> PromptCatalog:
+        """只读返回当前控制平面提示词目录。"""
+        return self._catalog
+
+    def _refresh_tool_graph(self) -> ToolGraph:
+        graph = build_tool_graph(self.registry.list_all_specs())
+        self.kernel.set_tool_graph(graph)
+        return graph
+
     def register_mode(self, mode: ModeSpec) -> None:
-        """注册或更新模式规格。"""
+        """注册或更新模式规格（原子校验所有适用该模式的既有工具，失败则不写入）。"""
+        for spec in self.registry.list_all_specs():
+            if not spec.modes or mode.name in spec.modes:
+                self.registry.validate_against_mode(spec, mode)
         self._modes[mode.name] = mode
 
     def get_mode(self, name: str) -> ModeSpec:
         if name not in self._modes:
-            raise CoreError("MODE_NOT_FOUND", f"未注册的模式: {name!r}", status_code=404)
+            raise CoreError("MODE_NOT_FOUND", f"Unregistered mode: {name!r}", status_code=404)
         return self._modes[name]
 
     def list_modes(self) -> dict[str, ModeSpec]:
@@ -211,7 +238,7 @@ class AgentRuntimeApp:
         return dict(self._capabilities)
 
     def register_tool(self, spec: ToolSpec) -> None:
-        """注册单个工具并校验关联模式的风险策略。"""
+        """注册单个工具并校验关联模式的风险策略；若启用图谱自动刷新则重建图谱。"""
         if spec.modes:
             for mname in spec.modes:
                 if mname in self._modes:
@@ -220,19 +247,28 @@ class AgentRuntimeApp:
             for m in self._modes.values():
                 self.registry.validate_against_mode(spec, m)
         self.registry.register(spec)
+        if self._auto_refresh_tool_graph and not self._defer_tool_graph_refresh:
+            self._refresh_tool_graph()
 
     def mount_adapter(self, adapter: ToolAdapter) -> None:
         """挂载外部/本地工具适配器（需调用 sync_adapters() 拉取工具清单）。"""
         self._adapters.append(adapter)
 
     async def sync_adapters(self, ctx: AgentContext | None = None) -> int:
-        """从全部已挂载适配器发现工具并注册到 ToolRegistry，返回同步工具总数。"""
+        """从全部已挂载适配器发现工具并注册到 ToolRegistry，批量完成后按需单次刷新图谱。"""
         count = 0
-        for adapter in self._adapters:
-            discovered = await adapter.discover_tools(ctx)
-            for spec in discovered:
-                self.register_tool(spec)
-                count += 1
+        prev_defer = self._defer_tool_graph_refresh
+        self._defer_tool_graph_refresh = True
+        try:
+            for adapter in self._adapters:
+                discovered = await adapter.discover_tools(ctx)
+                for spec in discovered:
+                    self.register_tool(spec)
+                    count += 1
+        finally:
+            self._defer_tool_graph_refresh = prev_defer
+        if self._auto_refresh_tool_graph and count > 0:
+            self._refresh_tool_graph()
         return count
 
     def register_hook(self, hook: Any) -> None:
@@ -258,38 +294,46 @@ class AgentRuntimeApp:
         max_result_chars: int = 32_000,
         modes: Iterable[str] = (),
     ) -> ToolGraph:
-        """一行装配渐进式工具披露闭环（结果预算裁剪 + 披露 Hook + search/expand 元工具）并返回 ToolGraph。"""
+        """一行装配渐进式工具披露闭环并开启后续工具注册自动刷新 ToolGraph。"""
+        self._auto_refresh_tool_graph = True
         if include_result_budget:
-            self.register_hook(ToolResultBudgetHook(max_chars=max_result_chars))
+            self.register_hook(
+                ToolResultBudgetHook(max_chars=max_result_chars, prompt_catalog=self._catalog)
+            )
         eff_packs = (
             list(allowed_packs)
             if allowed_packs is not None
             else (list(pack_descriptions.keys()) if pack_descriptions else None)
         )
         self.register_hook(ProgressiveDisclosureHook(allowed_packs=eff_packs, registry=self.registry))
-        if include_search:
-            self.register_tool(
-                create_search_tools_spec(
-                    self.registry,
-                    graph_provider=lambda: build_tool_graph(self.registry.list_all_specs()),
-                    mode_resolver=self.get_mode,
-                    allowed_packs=eff_packs,
-                    modes=modes,
+        prev_defer = self._defer_tool_graph_refresh
+        self._defer_tool_graph_refresh = True
+        try:
+            if include_search:
+                self.register_tool(
+                    create_search_tools_spec(
+                        self.registry,
+                        graph_provider=lambda: build_tool_graph(self.registry.list_all_specs()),
+                        mode_resolver=self.get_mode,
+                        allowed_packs=eff_packs,
+                        modes=modes,
+                        prompt_catalog=self._catalog,
+                    )
                 )
-            )
-        if include_expand and pack_descriptions:
-            self.register_tool(
-                create_expand_tools_spec(
-                    self.registry,
-                    pack_descriptions=pack_descriptions,
-                    allowed_packs=eff_packs,
-                    mode_resolver=self.get_mode,
-                    modes=modes,
+            if include_expand and pack_descriptions:
+                self.register_tool(
+                    create_expand_tools_spec(
+                        self.registry,
+                        pack_descriptions=pack_descriptions,
+                        allowed_packs=eff_packs,
+                        mode_resolver=self.get_mode,
+                        modes=modes,
+                        prompt_catalog=self._catalog,
+                    )
                 )
-            )
-        graph = build_tool_graph(self.registry.list_all_specs())
-        self.kernel.set_tool_graph(graph)
-        return graph
+        finally:
+            self._defer_tool_graph_refresh = prev_defer
+        return self._refresh_tool_graph()
 
     def register_executor(self, handler: AsyncExecutionHandler) -> None:
         """注册异步长任务执行点处理器。"""
@@ -315,6 +359,7 @@ class AgentRuntimeApp:
         modes: Iterable[str] = (),
     ) -> ToolSpec:
         """一行装配受控深度=1 Subagent 委派工具，自动接入当前流实时 subagent_step 透传。"""
+        cat = self._catalog
         packs_map = dict(pack_descriptions or {})
         core_set = frozenset(core_packs)
         runner = self.subagent_runner
@@ -322,30 +367,30 @@ class AgentRuntimeApp:
 
         @local_tool(
             name=name,
-            description="将复杂独立子目标委派给隔离的子代理（depth=1，禁用递归委派）并实时返回进展与结论。",
+            description=cat.subagent_tool_description,
             parameters_schema={
                 "type": "object",
                 "properties": {
-                    "title": {"type": "string", "description": "子任务简短标题"},
-                    "goal": {"type": "string", "description": "需要子代理完成的明确子目标描述"},
+                    "title": {"type": "string", "description": cat.subagent_tool_title_desc},
+                    "goal": {"type": "string", "description": cat.subagent_tool_goal_desc},
                 },
                 "required": ["goal"],
             },
             modes=modes,
             risk_level=ToolRiskLevel.READ,
             pack="core",
-            stage="子代理分析",
-            title="委派子代理分析",
+            stage=cat.subagent_tool_stage,
+            title=cat.subagent_tool_title,
         )
         async def _subagent_tool(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
-            title = str(args.get("title") or "专项子任务")
+            title = str(args.get("title") or cat.subagent_default_task_title)
             goal = str(args.get("goal") or "")
             mode_spec = app_ref.get_mode(ctx.mode)
             if not mode_spec.allow_subagent:
                 return ToolResult(
                     ok=False,
                     error_code="SUBAGENT_FORBIDDEN",
-                    error_message=f"当前模式 {mode_spec.name!r} 禁止委派子代理",
+                    error_message=cat.subagent_forbidden_mode(mode_spec.name),
                 )
             spec = SubagentSpec(
                 title=title,
@@ -367,12 +412,13 @@ class AgentRuntimeApp:
                 ok=res.ok,
                 text=res.summary,
                 error_code=None if res.ok else (res.error_code or "SUBAGENT_FAILED"),
-                error_message=None if res.ok else (res.summary or "子代理执行失败"),
+                error_message=None if res.ok else (res.summary or cat.subagent_error_fallback),
                 data={
                     "steps": res.steps,
                     "routedPacks": list(res.routed_packs),
                     "routingMode": res.routing_mode,
                     "usage": dict(res.usage),
+                    "llmCalls": res.llm_calls,
                     "artifacts": dict(res.artifacts),
                 },
             )
@@ -398,7 +444,7 @@ class AgentRuntimeApp:
         if eff_llm is None:
             raise CoreError(
                 "LLM_NOT_CONFIGURED",
-                "AgentRuntimeApp 未配置默认 llm，且本次调用未通过参数注入轮次 llm。",
+                "AgentRuntimeApp has no default llm configured and no per-turn llm was provided.",
                 status_code=500,
             )
         metadata = dict(turn.metadata) if turn else {}
@@ -410,6 +456,7 @@ class AgentRuntimeApp:
             conversation_uid=conversation_uid or f"conv_{uuid.uuid4().hex[:10]}",
             run_id=run_id or f"run_{uuid.uuid4().hex[:10]}",
             llm=eff_llm,
+            working_memory=LoopWorkingMemory(prompt_catalog=self._catalog),
             hitl_resolution=turn.hitl_resolution if turn else None,
             metadata=metadata,
             latest_user_text=turn.message if turn else "",

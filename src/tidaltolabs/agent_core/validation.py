@@ -20,10 +20,12 @@ from tidaltolabs.agent_llm import (
 from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest
 from tidaltolabs.agent_core.hooks import (
     BeforeToolVerdict,
+    FailurePolicy,
     ToolProceed,
     ToolShortCircuitErr,
 )
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
 from tidaltolabs.agent_core.tools import ToolSpec
 
 _jsonschema: Any = None
@@ -44,13 +46,6 @@ PostRepairValidatorFn = Callable[
 ]
 
 
-def _malformed_arguments_message(raw: Any) -> str:
-    return (
-        f"参数不是完整合法的 JSON 对象（疑似被截断或引号未转义），收到的原文：{raw!r}。"
-        "请重新发起调用并将参数写成完整合法的 JSON 对象。"
-    )
-
-
 def _match_json_type(val: Any, expected_type: str) -> bool:
     if expected_type == "object":
         return isinstance(val, Mapping)
@@ -69,24 +64,30 @@ def _match_json_type(val: Any, expected_type: str) -> bool:
     return True
 
 
-def _builtin_validate(schema: Mapping[str, Any], value: Any, path: str = "") -> list[str]:
+def _builtin_validate(
+    schema: Mapping[str, Any],
+    value: Any,
+    path: str = "",
+    *,
+    catalog: PromptCatalog = DEFAULT_PROMPT_CATALOG,
+) -> list[str]:
     """纯标准库轻量 JSON Schema 校验器（未安装 jsonschema 时的确定性降级路径）。"""
     errors: list[str] = []
-    loc = path or "(顶层参数)"
+    loc = path or catalog.validation_top_level_loc
 
     expected_type = schema.get("type")
     if isinstance(expected_type, str):
         if not _match_json_type(value, expected_type):
-            errors.append(f"字段 {loc}：值 {value!r} 不符合类型 {expected_type}")
+            errors.append(catalog.validation_type_mismatch(loc, value, expected_type))
             return errors
     elif isinstance(expected_type, list):
         if not any(_match_json_type(value, str(t)) for t in expected_type):
-            errors.append(f"字段 {loc}：值 {value!r} 不符合允许类型 {expected_type}")
+            errors.append(catalog.validation_type_mismatch(loc, value, expected_type))
             return errors
 
     enum_vals = schema.get("enum")
     if isinstance(enum_vals, list) and value not in enum_vals:
-        errors.append(f"字段 {loc}：{value!r} 不在允许枚举 {enum_vals} 中")
+        errors.append(catalog.validation_enum_mismatch(loc, value, enum_vals))
 
     if isinstance(value, Mapping):
         raw_props = schema.get("properties")
@@ -95,26 +96,26 @@ def _builtin_validate(schema: Mapping[str, Any], value: Any, path: str = "") -> 
         req: list[Any] = raw_req if isinstance(raw_req, list) else []
         for req_key in req:
             if req_key not in value:
-                errors.append(f"字段 {loc}：缺少必填属性 {req_key!r}")
+                errors.append(catalog.validation_missing_required(loc, req_key))
 
         if schema.get("additionalProperties") is False:
             extra_keys = sorted(str(k) for k in value if k not in props)
             for ek in extra_keys:
                 ek_path = f"{path}.{ek}" if path else ek
-                errors.append(f"字段 {ek_path}：存在 schema 未声明的多余属性")
+                errors.append(catalog.validation_extra_property(ek_path))
 
         for k, sub_val in value.items():
             sub_schema = props.get(k)
             if isinstance(sub_schema, Mapping):
                 sub_path = f"{path}.{k}" if path else str(k)
-                errors.extend(_builtin_validate(sub_schema, sub_val, sub_path))
+                errors.extend(_builtin_validate(sub_schema, sub_val, sub_path, catalog=catalog))
 
     elif isinstance(value, list):
         items_schema = schema.get("items")
         if isinstance(items_schema, Mapping):
             for idx, item in enumerate(value):
                 item_path = f"{path}.{idx}" if path else str(idx)
-                errors.extend(_builtin_validate(items_schema, item, item_path))
+                errors.extend(_builtin_validate(items_schema, item, item_path, catalog=catalog))
 
     return errors
 
@@ -124,39 +125,35 @@ def validate_tool_arguments(
     arguments: Mapping[str, Any] | None,
     *,
     use_jsonschema: bool = True,
+    prompt_catalog: PromptCatalog | None = None,
 ) -> list[str]:
-    """按 JSON Schema 校验工具入参，返回人类可读的带路径错误列表；空列表表示校验通过。"""
+    """按 JSON Schema 校验工具入参，返回带路径错误列表；空列表表示校验通过。"""
+    cat = prompt_catalog or DEFAULT_PROMPT_CATALOG
     args = dict(arguments or {})
     if is_malformed_tool_args(args):
         raw_val = args.get("_raw")
-        return [_malformed_arguments_message(raw_val)]
+        return [cat.validation_malformed_json(raw_val)]
 
     if use_jsonschema and _jsonschema is not None:
         validator = _jsonschema.Draft202012Validator(dict(schema))
         errs = sorted(validator.iter_errors(args), key=lambda e: [str(p) for p in e.absolute_path])
         formatted: list[str] = []
         for err in errs:
-            loc = ".".join(str(p) for p in err.absolute_path) or "(顶层参数)"
-            formatted.append(f"字段 {loc}：{err.message}")
+            loc = ".".join(str(p) for p in err.absolute_path) or cat.validation_top_level_loc
+            formatted.append(cat.validation_field_error(loc, err.message))
         return formatted
 
-    return _builtin_validate(schema, args)
+    return _builtin_validate(schema, args, catalog=cat)
 
 
 class SchemaValidateAndRepairHook:
-    """可插拔 BeforeToolHook：JSON Schema 入参校验 + 窄范围无历史侧路修复。
-
-    设计原则：
-    - 校验通过直接放行；原始 JSON 本身畸形则不侧路猜参，直接打回主模型重传；
-    - 校验失败且允许修复时，用工具自身 schema 发起最多 `max_attempts` 次窄范围调用，
-      不污染主对话历史、不消耗主 Loop 步数；
-    - 高风险写工具默认不自动侧路改参（可通过 `should_repair` 策略自定义）。
-    """
+    """可插拔 BeforeToolHook（默认 order=10，早于 WorkingMemory 和 RiskApproval）：入参校验 + 窄范围修复。"""
 
     def __init__(
         self,
         *,
-        order: int = 15,
+        order: int = 10,
+        failure_policy: FailurePolicy = "fail_open",
         max_attempts: int = 3,
         repair_slot: str = "chat.main",
         enable_repair: bool = True,
@@ -166,8 +163,11 @@ class SchemaValidateAndRepairHook:
         post_repair_validator: PostRepairValidatorFn | None = None,
         max_tokens: int = 2048,
         use_jsonschema: bool = True,
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
         self.order = order
+        self.failure_policy: FailurePolicy = failure_policy
+        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._max_attempts = max(1, int(max_attempts))
         self._repair_slot = repair_slot
         self._enable_repair = enable_repair
@@ -201,6 +201,7 @@ class SchemaValidateAndRepairHook:
         mode: ModeSpec,
         ctx: AgentContext,
     ) -> BeforeToolVerdict | None:
+        cat = self._catalog
         slot = mode.model_slots.get("repair", self._repair_slot)
         try:
             ctx.llm.resolve_capability(slot, is_slot=True)
@@ -212,7 +213,7 @@ class SchemaValidateAndRepairHook:
                 "type": "function",
                 "function": {
                     "name": _REPAIR_TOOL_NAME,
-                    "description": f"提交修正后的 {spec.name} 调用参数。",
+                    "description": cat.validation_repair_tool_desc(spec.name),
                     "parameters": dict(schema),
                 },
             }
@@ -232,17 +233,21 @@ class SchemaValidateAndRepairHook:
             temperature=0.0,
         )
 
-        # 若无异步 post_repair_validator，直接由 run_judgment 完整托管多轮重试闭环
         if self._post_repair_validator is None:
             last_schema_err: list[str] = list(cur_errors)
 
             def _validate_sync(candidate: dict[str, Any]) -> Verdict:
                 nonlocal cur_args, last_schema_err
-                errs = validate_tool_arguments(schema, candidate, use_jsonschema=self._use_jsonschema)
+                errs = validate_tool_arguments(
+                    schema,
+                    candidate,
+                    use_jsonschema=self._use_jsonschema,
+                    prompt_catalog=cat,
+                )
                 if errs:
                     cur_args = dict(candidate)
                     last_schema_err = errs
-                    return Verdict(ok=False, feedback="；".join(errs))
+                    return Verdict(ok=False, feedback="; ".join(errs))
                 return Verdict(ok=True)
 
             multi_spec = JudgmentSpec(
@@ -261,14 +266,14 @@ class SchemaValidateAndRepairHook:
             j_res = await run_judgment(
                 multi_spec,
                 lambda _att, _rej: JudgmentInput(
-                    instruction="你是严谨的 JSON 参数修复器，只通过工具调用返回修正参数。",
+                    instruction=cat.validation_repair_instruction,
                     materials=[
-                        ("工具名与说明", f"{spec.name}\n{spec.description}"),
-                        ("参数 Schema", json.dumps(dict(schema), ensure_ascii=False)),
-                        ("待修正参数", json.dumps(cur_args, ensure_ascii=False)),
-                        ("校验报错", "；".join(last_schema_err)),
+                        (cat.validation_mat_tool, f"{spec.name}\n{spec.description}"),
+                        (cat.validation_mat_schema, json.dumps(dict(schema), ensure_ascii=False)),
+                        (cat.validation_mat_args, json.dumps(cur_args, ensure_ascii=False)),
+                        (cat.validation_mat_errors, "; ".join(last_schema_err)),
                     ],
-                    directive=f"请严格依据参数 Schema 修正后调用 {_REPAIR_TOOL_NAME} 提交。",
+                    directive=cat.validation_repair_directive(_REPAIR_TOOL_NAME),
                 ),
                 router=ctx.llm,
                 slot=slot,
@@ -283,19 +288,18 @@ class SchemaValidateAndRepairHook:
         ) -> Callable[[int, Any], JudgmentInput]:
             def _make(_att: int, _rej: Any) -> JudgmentInput:
                 return JudgmentInput(
-                    instruction="你是严谨的 JSON 参数修复器，只通过工具调用返回修正参数。",
+                    instruction=cat.validation_repair_instruction,
                     materials=[
-                        ("工具名与说明", f"{spec.name}\n{spec.description}"),
-                        ("参数 Schema", json.dumps(dict(schema), ensure_ascii=False)),
-                        ("上一次提交参数", json.dumps(sa, ensure_ascii=False)),
-                        ("校验报错", "；".join(se)),
+                        (cat.validation_mat_tool, f"{spec.name}\n{spec.description}"),
+                        (cat.validation_mat_schema, json.dumps(dict(schema), ensure_ascii=False)),
+                        (cat.validation_mat_prev_args, json.dumps(sa, ensure_ascii=False)),
+                        (cat.validation_mat_errors, "; ".join(se)),
                     ],
-                    directive=f"请严格依据参数 Schema 与报错修正后调用 {_REPAIR_TOOL_NAME} 提交。",
+                    directive=cat.validation_repair_directive(_REPAIR_TOOL_NAME),
                 )
 
             return _make
 
-        # 存在异步 post_repair_validator 时，通过 run_judgment 逐轮提交并反馈业务校验错误
         for _attempt in range(1, self._max_attempts + 1):
             j_res = await run_judgment(
                 single_step_spec,
@@ -306,14 +310,19 @@ class SchemaValidateAndRepairHook:
             if j_res.outcome != "ok" or not isinstance(j_res.value, dict):
                 if j_res.error == "exception":
                     logger.warning(
-                        "[agent-core] 工具参数侧路修复调用异常：tool=%s err=%s",
+                        "[agent-core] Tool argument repair failed: tool=%s err=%s",
                         spec.name,
                         j_res.exception,
                     )
                 continue
 
             candidate = dict(j_res.value)
-            cand_errors = validate_tool_arguments(schema, candidate, use_jsonschema=self._use_jsonschema)
+            cand_errors = validate_tool_arguments(
+                schema,
+                candidate,
+                use_jsonschema=self._use_jsonschema,
+                prompt_catalog=cat,
+            )
             if cand_errors:
                 cur_args = candidate
                 cur_errors = cand_errors
@@ -344,24 +353,35 @@ class SchemaValidateAndRepairHook:
         if spec is None or not spec.parameters_schema:
             return ToolProceed()
 
+        cat = self._catalog
         args = dict(call.arguments or {})
         schema = self._schema_resolver(spec, ctx) if self._schema_resolver is not None else spec.parameters_schema
 
         if is_malformed_tool_args(args):
-            errs = validate_tool_arguments(schema, args, use_jsonschema=self._use_jsonschema)
+            errs = validate_tool_arguments(
+                schema,
+                args,
+                use_jsonschema=self._use_jsonschema,
+                prompt_catalog=cat,
+            )
             return ToolShortCircuitErr(
                 error_code="MALFORMED_ARGUMENTS",
-                hint=f"调用工具 {call.name} 的参数不是合法 JSON：" + "；".join(errs),
+                hint=cat.validation_malformed_hint(call.name, errs),
             )
 
-        errors = validate_tool_arguments(schema, args, use_jsonschema=self._use_jsonschema)
+        errors = validate_tool_arguments(
+            schema,
+            args,
+            use_jsonschema=self._use_jsonschema,
+            prompt_catalog=cat,
+        )
         if not errors:
             return ToolProceed()
 
         if not self._allow_repair(call, spec, mode, ctx):
             return ToolShortCircuitErr(
                 error_code="INVALID_ARGUMENTS",
-                hint=f"调用工具 {call.name} 的参数不正确：" + "；".join(errors),
+                hint=cat.validation_invalid_hint(call.name, errors),
             )
 
         repaired_verdict = await self._repair_arguments(
@@ -375,6 +395,6 @@ class SchemaValidateAndRepairHook:
         if repaired_verdict is None:
             return ToolShortCircuitErr(
                 error_code="INVALID_ARGUMENTS",
-                hint=f"调用工具 {call.name} 的参数不正确：" + "；".join(errors),
+                hint=cat.validation_invalid_hint(call.name, errors),
             )
         return repaired_verdict

@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+
 
 @dataclass(frozen=True)
 class LoopPolicy:
@@ -68,6 +70,11 @@ class LoopWorkingMemory:
     pinned_notes: list[str] = field(default_factory=list)
     abort_reason: str | None = None
     key_normalizer: Callable[[str, dict[str, Any]], str] | None = None
+    prompt_catalog: PromptCatalog | None = None
+
+    @property
+    def _catalog(self) -> PromptCatalog:
+        return self.prompt_catalog or DEFAULT_PROMPT_CATALOG
 
     def _make_read_key(self, tool_name: str, args: dict[str, Any]) -> str:
         if self.key_normalizer is not None:
@@ -88,11 +95,11 @@ class LoopWorkingMemory:
             self.pinned_notes.append(clean)
 
     def render_pinned_notes(self, *, max_items: int = 12) -> str:
-        """渲染Append-Only用户后缀可用的钉住记忆区块。"""
+        """渲染 Append-Only 用户后缀可用的钉住记忆区块。"""
         if not self.pinned_notes:
             return ""
         items = self.pinned_notes[-max_items:]
-        return "【本轮已钉住工作记忆】\n" + "\n".join(f"- {n}" for n in items)
+        return f"{self._catalog.pinned_notes_header}\n" + "\n".join(f"- {n}" for n in items)
 
     def check_read_cache(self, tool_name: str, args: dict[str, Any]) -> str | None:
         """命中同参幂等读缓存时返回缓存内容。"""
@@ -115,8 +122,8 @@ class LoopWorkingMemory:
         self.tripped_scopes.pop(scope, None)
 
     def check_scope_tripped(self, scope_key: str) -> str | None:
-        """若当前作用域已被局部熔断，返回熔断原因。"""
-        return self.tripped_scopes.get(scope_key or "default")
+        """若当前作用域已被局部熔断，返回熔断原因（与 record_outcome 归一化口径对齐）。"""
+        return self.tripped_scopes.get((scope_key or "default").strip() or "default")
 
     def record_outcome(
         self,
@@ -174,10 +181,7 @@ class LoopWorkingMemory:
         if attempt >= self.policy.scope_retry_limit or same_streak >= self.policy.same_reason_limit:
             scope_tripped = True
             self.tripped_scopes[scope] = err_reason
-            guidance = (
-                f"作用域 `{scope}` 已触发局部熔断（原因: {err_reason}），"
-                "请勿继续在相同方向重试，建议切换策略或基于现有结果收口。"
-            )
+            guidance = self._catalog.scope_tripped_guidance(scope, err_reason)
             self.pin_note(guidance)
 
         if (

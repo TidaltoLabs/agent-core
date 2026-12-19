@@ -47,9 +47,9 @@ def test_artifact_result_mutual_exclusion_and_empty_bytes(tmp_path: Path) -> Non
     assert file_res.delete_source_after_save is True
 
     # 4. 非法组合拦截
-    with pytest.raises(ValueError, match="之一"):
+    with pytest.raises(ValueError, match="either content or file_path"):
         ArtifactResult(filename="missing.bin", mime_type="application/octet-stream")
-    with pytest.raises(ValueError, match="互斥"):
+    with pytest.raises(ValueError, match="mutually exclusive"):
         ArtifactResult(filename="both.bin", mime_type="application/octet-stream", content=b"1", file_path=f)
     with pytest.raises(ValueError, match="delete_source_after_save"):
         ArtifactResult(

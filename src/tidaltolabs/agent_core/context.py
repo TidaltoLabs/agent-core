@@ -1,12 +1,15 @@
-"""控制平面运行时上下文、输入契约与工具调用载体。"""
+"""控制平面运行时上下文、正交用量与产物追踪器及工具调用载体。"""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+import hashlib
+import json
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from tidaltolabs.agent_llm import LlmMessage
+from tidaltolabs.agent_llm import LlmMessage, TokenUsage
+from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
 
@@ -15,6 +18,126 @@ if TYPE_CHECKING:
     from tidaltolabs.agent_core.policy import ModeSpec
 
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
+ResourceExtractor = Callable[[SseEventFrame], Iterable[tuple[str, str]]]
+
+
+def compute_tool_args_hash(tool_name: str, arguments: Mapping[str, Any] | None) -> str:
+    """计算工具名与规范化参数的 64 位 SHA-256 十六进制哈希，用于 HITL 审批参数绑定。"""
+    canonical = json.dumps(
+        {"tool": tool_name, "arguments": dict(arguments or {})},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class TurnUsageState:
+    """单轮模型 Token 用量与调用计数共享状态（由 AgentContext.usage 与 TurnState.usage 共享同一实例）。"""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    llm_calls: int = 0
+    executed_tool_steps: int = 0
+    subagent_llm_calls: int = 0
+
+    def add_usage(self, usage: TokenUsage | None, *, increment_llm_calls: bool = False) -> None:
+        """累加单次模型调用的 Token 消耗，可选递增 llm_calls。"""
+        if increment_llm_calls:
+            self.llm_calls += 1
+        if usage is None:
+            return
+        self.prompt_tokens += int(usage.prompt_tokens)
+        self.completion_tokens += int(usage.completion_tokens)
+        self.cached_tokens += int(usage.cached_tokens)
+
+    def merge_child_usage(self, child: TurnUsageState) -> None:
+        """将子代理消耗合并回父账本（不污染父轮 executed_tool_steps）。"""
+        self.prompt_tokens += int(child.prompt_tokens)
+        self.completion_tokens += int(child.completion_tokens)
+        self.cached_tokens += int(child.cached_tokens)
+        self.llm_calls += int(child.llm_calls)
+        self.subagent_llm_calls += int(child.llm_calls)
+
+    def to_dict(self) -> dict[str, int]:
+        """导出 SSE `done.usage` 契约格式字典。"""
+        return {
+            "promptTokens": self.prompt_tokens,
+            "completionTokens": self.completion_tokens,
+            "totalTokens": self.prompt_tokens + self.completion_tokens,
+            "cachedTokens": self.cached_tokens,
+        }
+
+
+def _extract_chart_resources(frame: SseEventFrame) -> Iterable[tuple[str, str]]:
+    data = frame.payload.model_dump(by_alias=True, exclude_none=True)
+    chart_id = data.get("chartId")
+    if isinstance(chart_id, str) and chart_id:
+        yield ("chart", chart_id)
+
+
+def _extract_artifact_resources(frame: SseEventFrame) -> Iterable[tuple[str, str]]:
+    data = frame.payload.model_dump(by_alias=True, exclude_none=True)
+    artifact_id = data.get("artifactId")
+    if isinstance(artifact_id, str) and artifact_id:
+        yield ("artifact", artifact_id)
+        artifact_type = data.get("artifactType")
+        if isinstance(artifact_type, str) and artifact_type:
+            yield ("artifact", f"{artifact_type}:{artifact_id}")
+
+
+def _extract_async_task_resources(frame: SseEventFrame) -> Iterable[tuple[str, str]]:
+    data = frame.payload.model_dump(by_alias=True, exclude_none=True)
+    task_uid = data.get("taskUid")
+    if isinstance(task_uid, str) and task_uid:
+        yield ("async_task", task_uid)
+
+
+def _default_resource_extractors() -> dict[str, list[ResourceExtractor]]:
+    return {
+        "chart": [_extract_chart_resources],
+        "custom_artifact": [_extract_artifact_resources],
+        "async_task_created": [_extract_async_task_resources],
+    }
+
+
+@dataclass
+class EmittedResourceTracker:
+    """开放式已签发资源 ID 追踪器（消除对具体业务 Payload 类型的硬编码 isinstance 嗅探）。"""
+
+    _records: dict[str, set[str]] = field(default_factory=dict)
+    _extractors: dict[str, list[ResourceExtractor]] = field(default_factory=_default_resource_extractors)
+
+    def record(self, kind: str, resource_id: str) -> None:
+        """登记一条指定类别的已签发资源标识。"""
+        if not kind or not resource_id:
+            return
+        self._records.setdefault(kind, set()).add(resource_id)
+
+    def contains(self, kind: str, resource_id: str) -> bool:
+        """判断指定类别下是否已登记该资源标识。"""
+        return bool(resource_id and resource_id in self._records.get(kind, ()))
+
+    def ids_for(self, kind: str) -> frozenset[str]:
+        """返回指定类别已登记资源标识的不可变集合快照。"""
+        return frozenset(self._records.get(kind, ()))
+
+    def register_extractor(self, event_name: str, extractor: ResourceExtractor) -> None:
+        """按 SSE 事件名注册自定义资源提取器。"""
+        self._extractors.setdefault(event_name, []).append(extractor)
+
+    def observe_frame(self, frame: SseEventFrame) -> None:
+        """观测单帧 SSE 事件并按已注册提取器自动登记资源标识。"""
+        extractors = self._extractors.get(frame.event)
+        if not extractors:
+            return
+        for extractor in extractors:
+            for kind, res_id in extractor(frame):
+                self.record(kind, res_id)
 
 
 @dataclass(frozen=True)
@@ -30,8 +153,8 @@ class HitlResolution:
     custom_input: str | None = None
 
     def __post_init__(self) -> None:
-        # 显式取消操作与 approved=False 双向语义等价，避免下游 Hook 或提示词读到矛盾值
-        if self.action == "cancel" and self.approved:
+        # 取消与修订操作均不得携带 approved=True，防止任何下游误判放行高风险工具
+        if self.action in ("cancel", "revise") and self.approved:
             object.__setattr__(self, "approved", False)
         elif not self.approved and self.action == "confirm":
             object.__setattr__(self, "action", "cancel")
@@ -94,10 +217,8 @@ class AgentContext:
     active_mode: ModeSpec | None = None
     active_packs: list[str] | None = None
     extra_tool_names: list[str] = field(default_factory=list)
-    executed_tool_steps: int = 0
-    emitted_chart_ids: set[str] = field(default_factory=set)
-    emitted_artifact_ids: set[str] = field(default_factory=set)
-    emitted_task_uids: set[str] = field(default_factory=set)
+    usage: TurnUsageState = field(default_factory=TurnUsageState)
+    emitted_resources: EmittedResourceTracker = field(default_factory=EmittedResourceTracker)
     seen_tool_result_hashes: set[str] = field(default_factory=set)
     hitl_approval_consumed: bool = False
     pack_router_scores: dict[str, float] = field(default_factory=dict)
@@ -109,6 +230,33 @@ class AgentContext:
     subagent_id: str | None = None
     phase: str = ""
     event_sink: EventSink | None = None
+    _approved_tool_calls: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
+
+    def grant_tool_approval(self, tool_name: str, args_hash: str) -> None:
+        """授予一次受参数哈希绑定的高风险工具执行令牌。"""
+        key = (tool_name, args_hash)
+        self._approved_tool_calls[key] = self._approved_tool_calls.get(key, 0) + 1
+
+    def consume_tool_approval(self, tool_name: str, args_hash: str) -> bool:
+        """原子消费一次匹配工具名与参数哈希的执行令牌；不存在时返回 False。"""
+        key = (tool_name, args_hash)
+        remaining = self._approved_tool_calls.get(key, 0)
+        if remaining <= 0:
+            return False
+        if remaining == 1:
+            self._approved_tool_calls.pop(key, None)
+        else:
+            self._approved_tool_calls[key] = remaining - 1
+        return True
+
+    def revoke_tool_approval(self, tool_name: str, args_hash: str) -> None:
+        """撤销一次未消费的高风险工具执行令牌（用于异常早退时防止跨调用残余放行）。"""
+        key = (tool_name, args_hash)
+        remaining = self._approved_tool_calls.get(key, 0)
+        if remaining <= 1:
+            self._approved_tool_calls.pop(key, None)
+        else:
+            self._approved_tool_calls[key] = remaining - 1
 
     async def is_cancelled(self) -> bool:
         """统一异步检查当前轮次是否已被外部取消（供插件及工具安全探测，无需读写私有回调）。"""

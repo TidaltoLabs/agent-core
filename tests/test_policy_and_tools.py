@@ -10,15 +10,10 @@ from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter
 
 from tidaltolabs.agent_core import (
     AgentContext,
-    HttpApiEndpoint,
-    HttpApiToolAdapter,
-    LocalToolAdapter,
-    McpToolAdapter,
     ModeAccessError,
     ModeSpec,
     ReadOnlyPolicy,
     RoleBasedAccessPolicy,
-    StandardRiskPolicy,
     TextSanitizer,
     ToolPolicyError,
     ToolRegistry,
@@ -26,6 +21,13 @@ from tidaltolabs.agent_core import (
     ToolRiskLevel,
     ToolSpec,
     local_tool,
+)
+from tidaltolabs.agent_core.policy import StandardRiskPolicy
+from tidaltolabs.agent_core.tools import (
+    HttpApiEndpoint,
+    HttpApiToolAdapter,
+    LocalToolAdapter,
+    McpToolAdapter,
 )
 
 
@@ -99,7 +101,7 @@ async def test_local_mcp_and_http_adapters_and_registry() -> None:
                 headers={"Mcp-Session-Id": "sess_1"},
                 json={
                     "jsonrpc": "2.0",
-                    "id": 1,
+                    "id": body.get("id"),
                     "result": {
                         "tools": [
                             {
@@ -114,7 +116,11 @@ async def test_local_mcp_and_http_adapters_and_registry() -> None:
         if method == "tools/call":
             return httpx.Response(
                 200,
-                json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "客户A"}]}},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {"content": [{"type": "text", "text": "客户A"}]},
+                },
             )
         return httpx.Response(404)
 
@@ -316,7 +322,10 @@ async def test_v04_concurrency_safe_and_mcp_stateful_rehandshake() -> None:
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
-                text='data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"pong-v2"}]}}\r\n\r\n',
+                text=(
+                    f'data: {{"jsonrpc":"2.0","id":{body.get("id")},'
+                    '"result":{"content":[{"type":"text","text":"pong-v2"}]}}\r\n\r\n'
+                ),
             )
         return httpx.Response(404)
 

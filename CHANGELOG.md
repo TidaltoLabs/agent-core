@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## [Unreleased]
+
+### 破坏性变更
+- **状态模型与所有权收敛（`C69`）**：
+  - `AgentContext` 用 `emitted_resources: EmittedResourceTracker` 替换 `emitted_chart_ids`/`emitted_artifact_ids`/`emitted_task_uids`，用 `usage: TurnUsageState` 替换 `executed_tool_steps: int`；
+  - `TurnState` 将原平铺字段收敛为 `usage`、`compaction`（`CompactionState`）、`tools`（`ToolVisibilityState`）、`retries`（`RetryState`）四个正交子状态，彻底移除 `active_packs`/`extra_tool_names`/`latest_user_text` 三对双向 `@property` 代理（所有权统一归 `AgentContext`），并移除 `TurnRunContext` 重复重试计数器；
+  - `TurnSpec` 移除 9 个旧布尔开关，统一收口为不可变 `ExecutionProfile`（`MAIN_TURN_PROFILE` / `SUBAGENT_PROFILE`）；消除 `phases/*` 对 `spec.is_subagent` 的控制流特判。
+- **模块拆分、导出口收窄与领域纯化（`C69`, `C70`）**：
+  - 拆分 6 个超长单文件为职责子包/模块（`hooks/{contracts,pipeline,builtins}`、`phases/{runtime,ingress_route,loop_steps,egress}`、`state.py` + `reconcilers.py` + `kernel.py`、`subagent/{projector,runner,dispatcher}`、`tools/{spec,adapters,registry}`、`event_stream.py` + `tool_batch_types.py` + `tool_batch.py`），并删除原扁平单文件（全 `src/` 单文件 `< 800 LOC`）；
+  - 顶层 `tidaltolabs.agent_core.__all__` 从 184 符号收窄至 **74 个核心入口**，辅助实现需从对应子模块导入；
+  - 彻底删除 `egress_guards.py` 以及 `output_guard.py` 中 `DEFAULT_BUSINESS_FALLBACK_PROFILE` / `DEFAULT_TECHNICAL_FALLBACK_PROFILE`；其中 `ReplyLanguageExitGateHook`、`is_english_dominant`、`SqlSafetyExitGateHook`、`build_business_fallback_profile`、`build_technical_fallback_profile` 移交 M32（`agent-plugins.egress`）；
+  - 全部非 `prompts_zh.py` 运行期默认提示词、工具描述与异常文案改为英文中性，中文文案统一收口至 `DefaultZhPromptCatalog`。
+- **高危审批强绑定（P0-3）**：
+  - `RiskApprovalBeforeToolHook` 删除 `approval_` request_id 通配符放行，强制校验 `toolName` 与 `hmac.compare_digest(argumentsHash)`；`ToolRegistry.dispatch` 对未持有效一次性令牌的 `require_approval` 工具默认 Fail-Closed 返回 `TOOL_APPROVAL_REQUIRED` 并写入 `status="blocked"` 审计。
+
+### 新增
+- 新增 `prompts.py`（`PromptCatalog`、`DefaultEnPromptCatalog`、`DEFAULT_PROMPT_CATALOG`）与 `prompts_zh.py`（`DefaultZhPromptCatalog`、`LEGACY_MICRO_COMPACT_MARKERS`），并在 `AgentRuntimeApp`、`LoopConfig`、`ContextGovernance`、`DecisionPipeline`、`SubagentRunner` 等全链路透传 `prompt_catalog`。
+- 新增 `TurnUsageState`、`EmittedResourceTracker`、`CompactionState`、`ToolVisibilityState`、`RetryState`、`ExecutionProfile`（`MAIN_TURN_PROFILE`/`SUBAGENT_PROFILE`）。
+- 新增 `extract_message_text`（覆盖 `text`/`tool_call`/`tool_result`/`artifact_ref`，跳过 `thinking`/`redacted_thinking`）并从顶层导出。
+- `AgentContext` 新增受控一次性审批账本（`grant_tool_approval`/`consume_tool_approval`/`revoke_tool_approval`）与 `compute_tool_args_hash`；`HitlResolution.__post_init__` 强制归一化 `cancel`/`revise` 与 `approved=False`。
+- `ToolSpec`/`@local_tool` 新增 `scope_key`、`scope_key_resolver`、`resolve_scope_key` 与 `timeout_sec`；`LoopConfig` 新增 `default_tool_timeout_sec=60.0`；`ToolRegistry` 新增 `version`。
+- `event_stream.py` 提供 `make_queue_sink` 与 `iter_coro_with_event_sink`；`TurnFinalizeOutcome` 新增 `finish_reason_override`；`SubagentResult` 新增 `llm_calls`；`SubagentFrameProjector` 新增 `close_open_steps`。
+- 拆分 `tests/test_m02_true_lt_and_hardening.py` 为 4 个职责测试文件，新增 `tests/conftest.py` 与 `tests/test_m30_p0_p1_hardening.py`（含 PEP 420、LOC、`__all__` 与零运行期中文 AST 门禁）。
+
+### 修复
+- **P0-1**：替换 `compaction.py` 与 `tool_batch.py` 文本提取点为 `extract_message_text`，`_fallback_summary` 正确区隔 `user`/`assistant`/`tool` 角色标签。
+- **P0-2**：`scope_key` / `scope_key_resolver` 全链路贯通 `before_tool`/`after_tool` 与 `WorkingMemoryToolHook`，`check_scope_tripped` 补齐 `.strip()` 归一化。
+- **P0-3**：零 Hook 默认 Fail-Closed 拦截高危工具；`ToolBatchExecutor` 在 `finally` 撤销未消费审批令牌；统一 7 类 Hook `order`/`failure_policy` 契约，默认序为 `BeforeTool` `SchemaValidate(10) < WorkingMemory(20) < RiskApproval(30)`、`AfterTool` `WorkingMemory(10) < ToolResultBudget(20) < ProgressiveDisclosure(30)`；`BeforeTool`/`AfterTool` 挂载 `event_sink` 实时吐帧；`emit_audit_event` 隔离单监听器非 `CancelledError` 异常。
+- **子代理 5 项修复**：`finally` 合并子代理用量至父 `TurnUsageState`；`asyncio.wait_for` 仅包消费流协程并在超时后闭合未结 `subagent_step`；`preserve_tool_prefix=True` 自动继承父系统前缀且不锁死渐进披露工具集；升级递归 `_safe_deepcopy` 并透传 `async_task_created`；`PolymorphicSubtaskDispatcher` 自定义 handler 隔离子上下文、超时、异常并在 `finally` 防双算合并用量。
+- **P1/P2 收口**：修复 `ToolBatchExecutor.execute_step` 正常路径漏写 `outcome_box.append(outcome)`；修复 `micro_compact_messages(keep=0)` `-0` 切片与双语历史标记去重；`ensure_tool_call_pairing` 原地复用保幂等/保留 `metadata`/合成空 `call_id`；`CompactionOutcome.llm_failed` 激活真 Tier 2 熔断锁；4 级 `enforce_overflow_guard` 硬保底与自适应第 3 级缩短（既守 `hard_limit_tokens` 又保留 `tool_call` 对）；并发批早退 `_commit_executed_siblings` 保留真实兄弟结果及三处取消探测；`McpToolAdapter` 唯一递增 RPC `id`、多行 SSE 聚合与严格 `id` 不匹配抛 `MCP_RPC_ID_MISMATCH`；`OutputSurfaceGuard` `re.sub` 安全字面量替换；`IntentGuardHook` 快通仍检 `prompt_injection`；`AgentRuntimeApp` 自动刷新 `ToolGraph` 与 `register_mode` 原子校验既有工具；`ExitGate` `_append_retry_nudge` 避免 `[user,user]` 与 `assistant("")`；`search_tools` `producers` 改遍历 `extract_consumed_entities`；`terminal_phase_override="parked_hitl"` 对齐 `done.finishReason="hitl_paused"`。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖下界统一为 `>=1.0.0,<2.0`，保留 `ToolBatchExecutor` 批量落库与 `CancelledError` shield 护栏。

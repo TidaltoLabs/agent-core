@@ -14,10 +14,12 @@ from tidaltolabs.agent_llm import (
     ProviderConfig,
     SlotBinding,
 )
+from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
 
 from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     ArtifactResult,
+    DefaultZhPromptCatalog,
     ModeSpec,
     SubagentSpec,
     ToolResult,
@@ -104,8 +106,9 @@ async def test_subagent_depth_lock_and_system1_pack_routing() -> None:
         ),
         http_client=client,
     )
+    register_systemone_adapter(router)
 
-    app = AgentRuntimeApp(llm=router)
+    app = AgentRuntimeApp(llm=router, prompt_catalog=DefaultZhPromptCatalog())
     mode = ModeSpec(name="default", system_prompt="sys")
     app.register_mode(mode)
     app.register_tool(query_metrics)
@@ -176,18 +179,19 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         ContextGovernance,
         HitlResolution,
         RiskApprovalBeforeToolHook,
-        StandardRiskPolicy,
         ToolResult,
         ToolRiskLevel,
         TurnInput,
         WorkingMemoryToolHook,
         local_tool,
     )
+    from tidaltolabs.agent_core.context import compute_tool_args_hash
+    from tidaltolabs.agent_core.policy import StandardRiskPolicy
 
     assert pkg.__version__ == "1.0.0"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
-    gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
+    gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=100))
     msgs = [
         LlmMessage.text("system", "sys"),
         LlmMessage(
@@ -254,7 +258,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
                         ]
                     }
                 ]
-            elif chat_step in {3, 4}:
+            elif chat_step in {3, 4, 5}:
                 chunks = [
                     {
                         "choices": [
@@ -353,12 +357,12 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
     assert "subagent_step" in ev_names   # S-04: 主流内实时出现 subagent_step
     assert "hitl_request" in ev_names
 
-    # 第二轮不传 approved_tool，仅传 approval_ 前缀 request_id（S-03）
-    frames2 = [
+    # 负向：仅传 approval_ 前缀 request_id 不得再绕过审批（S-03 已升级为 P0-3 参数哈希强绑定）
+    wildcard_frames = [
         f
         async for f in app.run_turn(
             TurnInput(
-                message="批准继续",
+                message="尝试通配符绕过",
                 hitl_resolution=HitlResolution(
                     request_id="approval_call_danger",
                     selected_option_id="approve",
@@ -368,8 +372,30 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
             user_id="u1",
         )
     ]
+    assert any(f.event == "hitl_request" for f in wildcard_frames)
+    assert wildcard_frames[-1].payload.finish_reason == "hitl_paused"  # type: ignore[union-attr]
+
+    # 正向：精确传 toolName + argumentsHash 应放行执行
+    frames2 = [
+        f
+        async for f in app.run_turn(
+            TurnInput(
+                message="批准继续",
+                hitl_resolution=HitlResolution(
+                    request_id="approval_call_danger",
+                    selected_option_id="approve",
+                    approved=True,
+                    payload={
+                        "toolName": "danger_write",
+                        "argumentsHash": compute_tool_args_hash("danger_write", {}),
+                    },
+                ),
+            ),
+            user_id="u1",
+        )
+    ]
     assert any(f.event == "step_end" and getattr(f.payload, "status", "") == "ok" for f in frames2)
-    assert "HITL 交互确认回执" in seen_last_user_texts[-2]
+    assert "HITL Confirmation Receipt" in seen_last_user_texts[-2]
 
     # 验证 Subagent 协作取消与空结果优雅返回
     cancelled_ctx = app.create_context(user_id=1, username="u1", mode="default")
@@ -386,7 +412,8 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
     assert cancelled_res.ok is False and cancelled_res.cancelled is True
 
     # 验证 PolymorphicSubtaskDispatcher 与多工具同轮 step_id 唯一性（含 _tc_idx）
-    from tidaltolabs.agent_core import PolymorphicSubtaskDispatcher, SubagentResult
+    from tidaltolabs.agent_core import SubagentResult
+    from tidaltolabs.agent_core.subagent import PolymorphicSubtaskDispatcher
 
     sub_step_ids: list[str] = []
     step_req_count = 0
@@ -467,7 +494,7 @@ async def test_subagent_projector_isomorphic_four_fields() -> None:
         SubagentStepPayload,
     )
 
-    from tidaltolabs.agent_core import SubagentFrameProjector
+    from tidaltolabs.agent_core.subagent import SubagentFrameProjector
 
     emitted: list[tuple[str, dict[str, object]]] = []
 
@@ -690,11 +717,10 @@ async def test_subagent_runner_accepts_loop_config_and_preserves_fields() -> Non
         ContextGovernance,
         DecisionPipeline,
         LoopConfig,
-        OutputRetryPolicy,
-        OutputSurfaceGuard,
         SubagentRunner,
         ToolRegistry,
     )
+    from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
 
     custom_retry = OutputRetryPolicy(max_retries=3)
     custom_guard = OutputSurfaceGuard()

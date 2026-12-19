@@ -190,7 +190,7 @@ async def test_subagent_static_prefix_and_recursion_guard_preserve_tools() -> No
     assert first_req["messages"][0]["role"] == "system"
     assert first_req["messages"][0]["content"] == "MAIN_STATIC_SYSTEM_PROMPT_V1"
     user_msg = first_req["messages"][1]["content"]
-    assert "【子任务执行约束】" in user_msg
+    assert "[Subtask Instructions]" in user_msg
     assert "仅输出客观明细结论" in user_msg
     assert "当前日期：2026-12-14" in user_msg
     assert "候选空间：org.weight_drilldown" in user_msg
@@ -203,7 +203,10 @@ async def test_subagent_static_prefix_and_recursion_guard_preserve_tools() -> No
     # 验证第二次 LLM 请求中包含了递归阻断提示，且原 pipeline 未被污染
     second_msgs = captured_requests[1]["messages"]
     tool_obs = [m["content"] for m in second_msgs if m.get("role") == "tool"]
-    assert any("SUBAGENT_RECURSION_FORBIDDEN" in txt or "禁止嵌套调用委派工具" in txt for txt in tool_obs)
+    assert any(
+        "SUBAGENT_RECURSION_FORBIDDEN" in txt or "may not recursively call delegation tool" in txt
+        for txt in tool_obs
+    )
     assert len(app.subagent_runner._pipeline.before_tool_hooks) == 0
 
 
@@ -294,7 +297,7 @@ async def test_concurrent_subagents_artifact_collectors_isolated() -> None:
 
 async def test_polymorphic_dispatcher_forwards_m11_prefix_fields() -> None:
     """验证 PolymorphicSubtaskDispatcher 完整透传 static_system_prefix / preserve_tool_prefix / artifact_collectors。"""
-    from tidaltolabs.agent_core import PolymorphicSubtaskDispatcher
+    from tidaltolabs.agent_core.subagent import PolymorphicSubtaskDispatcher
 
     seen_sys: list[str] = []
 
@@ -339,12 +342,10 @@ async def test_subagent_with_pipeline_preserves_tool_graph_listeners_reconcilers
     """回归验证 P0-1/P1-6/P2-1：子代理重建内核保留 ToolGraph、监听器、自定义协调器、active_packs 且隔离坏收集器。"""
     from tidaltolabs.agent_protocol import TransitionRecord
 
-    from tidaltolabs.agent_core import (
-        PolymorphicSubtaskDispatcher,
-        ReconcileResult,
-        TurnState,
-        build_tool_graph,
-    )
+    from tidaltolabs.agent_core import TurnState
+    from tidaltolabs.agent_core.state import ReconcileResult
+    from tidaltolabs.agent_core.subagent import PolymorphicSubtaskDispatcher
+    from tidaltolabs.agent_core.tool_graph import build_tool_graph
 
     seen_tools_payload: list[list[dict[str, Any]]] = []
     seen_transitions: list[str] = []

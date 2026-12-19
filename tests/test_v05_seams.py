@@ -17,7 +17,6 @@ from tidaltolabs.agent_core import (
     LoopConfig,
     ModeSpec,
     RoleBasedAccessPolicy,
-    StandardRiskPolicy,
     ToolAuditEvent,
     ToolCallRequest,
     ToolPolicyError,
@@ -27,6 +26,7 @@ from tidaltolabs.agent_core import (
     TurnInput,
     local_tool,
 )
+from tidaltolabs.agent_core.policy import StandardRiskPolicy
 
 
 async def test_concurrency_group_limits_serialize_db_tools_and_parallelize_others() -> None:

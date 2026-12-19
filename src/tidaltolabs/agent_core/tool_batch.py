@@ -1,21 +1,21 @@
-"""统一工具批执行器（ToolBatchExecutor）：消除单工具与并发只读工具批控制流重复并封堵 HITL 孤儿步骤。"""
+"""统一工具批执行器（ToolBatchExecutor）：并发限流、令牌物理隔离、逐个兄弟收口与取消探测。"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any, Literal
 
-from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage, ToolCall
-from tidaltolabs.agent_protocol import HitlRequestPayload, SseEventFrame
+from tidaltolabs.agent_llm import LlmMessage, ToolCall
+from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import ContextGovernance
 from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult
+from tidaltolabs.agent_core.event_stream import iter_coro_with_event_sink, make_queue_sink
 from tidaltolabs.agent_core.hooks import (
     AfterToolOutcome,
     DecisionPipeline,
@@ -24,74 +24,40 @@ from tidaltolabs.agent_core.hooks import (
     ToolShortCircuitOk,
 )
 from tidaltolabs.agent_core.policy import ModeSpec
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.tool_batch_helpers import (
+    close_unrun_entries,
+    commit_executed_siblings,
+    drain_new_approvals,
+    group_batches,
+    resolve_effective_scope,
+)
+from tidaltolabs.agent_core.tool_batch_types import (
+    StepPresentation,
+    StepPresentationResolver,
+    ToolBatchOutcome,
+    compose_tool_observation,
+    normalize_tool_args,
+)
+from tidaltolabs.agent_core.tool_batch_types import (
+    make_tool_msg as _make_tool_msg,
+)
+from tidaltolabs.agent_core.tool_batch_types import (
+    merge_iso_context as _merge_iso_context,
+)
+from tidaltolabs.agent_core.tool_batch_types import (
+    record_observation as _record_obs,
+)
 from tidaltolabs.agent_core.tools import ToolAuditEvent, ToolPolicyError, ToolRegistry, ToolSpec
 
-
-def make_queue_sink(
-    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None],
-) -> Callable[[str, dict[str, Any]], Awaitable[None]]:
-    """构造绑定独立异步队列的事件推送回调。"""
-
-    async def _sink(ev_name: str, ev_payload: dict[str, Any]) -> None:
-        await queue.put((ev_name, ev_payload))
-
-    return _sink
-
-
-def normalize_tool_args(raw_args: Any) -> dict[str, Any]:
-    """将工具参数统一归一化为 dict；损坏或非对象 JSON 字符串保留 `_raw` 原文供校验钩子识别。"""
-    if isinstance(raw_args, dict):
-        return raw_args
-    if isinstance(raw_args, str):
-        if not raw_args.strip():
-            return {}
-        try:
-            parsed = json.loads(raw_args)
-            if isinstance(parsed, dict):
-                return parsed
-            return {"_raw": raw_args}
-        except Exception:
-            return {"_raw": raw_args}
-    return {}
-
-
-def compose_tool_observation(observation_text: str, guidance_note: str | None) -> str:
-    """将工具观测文本与后置引导备注去重拼接（供主循环与子代理共用）。"""
-    if guidance_note and guidance_note not in observation_text:
-        return f"{observation_text}\n\n{guidance_note}" if observation_text else guidance_note
-    return observation_text
-
-
-@dataclass(frozen=True)
-class StepPresentation:
-    """StepPresentationResolver 返回的动态步骤卡片展示信息。"""
-
-    title: str
-    stage: str = ""
-    phase: str = ""
-    category: str = ""
-    args_summary: dict[str, Any] | None = None
-    hidden: bool = False
-    is_meta: bool = False
-
-
-StepPresentationResolver = Callable[
-    [ToolCallRequest, ToolSpec | None, ModeSpec, AgentContext],
-    StepPresentation | None,
-]
-
-
-@dataclass
-class ToolBatchOutcome:
-    """单步工具调用列表执行完成后的收敛结果。"""
-
-    hitl_paused: bool = False
-    hitl_finish_reason: str = "hitl_paused"
-    hitl_request: HitlRequestPayload | None = None
-    cancelled: bool = False
-    aborted: bool = False
-    abort_reason: str | None = None
-    needs_refresh: bool = False
+_ = (
+    make_queue_sink,
+    normalize_tool_args,
+    compose_tool_observation,
+    StepPresentation,
+    StepPresentationResolver,
+    ToolBatchOutcome,
+)  # 保留历史导出兼容性
 
 
 class ToolBatchExecutor:
@@ -106,10 +72,14 @@ class ToolBatchExecutor:
         max_parallel_tools: int = 8,
         concurrency_limits: Mapping[str, int] | None = None,
         step_presentation_resolver: StepPresentationResolver | None = None,
+        default_tool_timeout_sec: float | None = 60.0,
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
         self._registry = registry
         self._pipeline = pipeline
         self._compaction = compaction
+        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
+        self._default_tool_timeout_sec = default_tool_timeout_sec
         self._parallel_sem = asyncio.Semaphore(max(1, int(max_parallel_tools)))
         self._group_sems: dict[str, asyncio.Semaphore] = {
             str(grp): asyncio.Semaphore(max(1, int(lim)))
@@ -124,12 +94,13 @@ class ToolBatchExecutor:
         exec_res: ToolResult | None = None,
     ) -> bool:
         """判断是否需要刷新下一步可见工具集合。"""
-        flag = bool(outcome.refresh_tools)
-        if outcome.result_summary and outcome.result_summary.get("refresh_tools"):
-            flag = True
-        if exec_res is not None and isinstance(exec_res.summary, Mapping) and exec_res.summary.get("refresh_tools"):
-            flag = True
-        return flag
+        _ = ctx
+        if outcome.refresh_tools:
+            return True
+        for mapping in (outcome.result_summary, exec_res.summary if exec_res is not None else None):
+            if isinstance(mapping, Mapping) and (mapping.get("refresh_tools") or mapping.get("refreshTools")):
+                return True
+        return False
 
     def build_step_start_payload(
         self,
@@ -143,9 +114,10 @@ class ToolBatchExecutor:
         ctx: AgentContext,
     ) -> dict[str, Any]:
         """生成标准化 `step_start` 事件负载。"""
+        scope = spec_obj.resolve_scope_key(norm_args_obj, ctx) if spec_obj is not None else "default"
         pres = (
             self._step_presentation_resolver(
-                ToolCallRequest(call_id=tc_obj.id, name=tc_obj.name, arguments=norm_args_obj),
+                ToolCallRequest(call_id=tc_obj.id, name=tc_obj.name, arguments=norm_args_obj, scope_key=scope),
                 spec_obj,
                 mode,
                 ctx,
@@ -203,10 +175,18 @@ class ToolBatchExecutor:
         ok: bool,
         error_code: str | None = None,
         reject_reason: str | None = None,
+        result_summary: Mapping[str, Any] | None = None,
     ) -> None:
         audit_ctx = replace(ctx, current_step_id=step_id)
         clean_args = self._registry.sanitizer.sanitize_payload(
             norm_args or {}, max_depth=4, max_items=40, max_str_len=500
+        )
+        clean_result = (
+            self._registry.sanitizer.sanitize_payload(
+                dict(result_summary), max_depth=4, max_items=40, max_str_len=500
+            )
+            if result_summary
+            else {}
         )
         await self._registry.emit_audit_event(
             ToolAuditEvent(
@@ -219,6 +199,7 @@ class ToolBatchExecutor:
                 error_code=error_code,
                 reject_reason=reject_reason,
                 args_summary=clean_args if isinstance(clean_args, dict) else {},
+                result_summary=clean_result if isinstance(clean_result, dict) else {},
                 step_id=step_id,
                 parent_step_id=ctx.parent_step_id,
                 subagent_id=ctx.subagent_id,
@@ -241,69 +222,30 @@ class ToolBatchExecutor:
         latency_ms = int((time.monotonic() - t0) * 1000)
         if isinstance(verdict, ToolShortCircuitOk):
             await self._emit_short_circuit_audit(
-                tc=tc,
-                norm_args=norm_args,
-                spec=spec,
-                step_id=step_id,
-                t0=t0,
-                ctx=ctx,
-                status="cached",
-                ok=True,
+                tc=tc, norm_args=norm_args, spec=spec, step_id=step_id, t0=t0, ctx=ctx,
+                status="cached", ok=True, result_summary=verdict.summary or None,
             )
-            step_end_payload: dict[str, Any] = {
-                "stepId": step_id,
-                "status": "cached",
+            brief = verdict.summary.get("brief") if verdict.summary else None
+            payload: dict[str, Any] = {
+                "stepId": step_id, "status": "cached", "ok": True, "toolCallId": tc.id,
                 "latencyMs": latency_ms,
-                "ok": True,
-                "toolCallId": tc.id,
-                "summary": "命中本轮工作记忆缓存",
+                "summary": str(brief) if brief else self._catalog.step_cached_default_summary,
             }
-            tool_msg = LlmMessage(
-                role="tool",
-                blocks=(
-                    LlmContentBlock(
-                        type="tool_result",
-                        call_id=tc.id,
-                        name=tc.name,
-                        content=verdict.observation,
-                    ),
-                ),
-            )
-            return step_end_payload, tool_msg
+            if verdict.summary:
+                payload["resultSummary"] = dict(verdict.summary)
+            return payload, _make_tool_msg(tc, verdict.observation)
 
         await self._emit_short_circuit_audit(
-            tc=tc,
-            norm_args=norm_args,
-            spec=spec,
-            step_id=step_id,
-            t0=t0,
-            ctx=ctx,
-            status="blocked",
-            ok=False,
-            error_code=verdict.error_code,
-            reject_reason=verdict.error_code,
+            tc=tc, norm_args=norm_args, spec=spec, step_id=step_id, t0=t0, ctx=ctx,
+            status="blocked", ok=False, error_code=verdict.error_code, reject_reason=verdict.error_code,
         )
-        step_end_payload = {
-            "stepId": step_id,
-            "status": "blocked",
-            "ok": False,
-            "toolCallId": tc.id,
-            "latencyMs": latency_ms,
-            "errorCode": verdict.error_code,
-        }
-        tool_msg = LlmMessage(
-            role="tool",
-            blocks=(
-                LlmContentBlock(
-                    type="tool_result",
-                    call_id=tc.id,
-                    name=tc.name,
-                    content=verdict.hint,
-                    is_error=True,
-                ),
-            ),
+        return (
+            {
+                "stepId": step_id, "status": "blocked", "ok": False, "toolCallId": tc.id,
+                "latencyMs": latency_ms, "errorCode": verdict.error_code,
+            },
+            _make_tool_msg(tc, verdict.hint, is_error=True),
         )
-        return step_end_payload, tool_msg
 
     def finalize_after_outcome(
         self,
@@ -317,23 +259,17 @@ class ToolBatchExecutor:
         ctx: AgentContext,
     ) -> tuple[list[tuple[str, dict[str, Any]]], LlmMessage, AfterToolOutcome]:
         """统一收敛工具后检产物、自愈重试、step_end 状态及上下文压缩消息。"""
-        emitted: list[tuple[str, dict[str, Any]]] = []
-        for extra_ev in after_outcome.extra_events:
-            ev_type = str(extra_ev.get("event") or "chart")
-            ev_payload = dict(extra_ev.get("data") or extra_ev)
-            emitted.append((ev_type, ev_payload))
-
-        for retry_ev in after_outcome.step_retries:
-            emitted.append(("step_retry", {"stepId": step_id, **dict(retry_ev)}))
-
+        _ = spec, ctx
+        emitted: list[tuple[str, dict[str, Any]]] = [
+            (str(ev.get("event") or "custom_artifact"), dict(ev.get("data") or ev))
+            for ev in after_outcome.extra_events
+        ]
+        emitted.extend(("step_retry", {"stepId": step_id, **dict(r)}) for r in after_outcome.step_retries)
         end_status = after_outcome.step_status_override or ("ok" if exec_res.ok else "error")
         step_end_payload: dict[str, Any] = {
-            "stepId": step_id,
-            "status": end_status,
+            "stepId": step_id, "status": end_status,
             "latencyMs": int((time.monotonic() - t0) * 1000),
-            "ok": exec_res.ok,
-            "toolCallId": tc.id,
-            "masked": after_outcome.masked,
+            "ok": exec_res.ok, "toolCallId": tc.id, "masked": after_outcome.masked,
             "errorCode": None if exec_res.ok else exec_res.error_code,
         }
         if after_outcome.result_summary is not None:
@@ -343,101 +279,8 @@ class ToolBatchExecutor:
         emitted.append(("step_end", step_end_payload))
 
         raw_obs = compose_tool_observation(after_outcome.observation_text, after_outcome.guidance_note)
-        compact_obs = self._compaction.compact_tool_output(
-            raw_obs,
-            max_chars=after_outcome.max_observation_chars,
-        )
-        tool_msg = LlmMessage(
-            role="tool",
-            blocks=(
-                LlmContentBlock(
-                    type="tool_result",
-                    call_id=tc.id,
-                    name=tc.name,
-                    content=compact_obs,
-                    is_error=not exec_res.ok,
-                ),
-            ),
-        )
-        return emitted, tool_msg, after_outcome
-
-    @staticmethod
-    def _group_batches(
-        norm_calls: Sequence[tuple[ToolCall, dict[str, Any]]],
-        registry: ToolRegistry,
-    ) -> list[tuple[bool, list[tuple[ToolCall, dict[str, Any], ToolSpec | None]]]]:
-        """将连续且无重复签名的 `is_concurrency_safe` 工具聚合为并发批；写工具或重复签名串行。"""
-        batches: list[tuple[bool, list[tuple[ToolCall, dict[str, Any], ToolSpec | None]]]] = []
-        cur_sigs: set[tuple[str, str]] = set()
-        for tc, norm_args in norm_calls:
-            t_spec = registry.get(tc.name)
-            safe = bool(t_spec is not None and t_spec.is_concurrency_safe)
-            sig = (tc.name, json.dumps(norm_args, ensure_ascii=False, sort_keys=True, default=str))
-            if safe and batches and batches[-1][0] and sig not in cur_sigs:
-                batches[-1][1].append((tc, norm_args, t_spec))
-                cur_sigs.add(sig)
-            elif safe:
-                batches.append((True, [(tc, norm_args, t_spec)]))
-                cur_sigs = {sig}
-            else:
-                batches.append((False, [(tc, norm_args, t_spec)]))
-                cur_sigs = set()
-        return batches
-
-    async def _close_unrun_entries(
-        self,
-        *,
-        entries: Sequence[Mapping[str, Any]],
-        ctx: AgentContext,
-        reject_reason: str,
-        summary_text: str,
-        next_frame: Callable[[str, dict[str, Any]], SseEventFrame],
-    ) -> list[SseEventFrame]:
-        """为已发 `step_start` 但因早退未完成的条目补发审计与对应状态 `step_end` 帧（已实际执行则诚实反映执行结果）。"""
-        closed_frames: list[SseEventFrame] = []
-        for ent in entries:
-            latency_ms = int((time.monotonic() - ent["t0"]) * 1000)
-            tc: ToolCall = ent["tc"]
-            exec_res: ToolResult | None = ent.get("exec_res")
-            if ent.get("dispatched") and exec_res is not None:
-                end_payload: dict[str, Any] = {
-                    "stepId": ent["step_id"],
-                    "status": "ok" if exec_res.ok else "error",
-                    "latencyMs": latency_ms,
-                    "ok": exec_res.ok,
-                    "toolCallId": tc.id,
-                    "errorCode": None if exec_res.ok else exec_res.error_code,
-                    "summary": f"已执行完成，{summary_text}",
-                }
-                closed_frames.append(next_frame("step_end", end_payload))
-                continue
-
-            if not ent.get("dispatched"):
-                await self._emit_short_circuit_audit(
-                    tc=tc,
-                    norm_args=ent["norm_args"],
-                    spec=ent["spec"],
-                    step_id=ent["step_id"],
-                    t0=ent["t0"],
-                    ctx=ctx,
-                    status="blocked",
-                    ok=False,
-                    reject_reason=reject_reason,
-                )
-            closed_frames.append(
-                next_frame(
-                    "step_end",
-                    {
-                        "stepId": ent["step_id"],
-                        "status": "blocked",
-                        "ok": False,
-                        "toolCallId": ent["tc"].id,
-                        "latencyMs": latency_ms,
-                        "summary": summary_text,
-                    },
-                )
-            )
-        return closed_frames
+        compact_obs = self._compaction.compact_tool_output(raw_obs, max_chars=after_outcome.max_observation_chars)
+        return emitted, _make_tool_msg(tc, compact_obs, is_error=not exec_res.ok), after_outcome
 
     async def execute_step(
         self,
@@ -456,347 +299,357 @@ class ToolBatchExecutor:
         outcome_box: list[ToolBatchOutcome],
     ) -> AsyncIterator[SseEventFrame]:
         """统一执行整步全部工具批次，实时产出 SSE 帧并将最终结论写入 `outcome_box`。"""
+        cat = self._catalog
         outcome = ToolBatchOutcome()
         handled_call_ids: set[str] = set()
-        batches = self._group_batches(norm_calls, self._registry)
 
-        async def _fill_unhandled_tool_calls(reason_text: str) -> None:
-            missing_msgs = [
-                LlmMessage(
-                    role="tool",
-                    blocks=(
-                        LlmContentBlock(
-                            type="tool_result",
-                            call_id=tc_item.id,
-                            name=tc_item.name,
-                            content=reason_text,
-                            is_error=True,
-                        ),
-                    ),
-                )
+        async def _fill_unhandled(reason_text: str) -> None:
+            missing = [
+                _make_tool_msg(tc_item, reason_text, is_error=True)
                 for tc_item, _na in norm_calls
                 if tc_item.id and tc_item.id not in handled_call_ids
             ]
-            if missing_msgs:
-                for tc_item, _na in norm_calls:
-                    if tc_item.id:
-                        handled_call_ids.add(tc_item.id)
-                messages.extend(missing_msgs)
-                await persist(missing_msgs, "tool_results")
+            if missing:
+                handled_call_ids.update(tc_item.id for tc_item, _na in norm_calls if tc_item.id)
+                messages.extend(missing)
+                await persist(missing, "tool_results")
 
-        for _is_concurrent_batch, items in batches:
+        async def _early_exit_siblings(
+            tail_entries: Sequence[Mapping[str, Any]],
+            pending_msgs: list[LlmMessage],
+            reject_reason: str,
+            summary_text: str,
+            fill_reason: str,
+        ) -> AsyncIterator[SseEventFrame]:
+            unrun: list[Mapping[str, Any]] = []
+            try:
+                async for ef in commit_executed_siblings(
+                    tail_entries,
+                    pipeline=self._pipeline,
+                    compaction=self._compaction,
+                    finalize_after_outcome=self.finalize_after_outcome,
+                    mode=mode,
+                    ctx=ctx,
+                    messages=messages,
+                    pending_tool_msgs=pending_msgs,
+                    observations_out=observations_out,
+                    handled_call_ids=handled_call_ids,
+                    unrun_out=unrun,
+                    next_frame=next_frame,
+                ):
+                    yield ef
+            finally:
+                if pending_msgs:
+                    to_flush = list(pending_msgs)
+                    pending_msgs.clear()
+                    await asyncio.shield(persist(to_flush, "tool_results"))
+            for cf in await close_unrun_entries(
+                entries=unrun, registry=self._registry, ctx=ctx,
+                reject_reason=reject_reason, summary_text=summary_text, next_frame=next_frame,
+            ):
+                yield cf
+            await _fill_unhandled(fill_reason)
+
+        for _is_concurrent, items in group_batches(norm_calls, self._registry):
             if await is_cancelled():
                 outcome.cancelled = True
-                await _fill_unhandled_tool_calls("（本轮对话已被用户取消，此工具调用未执行。）")
+                await _fill_unhandled(cat.cancelled_tool_unrun_reason)
                 outcome_box.append(outcome)
                 return
 
-            # 1. 串行执行前置 Hook（统一覆盖单工具与并发批，杜绝 HITL 暂停孤儿 step_start）
             batch_entries: list[dict[str, Any]] = []
-            for tc, norm_args, t_spec in items:
-                step_id = f"step_{step}_{tc.id or uuid.uuid4().hex[:6]}"
-                yield next_frame(
-                    "step_start",
-                    self.build_step_start_payload(
-                        step_idx=step,
-                        step_id=step_id,
-                        tc_obj=tc,
-                        spec_obj=t_spec,
-                        norm_args_obj=norm_args,
-                        mode=mode,
-                        ctx=ctx,
-                    ),
-                )
-                t0 = time.monotonic()
-                call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=norm_args)
-                before_verdict = await self._pipeline.run_before_tool(call_req, t_spec, mode, ctx)
-                if isinstance(before_verdict, ToolPauseHitl):
-                    if not allow_hitl:
-                        before_verdict = ToolShortCircuitErr(
-                            "SUBAGENT_HITL_BLOCKED",
-                            "子代理内部禁止触发交互阻断审批",
-                        )
-                    else:
-                        # 先为同批已开启 step_start 的前序条目闭合步骤并补发审计，避免前端出现永久 running 孤儿卡
-                        for closed_frame in await self._close_unrun_entries(
-                            entries=batch_entries,
-                            ctx=ctx,
-                            reject_reason="CONCURRENT_BATCH_HITL_PAUSED",
-                            summary_text="因同批后续工具触发人工确认已暂停",
-                            next_frame=next_frame,
+            try:
+                for tc, norm_args, t_spec in items:
+                    if await is_cancelled():
+                        for cf in await close_unrun_entries(
+                            entries=batch_entries, registry=self._registry, ctx=ctx,
+                            reject_reason="TURN_CANCELLED",
+                            summary_text=cat.cancelled_tool_unrun_reason, next_frame=next_frame,
                         ):
-                            yield closed_frame
-                        await self._emit_short_circuit_audit(
-                            tc=tc,
-                            norm_args=norm_args,
-                            spec=t_spec,
-                            step_id=step_id,
-                            t0=t0,
-                            ctx=ctx,
-                            status="blocked",
-                            ok=False,
-                            reject_reason="HITL_APPROVAL_REQUIRED",
-                        )
-                        yield next_frame(
-                            "step_end",
-                            {
-                                "stepId": step_id,
-                                "status": "blocked",
-                                "ok": False,
-                                "toolCallId": tc.id,
-                                "latencyMs": int((time.monotonic() - t0) * 1000),
-                                "summary": "等待用户交互确认",
-                            },
-                        )
-                        await _fill_unhandled_tool_calls("（本轮因人工确认请求已暂停，此工具调用暂未执行。）")
-                        yield next_frame(
-                            "hitl_request",
-                            before_verdict.request.model_dump(by_alias=True, exclude_none=True),
-                        )
-                        outcome.hitl_paused = True
-                        outcome.hitl_finish_reason = "hitl_paused"
-                        outcome.hitl_request = before_verdict.request
+                            yield cf
+                        outcome.cancelled = True
+                        await _fill_unhandled(cat.cancelled_tool_unrun_reason)
                         outcome_box.append(outcome)
                         return
 
-                batch_entries.append(
-                    {
-                        "tc": tc,
-                        "norm_args": norm_args,
-                        "spec": t_spec,
-                        "step_id": step_id,
-                        "t0": t0,
-                        "verdict": before_verdict,
-                        "dispatched": False,
-                    }
-                )
-
-            # 2. 统一并发/单工具调度执行与实时事件流式吐出
-            runnable_indices = [
-                idx
-                for idx, ent in enumerate(batch_entries)
-                if not isinstance(ent["verdict"], (ToolShortCircuitOk, ToolShortCircuitErr))
-            ]
-            dispatched_results: dict[int, ToolResult] = {}
-            if runnable_indices:
-                shared_queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
-                pending_completions = len(runnable_indices)
-
-                async def _exec_one(
-                    idx: int,
-                    ent: dict[str, Any],
-                    _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = shared_queue,
-                    _out: dict[int, ToolResult] = dispatched_results,
-                ) -> None:
-                    tc_obj: ToolCall = ent["tc"]
-                    spec_obj: ToolSpec | None = ent["spec"]
-                    bv = ent["verdict"]
-                    eff = bv.override_args if bv.override_args is not None else ent["norm_args"]
-                    grp_sem = (
-                        self._group_sems.get(spec_obj.concurrency_group)
-                        if spec_obj and spec_obj.concurrency_group
-                        else None
+                    step_id = f"step_{step}_{tc.id or uuid.uuid4().hex[:6]}"
+                    yield next_frame(
+                        "step_start",
+                        self.build_step_start_payload(
+                            step_idx=step, step_id=step_id, tc_obj=tc, spec_obj=t_spec,
+                            norm_args_obj=norm_args, mode=mode, ctx=ctx,
+                        ),
                     )
-                    iso_ctx = replace(ctx, current_step_id=ent["step_id"], event_sink=make_queue_sink(_q))
-                    ent["iso_ctx"] = iso_ctx
+                    t0 = time.monotonic()
+                    eff_scope = t_spec.resolve_scope_key(norm_args, ctx) if t_spec is not None else "default"
+                    call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=norm_args, scope_key=eff_scope)
+                    before_tokens = dict(ctx._approved_tool_calls)
+                    before_box: list[Any] = []
+                    entry_tokens: dict[tuple[str, str], int] = {}
+                    entry_rec: dict[str, Any] = {
+                        "tc": tc, "norm_args": norm_args, "spec": t_spec, "step_id": step_id,
+                        "t0": t0, "verdict": None, "dispatched": False, "scope_key": eff_scope,
+                        "entry_tokens": entry_tokens,
+                    }
+                    scope_fn = (lambda a, _s=t_spec: _s.resolve_scope_key(a, ctx)) if t_spec is not None else None
                     try:
-                        async with self._parallel_sem:
-                            async with (grp_sem if grp_sem is not None else contextlib.nullcontext()):
+                        async for ev_frame in iter_coro_with_event_sink(
+                            self._pipeline.run_before_tool(
+                                call_req, t_spec, mode, ctx, scope_key_resolver=scope_fn,
+                            ),
+                            ctx, next_frame, before_box, step_id=step_id,
+                        ):
+                            yield ev_frame
+                    finally:
+                        # 物理转移：新增令牌移入条目私有 dict，绝不留在父 ctx 上供跨批/兄弟盗用
+                        entry_tokens.update(drain_new_approvals(ctx, before_tokens))
+                    if not before_box:
+                        entry_tokens.clear()
+                        continue
+                    before_verdict = before_box[0]
+                    entry_rec["verdict"] = before_verdict
+
+                    if isinstance(before_verdict, (ToolShortCircuitOk, ToolShortCircuitErr)):
+                        # 短路条目当场立即撤销获授令牌，绝不留存至后续批次
+                        entry_tokens.clear()
+                    elif isinstance(before_verdict, ToolPauseHitl):
+                        entry_tokens.clear()
+                        if not allow_hitl:
+                            entry_rec["verdict"] = ToolShortCircuitErr(
+                                "SUBAGENT_HITL_BLOCKED", cat.hitl_disabled_step_hint,
+                            )
+                        else:
+                            for cf in await close_unrun_entries(
+                                entries=batch_entries, registry=self._registry, ctx=ctx,
+                                reject_reason="CONCURRENT_BATCH_HITL_PAUSED",
+                                summary_text=cat.hitl_paused_batch_summary, next_frame=next_frame,
+                            ):
+                                yield cf
+                            await self._emit_short_circuit_audit(
+                                tc=tc, norm_args=norm_args, spec=t_spec, step_id=step_id, t0=t0, ctx=ctx,
+                                status="blocked", ok=False, reject_reason="HITL_APPROVAL_REQUIRED",
+                            )
+                            yield next_frame("step_end", {
+                                "stepId": step_id, "status": "blocked", "ok": False, "toolCallId": tc.id,
+                                "latencyMs": int((time.monotonic() - t0) * 1000),
+                                "summary": cat.hitl_waiting_summary,
+                            })
+                            await _fill_unhandled(cat.hitl_paused_skip_reason)
+                            yield next_frame(
+                                "hitl_request",
+                                before_verdict.request.model_dump(by_alias=True, exclude_none=True),
+                            )
+                            outcome.hitl_paused = True
+                            outcome.hitl_request = before_verdict.request
+                            outcome_box.append(outcome)
+                            return
+                    batch_entries.append(entry_rec)
+
+                runnable_indices = [
+                    idx for idx, ent in enumerate(batch_entries)
+                    if not isinstance(ent["verdict"], (ToolShortCircuitOk, ToolShortCircuitErr))
+                ]
+                dispatched_results: dict[int, ToolResult] = {}
+                if runnable_indices:
+                    shared_q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+                    pending = len(runnable_indices)
+
+                    async def _exec_one(
+                        idx: int,
+                        ent: dict[str, Any],
+                        _q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = shared_q,
+                        _out: dict[int, ToolResult] = dispatched_results,
+                    ) -> None:
+                        tc_obj, spec_obj, bv = ent["tc"], ent["spec"], ent["verdict"]
+                        eff = bv.override_args if bv.override_args is not None else ent["norm_args"]
+                        grp_name = spec_obj.concurrency_group if spec_obj else None
+                        grp_sem = self._group_sems.get(grp_name) if grp_name else None
+                        # 独立 _approved_tool_calls 字典：严格物理隔离，兄弟与外层预存令牌零共享
+                        iso_ctx = replace(
+                            ctx,
+                            current_step_id=ent["step_id"],
+                            event_sink=make_queue_sink(_q),
+                            _approved_tool_calls=dict(ent["entry_tokens"]),
+                        )
+                        ent["iso_ctx"] = iso_ctx
+                        try:
+                            grp_ctx = grp_sem if grp_sem is not None else contextlib.nullcontext()
+                            async with self._parallel_sem, grp_ctx:
                                 ent["dispatched"] = True
                                 try:
                                     res = await self._registry.dispatch(
-                                        tc_obj.name,
-                                        eff,
-                                        mode,
-                                        iso_ctx,
+                                        tc_obj.name, eff, mode, iso_ctx,
                                         excluded_names=excluded_tool_names,
+                                        timeout_sec=self._default_tool_timeout_sec,
                                     )
                                 except ToolPolicyError as exc:
-                                    res = ToolResult(
-                                        ok=False,
-                                        error_code=exc.error_code,
-                                        error_message=str(exc),
-                                    )
+                                    res = ToolResult(ok=False, error_code=exc.error_code, error_message=str(exc))
                                 ent["exec_res"] = res
                                 _out[idx] = res
+                        finally:
+                            iso_ctx._approved_tool_calls.clear()
+                            ent["entry_tokens"].clear()
+                            await _q.put(None)
+
+                    tasks = [asyncio.create_task(_exec_one(idx, batch_entries[idx])) for idx in runnable_indices]
+                    batch_cancelled = False
+                    try:
+                        while pending > 0:
+                            try:
+                                item = await asyncio.wait_for(shared_q.get(), timeout=0.1)
+                            except asyncio.TimeoutError:
+                                if await is_cancelled():
+                                    batch_cancelled = True
+                                    break
+                                continue
+                            if item is None:
+                                pending -= 1
+                                continue
+                            yield next_frame(item[0], item[1])
+                        if not batch_cancelled and tasks:
+                            await asyncio.gather(*tasks)
                     finally:
-                        await _q.put(None)
+                        unfinished = [t for t in tasks if not t.done()]
+                        for t in unfinished:
+                            t.cancel()
+                        if unfinished:
+                            with contextlib.suppress(BaseException):
+                                await asyncio.gather(*unfinished, return_exceptions=True)
 
-                tasks = [asyncio.create_task(_exec_one(idx, batch_entries[idx])) for idx in runnable_indices]
+                    if batch_cancelled:
+                        for cf in await close_unrun_entries(
+                            entries=batch_entries, registry=self._registry, ctx=ctx,
+                            reject_reason="TURN_CANCELLED",
+                            summary_text=cat.cancelled_tool_unrun_reason, next_frame=next_frame,
+                        ):
+                            yield cf
+                        outcome.cancelled = True
+                        await _fill_unhandled(cat.cancelled_tool_unrun_reason)
+                        outcome_box.append(outcome)
+                        return
+
+                pending_msgs: list[LlmMessage] = []
+
+                async def _flush(buf: list[LlmMessage] = pending_msgs) -> None:
+                    if buf:
+                        to_flush = list(buf)
+                        buf.clear()
+                        await persist(to_flush, "tool_results")
+
                 try:
-                    while pending_completions > 0:
-                        item = await shared_queue.get()
-                        if item is None:
-                            pending_completions -= 1
-                            continue
-                        yield next_frame(item[0], item[1])
-                    if tasks:
-                        await asyncio.gather(*tasks)
-                finally:
-                    pending_tasks = [t for t in tasks if not t.done()]
-                    for t in pending_tasks:
-                        t.cancel()
-                    if pending_tasks:
-                        with contextlib.suppress(BaseException):
-                            await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    for idx, ent in enumerate(batch_entries):
+                        if await is_cancelled():
+                            async for ef in _early_exit_siblings(
+                                batch_entries[idx:], pending_msgs, "TURN_CANCELLED",
+                                cat.cancelled_tool_unrun_reason, cat.cancelled_tool_unrun_reason,
+                            ):
+                                yield ef
+                            outcome.cancelled = True
+                            outcome_box.append(outcome)
+                            return
 
-            # 3. 按原序执行后置 Hook、记录观测并聚合批内 tool_results 单次落库
-            pending_tool_msgs: list[LlmMessage] = []
-
-            async def _flush_pending_tool_msgs(buf: list[LlmMessage] = pending_tool_msgs) -> None:
-                if buf:
-                    to_flush = list(buf)
-                    buf.clear()
-                    await persist(to_flush, "tool_results")
-
-            try:
-                for idx, ent in enumerate(batch_entries):
-                    tc = ent["tc"]
-                    norm_args = ent["norm_args"]
-                    t_spec = ent["spec"]
-                    step_id = ent["step_id"]
-                    t0 = ent["t0"]
-                    bv = ent["verdict"]
-
-                    if isinstance(bv, (ToolShortCircuitOk, ToolShortCircuitErr)):
-                        step_end_payload, tool_msg = await self._resolve_short_circuit_verdict(
-                            verdict=bv,
-                            tc=tc,
-                            norm_args=norm_args,
-                            spec=t_spec,
-                            step_id=step_id,
-                            t0=t0,
-                            ctx=ctx,
+                        tc, norm_args, t_spec, step_id, t0, bv = (
+                            ent["tc"], ent["norm_args"], ent["spec"], ent["step_id"], ent["t0"], ent["verdict"]
                         )
-                        yield next_frame("step_end", step_end_payload)
+                        if isinstance(bv, (ToolShortCircuitOk, ToolShortCircuitErr)):
+                            end_pl, tool_msg = await self._resolve_short_circuit_verdict(
+                                verdict=bv, tc=tc, norm_args=norm_args, spec=t_spec,
+                                step_id=step_id, t0=t0, ctx=ctx,
+                            )
+                            yield next_frame("step_end", end_pl)
+                            messages.append(tool_msg)
+                            pending_msgs.append(tool_msg)
+                            if tc.id:
+                                handled_call_ids.add(tc.id)
+                            _record_obs(tc, tool_msg, observations_out)
+                            continue
+
+                        eff_args = bv.override_args if bv.override_args is not None else norm_args
+                        _merge_iso_context(ctx, ent.get("iso_ctx"))
+                        exec_res = dispatched_results[idx]
+                        eff_scope = resolve_effective_scope(
+                            t_spec, eff_args, exec_res, bv, ent["scope_key"], ctx,
+                        )
+                        call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=eff_scope)
+                        after_box: list[Any] = []
+                        async for ev_frame in iter_coro_with_event_sink(
+                            self._pipeline.run_after_tool(call_req, exec_res, t_spec, mode, ctx),
+                            ctx, next_frame, after_box, step_id=step_id,
+                        ):
+                            yield ev_frame
+                        after_outcome = after_box[0]
+
+                        hitl_denied = after_outcome.pause_hitl is not None and not allow_hitl
+                        if hitl_denied:
+                            exec_res = ToolResult(
+                                ok=False, error_code="HITL_DISABLED",
+                                error_message=cat.hitl_disabled_step_hint,
+                            )
+                            after_outcome = AfterToolOutcome(
+                                observation_text=cat.hitl_disabled_tool_observation,
+                                step_status_override="blocked", pause_hitl=None,
+                            )
+                        emitted, tool_msg, out_ref = self.finalize_after_outcome(
+                            tc=tc, spec=t_spec, step_id=step_id, t0=t0,
+                            exec_res=exec_res, after_outcome=after_outcome, ctx=ctx,
+                        )
+                        for ev_type, ev_payload in emitted:
+                            yield next_frame(ev_type, ev_payload)
                         messages.append(tool_msg)
+                        pending_msgs.append(tool_msg)
                         if tc.id:
                             handled_call_ids.add(tc.id)
-                        pending_tool_msgs.append(tool_msg)
-                        obs_txt = tool_msg.plain_text()
-                        observations_out.append(f"- {tc.name}: {obs_txt.replace(chr(10), ' ')[:200]}")
-                        continue
+                        _record_obs(tc, tool_msg, observations_out)
 
-                    eff_args = bv.override_args if bv.override_args is not None else norm_args
-                    iso_ctx = ent.get("iso_ctx")
-                    if iso_ctx is not None:
-                        if iso_ctx.active_packs is not ctx.active_packs and iso_ctx.active_packs is not None:
-                            if ctx.active_packs is None:
-                                ctx.active_packs = list(iso_ctx.active_packs)
-                            else:
-                                ctx.active_packs = list(dict.fromkeys([*ctx.active_packs, *iso_ctx.active_packs]))
-                        if iso_ctx.extra_tool_names is not ctx.extra_tool_names and iso_ctx.extra_tool_names:
-                            merged_names = [*ctx.extra_tool_names, *iso_ctx.extra_tool_names]
-                            ctx.extra_tool_names = list(dict.fromkeys(merged_names))
-                        if iso_ctx.hitl_approval_consumed:
-                            ctx.hitl_approval_consumed = True
-                    exec_res = dispatched_results[idx]
-                    call_req = ToolCallRequest(
-                        call_id=tc.id,
-                        name=tc.name,
-                        arguments=eff_args,
-                        scope_key=exec_res.scope_key,
-                    )
-                    after_outcome = await self._pipeline.run_after_tool(
-                        call_req,
-                        exec_res,
-                        t_spec,
-                        mode,
-                        ctx,
-                    )
-                    hitl_denied = after_outcome.pause_hitl is not None and not allow_hitl
-                    if hitl_denied:
-                        exec_res = ToolResult(
-                            ok=False,
-                            error_code="HITL_DISABLED",
-                            error_message="当前上下文禁止人工交互确认",
-                        )
-                        after_outcome = AfterToolOutcome(
-                            observation_text=(
-                                "[HITL_DISABLED] 当前模式或子代理禁止触发人工交互确认，"
-                                "请勿依赖人工确认并直接基于已有只读信息收口。"
-                            ),
-                            step_status_override="blocked",
-                            pause_hitl=None,
-                        )
-                    emitted, tool_msg, out_ref = self.finalize_after_outcome(
-                        tc=tc,
-                        spec=t_spec,
-                        step_id=step_id,
-                        t0=t0,
-                        exec_res=exec_res,
-                        after_outcome=after_outcome,
-                        ctx=ctx,
-                    )
-                    for ev_type, ev_payload in emitted:
-                        yield next_frame(ev_type, ev_payload)
-                    messages.append(tool_msg)
-                    if tc.id:
-                        handled_call_ids.add(tc.id)
-                    pending_tool_msgs.append(tool_msg)
-                    obs_txt = tool_msg.plain_text()
-                    observations_out.append(f"- {tc.name}: {obs_txt.replace(chr(10), ' ')[:200]}")
+                        if hitl_denied:
+                            async for ef in _early_exit_siblings(
+                                batch_entries[idx + 1 :], pending_msgs, "HITL_DISABLED",
+                                cat.hitl_disabled_skip_reason, cat.hitl_disabled_skip_reason,
+                            ):
+                                yield ef
+                            outcome_box.append(outcome)
+                            return
 
-                    if hitl_denied:
-                        await _flush_pending_tool_msgs()
-                        for closed_frame in await self._close_unrun_entries(
-                            entries=batch_entries[idx + 1 :],
-                            ctx=ctx,
-                            reject_reason="HITL_DISABLED",
-                            summary_text="当前上下文禁止人工交互确认，后续工具调用已跳过",
-                            next_frame=next_frame,
-                        ):
-                            yield closed_frame
-                        await _fill_unhandled_tool_calls("（当前模式或子代理禁止触发人工确认，后续工具调用已跳过。）")
-                        outcome_box.append(outcome)
-                        return
+                        if self.should_refresh_tools(ctx, out_ref, exec_res):
+                            outcome.needs_refresh = True
 
-                    if self.should_refresh_tools(ctx, out_ref, exec_res):
-                        outcome.needs_refresh = True
+                        if out_ref.pause_hitl is not None and allow_hitl:
+                            async for ef in _early_exit_siblings(
+                                batch_entries[idx + 1 :], pending_msgs, "CONCURRENT_BATCH_HITL_PAUSED",
+                                cat.hitl_paused_skip_reason, cat.hitl_paused_skip_reason,
+                            ):
+                                yield ef
+                            yield next_frame(
+                                "hitl_request",
+                                out_ref.pause_hitl.model_dump(by_alias=True, exclude_none=True),
+                            )
+                            outcome.hitl_paused = True
+                            outcome.hitl_finish_reason = out_ref.pause_finish_reason
+                            outcome.hitl_request = out_ref.pause_hitl
+                            outcome_box.append(outcome)
+                            return
 
-                    if out_ref.pause_hitl is not None and allow_hitl:
-                        await _flush_pending_tool_msgs()
-                        for closed_frame in await self._close_unrun_entries(
-                            entries=batch_entries[idx + 1 :],
-                            ctx=ctx,
-                            reject_reason="CONCURRENT_BATCH_HITL_PAUSED",
-                            summary_text="因同批前序工具触发人工确认已暂停",
-                            next_frame=next_frame,
-                        ):
-                            yield closed_frame
-                        await _fill_unhandled_tool_calls("（本轮因人工确认请求已暂停，后续工具调用暂未执行。）")
-                        yield next_frame(
-                            "hitl_request",
-                            out_ref.pause_hitl.model_dump(by_alias=True, exclude_none=True),
-                        )
-                        outcome.hitl_paused = True
-                        outcome.hitl_finish_reason = out_ref.pause_finish_reason
-                        outcome.hitl_request = out_ref.pause_hitl
-                        outcome_box.append(outcome)
-                        return
+                        if out_ref.abort_loop:
+                            outcome.aborted = True
+                            outcome.abort_reason = out_ref.abort_reason
+                            async for ef in _early_exit_siblings(
+                                batch_entries[idx + 1 :], pending_msgs, "BATCH_LOOP_ABORTED",
+                                cat.batch_aborted_summary, cat.abort_tool_unrun_reason,
+                            ):
+                                yield ef
+                            outcome_box.append(outcome)
+                            return
 
-                    if out_ref.abort_loop:
-                        await _flush_pending_tool_msgs()
-                        for closed_frame in await self._close_unrun_entries(
-                            entries=batch_entries[idx + 1 :],
-                            ctx=ctx,
-                            reject_reason="BATCH_LOOP_ABORTED",
-                            summary_text="因同批前序工具触发熔断或终止已跳过",
-                            next_frame=next_frame,
-                        ):
-                            yield closed_frame
-                        outcome.aborted = True
-                        outcome.abort_reason = out_ref.abort_reason
-                        await _fill_unhandled_tool_calls("（本轮达到执行上限或熔断，后续工具调用已中止。）")
-                        outcome_box.append(outcome)
-                        return
-
-                await _flush_pending_tool_msgs()
-            except asyncio.CancelledError:
-                await asyncio.shield(_flush_pending_tool_msgs())
-                raise
-            except Exception:
-                await _flush_pending_tool_msgs()
-                raise
+                    await _flush()
+                except asyncio.CancelledError:
+                    await asyncio.shield(_flush())
+                    raise
+                except Exception:
+                    await _flush()
+                    raise
+            finally:
+                # 批次级兜底清理：确保本批任何残留条目令牌立即清零，绝不泄漏至下一批
+                for ent in batch_entries:
+                    ent["entry_tokens"].clear()
 
         outcome_box.append(outcome)

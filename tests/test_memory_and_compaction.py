@@ -1,4 +1,4 @@
-"""工作记忆缓存、局部/全局熔断与三层上下文压缩单元测试。"""
+"""工作记忆缓存、局部/全局熔断与三层上下文压缩单元测试（中英文目录双验）。"""
 
 from __future__ import annotations
 
@@ -16,9 +16,11 @@ from tidaltolabs.agent_llm import (
 from tidaltolabs.agent_core import (
     CompactionConfig,
     ContextGovernance,
+    DefaultZhPromptCatalog,
     LoopPolicy,
     LoopWorkingMemory,
 )
+from tidaltolabs.agent_core.compaction import estimate_messages_tokens, micro_compact_messages
 
 
 def test_working_memory_cache_dedup_and_breakers() -> None:
@@ -34,7 +36,6 @@ def test_working_memory_cache_dedup_and_breakers() -> None:
     assert not d_ok.abort_loop
     assert wm.check_read_cache("read_space", {"space": "s1"}) == "空间A详情"
 
-    # 连续两次同因失败触发局部熔断
     d1 = wm.record_outcome(
         "run_query",
         {"q": "bad1"},
@@ -56,21 +57,25 @@ def test_working_memory_cache_dedup_and_breakers() -> None:
     )
     assert d2.scope_tripped is True
     assert wm.check_scope_tripped("scope_a") == "ERR_SYNTAX"
+    assert wm.check_scope_tripped(" scope_a ") == "ERR_SYNTAX"
     assert "scope_a" in wm.render_pinned_notes()
 
 
 async def test_three_layer_compaction_and_prefix_preservation() -> None:
-    """验证 KV 前缀消息构造、Layer 1b 微压缩、Layer 2 滚动摘要与 Layer 3 溢出保护。"""
-    gov = ContextGovernance(
-        CompactionConfig(
-            tool_output_max_chars=900,
-            micro_compact_trigger_tokens=150,
-            history_compact_trigger_tokens=50,
-            overflow_hard_limit_tokens=160,
-            keep_recent_tool_rounds=1,
-            keep_recent_history_messages=2,
-        )
+    """验证默认英文中性文案与注入 DefaultZhPromptCatalog 后的三层压缩行为。"""
+    cfg = CompactionConfig(
+        tool_output_max_chars=900,
+        micro_compact_trigger_tokens=150,
+        history_compact_trigger_tokens=50,
+        overflow_hard_limit_tokens=160,
+        keep_recent_tool_rounds=1,
+        keep_recent_history_messages=2,
     )
+    gov_en = ContextGovernance(cfg)
+    assert "Output truncated automatically" in gov_en.compact_tool_output("A" * 1200)
+
+    zh = DefaultZhPromptCatalog()
+    gov = ContextGovernance(cfg, prompt_catalog=zh)
     msgs = gov.build_initial_messages(
         system_prefix="STATIC_PREFIX",
         history=[LlmMessage.text("user", "历史1"), LlmMessage.text("assistant", "回复1")],
@@ -80,11 +85,8 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
     )
     assert msgs[0].plain_text() == "STATIC_PREFIX"
     assert "【快车道】" in msgs[-1].plain_text()
+    assert "已自动折叠超长内容" in gov.compact_tool_output("A" * 1200)
 
-    long_tool = "A" * 1200
-    assert "已自动折叠超长内容" in gov.compact_tool_output(long_tool)
-
-    # Layer 1b 微压缩早期 tool 输出
     chain = [
         LlmMessage.text("system", "SYS"),
         LlmMessage(role="assistant", blocks=(LlmContentBlock(type="tool_call", call_id="c1", name="t"),)),
@@ -98,17 +100,18 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
             blocks=(LlmContentBlock(type="tool_result", call_id="c2", name="t", content="Y" * 100),),
         ),
     ]
+    compacted_en, cnt_en = gov_en.maybe_micro_compact(chain)
+    assert cnt_en == 1 and "[micro-compacted" in compacted_en[2].blocks[0].content
+
     compacted, cnt = gov.maybe_micro_compact(chain)
     assert cnt == 1 and "[已微压缩早期结果" in compacted[2].blocks[0].content
 
-    # Layer 3 溢出熔断（保留 tool_result 的 call_id 与 name）
     guarded, trimmed = gov.enforce_overflow_guard(chain)
     assert trimmed is True
     assert guarded[2].blocks[0].call_id == "c1"
     assert "早期工具详情已压窄" in guarded[2].blocks[0].content
 
-    # Layer 2 滚动压缩（含正常模型摘要与失败兜底）
-    def handler(req: httpx.Request) -> httpx.Response:
+    def handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={"choices": [{"finish_reason": "stop", "message": {"content": "蒸馏摘要内容"}}]},
@@ -136,9 +139,9 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
         history=hist,
     )
     assert outcome.compacted is True and outcome.summary == "蒸馏摘要内容"
+    assert outcome.llm_failed is False
     assert len(outcome.kept_history) == 2
 
-    # 未配槽位触发确定性兜底摘要
     fallback_router = LlmRouter(LlmKitConfig())
     fb_out = await gov.maybe_compact_history(
         llm=fallback_router,
@@ -147,15 +150,18 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
         history=hist,
         force=True,
     )
-    assert fb_out.compacted is True and "早期对话要点兜底归档" in (fb_out.summary or "")
+    assert fb_out.compacted is True and fb_out.llm_failed is True
+    assert "早期对话要点兜底归档" in (fb_out.summary or "")
     await client.aclose()
 
 
 def test_dict_messages_compaction_overflow_and_memory_hooks() -> None:
-    """验证强类型 LlmMessage 微压缩、Layer 3 双步熔断以及 LoopWorkingMemory 扩展钩子。"""
-    from tidaltolabs.agent_core import estimate_messages_tokens, micro_compact_messages
-
-    gov = ContextGovernance(CompactionConfig(keep_recent_tool_rounds=1, overflow_hard_limit_tokens=120))
+    """验证强类型 LlmMessage 微压缩、Layer 3 硬熔断及 LoopWorkingMemory 扩展钩子。"""
+    zh = DefaultZhPromptCatalog()
+    gov = ContextGovernance(
+        CompactionConfig(keep_recent_tool_rounds=1, overflow_hard_limit_tokens=120),
+        prompt_catalog=zh,
+    )
     typed_msgs: list[LlmMessage] = [
         LlmMessage.text("system", "SYS"),
         LlmMessage(
@@ -177,13 +183,17 @@ def test_dict_messages_compaction_overflow_and_memory_hooks() -> None:
         ),
     ]
     assert estimate_messages_tokens(typed_msgs) > 120
-    compacted, cnt = micro_compact_messages(typed_msgs, keep_recent_tool_rounds=1, stub_threshold_chars=400)
+    compacted, cnt = micro_compact_messages(
+        typed_msgs,
+        keep_recent_tool_rounds=1,
+        stub_threshold_chars=400,
+        prompt_catalog=zh,
+    )
     assert cnt == 1 and "[已微压缩早期结果" in compacted[2].blocks[0].content
 
     guarded, trimmed = gov.enforce_overflow_guard(typed_msgs)
     assert trimmed is True
-    assert "早期工具详情已压窄" in guarded[2].blocks[0].content
-    assert "[已截断]" in guarded[3].plain_text()
+    assert estimate_messages_tokens(guarded) <= 120
 
     wm = LoopWorkingMemory(
         policy=LoopPolicy(scope_retry_limit=2, same_reason_limit=2, global_breaker_limit=4),

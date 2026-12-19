@@ -12,28 +12,33 @@ from tidaltolabs.agent_llm import (
     ProviderConfig,
     SlotBinding,
 )
+from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
 
 from tidaltolabs.agent_core import (
     AgentRuntimeApp,
+    DefaultZhPromptCatalog,
     ExitAccept,
     ExitForceContinue,
-    ExitVerdict,
     HitlResolution,
-    IntentGuardHook,
     LoopPolicy,
     ModeSpec,
-    OutputSanitizerExitGateHook,
     RiskApprovalBeforeToolHook,
     RouteDirectAnswer,
     RouteDispatchAsync,
-    RouteVerdict,
-    StandardRiskPolicy,
     ToolResult,
     ToolRiskLevel,
     TurnInput,
     WorkingMemoryToolHook,
     local_tool,
 )
+from tidaltolabs.agent_core.context import compute_tool_args_hash
+from tidaltolabs.agent_core.hooks import (
+    ExitVerdict,
+    IntentGuardHook,
+    OutputSanitizerExitGateHook,
+    RouteVerdict,
+)
+from tidaltolabs.agent_core.policy import StandardRiskPolicy
 
 
 def _sse_response(chunks: list[dict[str, object]]) -> httpx.Response:
@@ -141,7 +146,10 @@ async def test_engine_react_cache_hitl_and_exit_nudge() -> None:
                     request_id="approval_c4",
                     selected_option_id="approve",
                     approved=True,
-                    payload={"toolName": "schedule_create"},
+                    payload={
+                        "toolName": "schedule_create",
+                        "argumentsHash": compute_tool_args_hash("schedule_create", {}),
+                    },
                 ),
             )
         )
@@ -189,6 +197,7 @@ async def test_intent_guard_with_system1_and_router_shortcuts() -> None:
         ),
         http_client=client,
     )
+    register_systemone_adapter(router)
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app.register_hook(IntentGuardHook(blocked_keywords=["泄露密码"]))
@@ -249,6 +258,7 @@ async def test_max_steps_fallback_and_breaker_abort() -> None:
         ),
         http_client=client,
     )
+    register_systemone_adapter(router)
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys", default_max_steps=3))
     app.register_tool(fail_tool)
@@ -330,9 +340,9 @@ async def test_v04_parallel_tools_thinking_policy_monologue_and_arbitrator() -> 
         GuardAllow,
         GuardSuggestMode,
         LoopConfig,
-        ThinkingDowngradePolicy,
-        contains_word_boundary_hint,
     )
+    from tidaltolabs.agent_core.hooks import contains_word_boundary_hint
+    from tidaltolabs.agent_core.state import ThinkingDowngradePolicy
 
     assert contains_word_boundary_hint("query prom data", "prom") is True
     assert contains_word_boundary_hint("system prompt leak", "prom") is False
@@ -475,18 +485,14 @@ async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
     import tidaltolabs.agent_core as core_pkg
     from tidaltolabs.agent_core import (
         AgentContext,
-        EventSink,
-        HttpApiEndpoint,
-        HttpApiToolAdapter,
-        PolymorphicSubtaskDispatcher,
-        ProgressiveDisclosureHook,
-        ReconcileResult,
-        SubagentResult,
         ToolCallRequest,
-        ToolResultBudgetHook,
-        call_signature,
-        canonical_args_key,
     )
+    from tidaltolabs.agent_core.context import EventSink
+    from tidaltolabs.agent_core.disclosure import ProgressiveDisclosureHook, ToolResultBudgetHook
+    from tidaltolabs.agent_core.memory import call_signature, canonical_args_key
+    from tidaltolabs.agent_core.state import ReconcileResult
+    from tidaltolabs.agent_core.subagent import PolymorphicSubtaskDispatcher, SubagentResult
+    from tidaltolabs.agent_core.tools import HttpApiEndpoint, HttpApiToolAdapter
 
     assert not hasattr(core_pkg, "PhaseHandler")
     assert EventSink is not None and callable(call_signature) and callable(canonical_args_key)
@@ -511,6 +517,7 @@ async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
         ),
         http_client=client,
     )
+    register_systemone_adapter(router)
     app = AgentRuntimeApp(llm=router)
     app.register_mode(
         ModeSpec(
@@ -679,27 +686,29 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
         AgentContext,
         BeforeToolHook,
         CompactionConfig,
-        ContextBudgetReconciler,
         LoopConfig,
         PreExitGateHook,
-        StepLlmDirective,
         TextSanitizer,
-        ToolBatchExecutor,
         ToolProceed,
         ToolShortCircuitErr,
         ToolSpec,
         TurnSpec,
         TurnState,
-        canonical_args_key,
     )
+    from tidaltolabs.agent_core.memory import canonical_args_key
+    from tidaltolabs.agent_core.reconcilers import ContextBudgetReconciler
+    from tidaltolabs.agent_core.state import StepLlmDirective
+    from tidaltolabs.agent_core.tool_batch import ToolBatchExecutor
 
     _ = canonical_args_key
 
-    # 1. TextSanitizer.sanitize_text(..., max_len=N) 严格 <= max_len
+    # 1. TextSanitizer.sanitize_text(..., max_len=N) 严格 <= max_len（默认英文，注入中文目录切换）
     san = TextSanitizer()
     short_out = san.sanitize_text("A" * 500, max_len=128)
     assert len(short_out) <= 128
-    assert short_out.endswith("...[已截断]")
+    assert short_out.endswith("...[truncated]")
+    san_zh = TextSanitizer(prompt_catalog=DefaultZhPromptCatalog())
+    assert san_zh.sanitize_text("A" * 500, max_len=128).endswith("...[已截断]")
     tiny_out = san.sanitize_text("A" * 50, max_len=4)
     assert len(tiny_out) <= 4
 
@@ -776,7 +785,7 @@ async def test_b6_r2_kv_prefix_tier2_order_sanitizer_and_tool_batch() -> None:
     )
     await reconciler.reconcile(st_big)
     assert t2_calls == 0
-    assert st_big.rolling_summary is None
+    assert st_big.compaction.rolling_summary is None
 
     # 32K 小窗口 ~20K tokens（tier=2）：应解除 80K 锁死，允许 Tier 1 执行
     small_tool_text = "y" * 62_000

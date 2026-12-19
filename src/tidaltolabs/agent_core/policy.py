@@ -49,7 +49,7 @@ class StandardRiskPolicy:
 
     def validate_registration(self, spec: ToolSpec) -> None:
         if spec.risk_level == ToolRiskLevel.FORBIDDEN:
-            raise ToolPolicyError(f"禁止注册 FORBIDDEN 级别工具: {spec.name}")
+            raise ToolPolicyError(f"Registering FORBIDDEN tool is not allowed: {spec.name}")
 
     def check_execution(self, spec: ToolSpec, args: dict[str, Any], ctx: AgentContext) -> RiskVerdict:
         if spec.risk_level == ToolRiskLevel.FORBIDDEN:
@@ -79,9 +79,11 @@ class ReadOnlyPolicy:
 
     def validate_registration(self, spec: ToolSpec) -> None:
         if spec.risk_level != ToolRiskLevel.READ:
-            raise ToolPolicyError(f"只读模式禁止注册非 READ 工具: {spec.name} ({spec.risk_level.value})")
+            raise ToolPolicyError(
+                f"Read-only mode forbids registering non-READ tool: {spec.name} ({spec.risk_level.value})"
+            )
         if self._is_forbidden_name(spec.name):
-            raise ToolPolicyError(f"只读模式禁止注册包含写入动词的工具: {spec.name}")
+            raise ToolPolicyError(f"Read-only mode forbids registering tool with write verb: {spec.name}")
 
     def check_execution(self, spec: ToolSpec, args: dict[str, Any], ctx: AgentContext) -> RiskVerdict:
         if spec.risk_level != ToolRiskLevel.READ or self._is_forbidden_name(spec.name):
@@ -136,7 +138,7 @@ class RoleBasedAccessPolicy:
         if roles & self._super_roles:
             return None
         if not (roles & self._allowed_roles):
-            raise ModeAccessError(f"当前主体无权访问模式 {mode!r}")
+            raise ModeAccessError(f"Principal is not authorized to access mode {mode!r}")
 
     def can_use_tool(self, spec: ToolSpec, ctx: AgentContext) -> bool:
         if spec.allowed_roles is None:
