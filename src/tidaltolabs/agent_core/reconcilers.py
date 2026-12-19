@@ -21,6 +21,7 @@ from tidaltolabs.agent_core.compaction import (
     estimate_messages_tokens,
     estimate_tools_tokens,
 )
+from tidaltolabs.agent_core.context import thaw_json_value
 from tidaltolabs.agent_core.hooks import FailurePolicy
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
 from tidaltolabs.agent_core.state import (
@@ -34,14 +35,14 @@ from tidaltolabs.agent_core.tools import ToolRegistry, ToolSpec
 
 logger = logging.getLogger(__name__)
 
-#: 内置 StateReconciler 标准执行顺序槽位常量（自定义扩展推荐锚定在 60 或前后空隙区间）
+#: 内置 StateReconciler 标准执行顺序槽位常量（自定义扩展默认锚定在 25，确保预算/思考/配对守卫拥有最终把关权）
 RECONCILER_ORDER_EXTERNAL_MESSAGES = 10
 RECONCILER_ORDER_BUDGET_NUDGE = 15
 RECONCILER_ORDER_TOOL_VISIBILITY = 20
+RECONCILER_ORDER_CUSTOM_DEFAULT = 25
 RECONCILER_ORDER_CONTEXT_BUDGET = 30
 RECONCILER_ORDER_THINKING_POLICY = 40
 RECONCILER_ORDER_PROTOCOL_PAIRING = 50
-RECONCILER_ORDER_CUSTOM_DEFAULT = 60
 
 
 class ExternalMessageReconciler:
@@ -140,7 +141,7 @@ class ToolVisibilityReconciler:
             {
                 "name": s.name,
                 "description": s.description,
-                "parameters": s.parameters_schema,
+                "parameters": thaw_json_value(s.parameters_schema),
             }
             for s in locked_tools
         ]

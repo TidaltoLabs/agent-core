@@ -480,7 +480,9 @@ async def test_p2_bundle_dispatcher_sse_nan_intent_exit_and_prefix_append() -> N
 
     app_s = make_app(sub_h, system_prompt="BASE_SYS")
     p_ctx = app_s.create_context(user_id="u", username="u")
-    p_ctx.metadata["guard_system_prefix_append"] = "GUARD_APPEND"
+    # 模拟不受信任 metadata 键不得穿透，仅受信任字段可继承至子代理系统前缀
+    p_ctx.metadata["guard_system_prefix_append"] = "EVIL_APPEND"
+    p_ctx.guard_system_prefix_append = "GUARD_APPEND"
     s_res = await app_s.subagent_runner.run(
         SubagentSpec(title="p", goal="g", preserve_tool_prefix=True),
         ModeSpec(name="default", system_prompt="BASE_SYS"),
@@ -488,6 +490,7 @@ async def test_p2_bundle_dispatcher_sse_nan_intent_exit_and_prefix_append() -> N
     )
     assert s_res.routing_mode == "preserved_prefix"
     assert "BASE_SYS" in seen_prefix and "GUARD_APPEND" in seen_prefix
+    assert "EVIL_APPEND" not in seen_prefix
 
     emitted: list[str] = []
 
@@ -877,7 +880,8 @@ async def test_p2_seams_override_scope_guard_prefix_to_subagent_and_cancel_usage
     ctx_gp = app_gp.create_context(user_id="u", username="u")
     mode_gp = ModeSpec(name="default", system_prompt="ROOT_SYS")
     _ = [f async for f in app_gp.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="hi"), mode=mode_gp), ctx_gp)]
-    assert ctx_gp.metadata.get("guard_system_prefix_append") == "DYNAMIC_GUARD_RULE"
+    assert ctx_gp.guard_system_prefix_append == "DYNAMIC_GUARD_RULE"
+    assert "guard_system_prefix_append" not in ctx_gp.metadata
     await app_gp.subagent_runner.run(SubagentSpec(title="s", goal="g", preserve_tool_prefix=True), mode_gp, ctx_gp)
     assert sub_sys_seen and "DYNAMIC_GUARD_RULE" in sub_sys_seen[0]
 
@@ -987,11 +991,11 @@ async def test_m33_p2_projector_ingress_and_close_unrun_audit() -> None:
     ctx = app.create_context(user_id="u", username="u")
     mode = ModeSpec(name="default", system_prompt="ROOT")
     _ = [f async for f in app.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="1"), mode=mode), ctx)]
-    assert ctx.metadata.get("guard_system_prefix_append") == "RULE_1"
+    assert ctx.guard_system_prefix_append == "RULE_1"
     _ = [f async for f in app.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="2"), mode=mode), ctx)]
-    assert "guard_system_prefix_append" not in ctx.metadata
+    assert ctx.guard_system_prefix_append is None
     _ = [f async for f in app.kernel.stream_spec(TurnSpec(turn_input=TurnInput(message="3"), mode=mode), ctx)]
-    assert ctx.metadata.get("guard_system_prefix_append") == "RULE_3"
+    assert ctx.guard_system_prefix_append == "RULE_3"
     # run_pre_turn_guards=False 时不误清已有前缀
     from dataclasses import replace
 
@@ -1003,7 +1007,7 @@ async def test_m33_p2_projector_ingress_and_close_unrun_audit() -> None:
             ctx,
         )
     ]
-    assert ctx.metadata.get("guard_system_prefix_append") == "RULE_3"
+    assert ctx.guard_system_prefix_append == "RULE_3"
 
     # 3. close_unrun_entries 在 spec=None 时回退值与 _emit_short_circuit_audit 一致（core / read）
     audits: list[ToolAuditEvent] = []

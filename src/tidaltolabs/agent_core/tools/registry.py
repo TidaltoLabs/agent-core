@@ -9,7 +9,12 @@ import time
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
-from tidaltolabs.agent_core.context import AgentContext, ToolResult, compute_tool_args_hash
+from tidaltolabs.agent_core.context import (
+    AgentContext,
+    ToolResult,
+    compute_tool_args_hash,
+    thaw_json_value,
+)
 from tidaltolabs.agent_core.errors import ToolPolicyError
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskPolicy
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
@@ -171,7 +176,7 @@ class ToolRegistry:
                 "function": {
                     "name": s.name,
                     "description": s.description,
-                    "parameters": s.parameters_schema,
+                    "parameters": thaw_json_value(s.parameters_schema),
                 },
             }
             for s in specs

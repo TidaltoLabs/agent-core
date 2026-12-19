@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import copy
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from tidaltolabs.agent_core.context import thaw_json_value
 from tidaltolabs.agent_core.policy import ToolRiskLevel
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
 from tidaltolabs.agent_core.tools import ToolSpec
@@ -148,7 +148,7 @@ def annotate_tool_parameters(
     """返回参数描述注入了 ID 获取指引的 `parameters_schema` 深拷贝（不改动原 Spec）。"""
     cat = prompt_catalog or DEFAULT_PROMPT_CATALOG
     tpl = hint_template if hint_template is not None else cat.tool_graph_id_hint_template
-    schema = copy.deepcopy(spec.parameters_schema)
+    schema: dict[str, Any] = thaw_json_value(spec.parameters_schema)
     props = schema.get("properties")
     if not isinstance(props, dict):
         return schema

@@ -7,7 +7,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from typing import Any
 
 from tidaltolabs.agent_llm import ChatOptions
@@ -281,7 +281,7 @@ class ReconcileLoopKernel:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
-    ) -> AsyncIterator[SseEventFrame]:
+    ) -> AsyncGenerator[SseEventFrame, None]:
         """便捷入口：将 `TurnInput` + `ModeSpec` 封装为主代理 `TurnSpec` 并运行同构内核。"""
         spec = TurnSpec(turn_input=turn, mode=mode)
         async for frame in self.stream_spec(
@@ -301,7 +301,7 @@ class ReconcileLoopKernel:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
-    ) -> AsyncIterator[SseEventFrame]:
+    ) -> AsyncGenerator[SseEventFrame, None]:
         """执行任意 `TurnSpec`（主代理或子代理）并持续产出强类型 SSE v1 事件帧。"""
         mode = spec.mode
         # 每轮创建全新共享 TurnUsageState 绑定至 ctx.usage 与 state.usage，finally 不覆写回旧空对象

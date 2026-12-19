@@ -2,18 +2,156 @@
 
 from __future__ import annotations
 
+import copy
 import json
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage, ToolCall
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
 from tidaltolabs.agent_core.compaction import extract_message_text
-from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest
+from tidaltolabs.agent_core.context import AgentContext, EventSink, FrozenDict, FrozenList, ToolCallRequest
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.tools import ToolSpec
+
+
+def _clone_container(val: Any, _seen: dict[int, Any] | None = None) -> Any:
+    """逐元素递归深拷贝可变容器，仅对单个不可拷贝叶子节点回退原引用。"""
+    if val is None or isinstance(val, (bool, int, float, str, bytes)):
+        return val
+    if isinstance(val, (FrozenDict, FrozenList)):
+        # 已冻结的不可变容器直接原样保留，避免被误解冻为普通可变容器
+        return val
+    memo = _seen if _seen is not None else {}
+    obj_id = id(val)
+    if obj_id in memo:
+        return memo[obj_id]
+    if isinstance(val, dict):
+        copied_dict: dict[Any, Any] = {}
+        memo[obj_id] = copied_dict
+        for k, v in val.items():
+            copied_dict[_clone_container(k, memo)] = _clone_container(v, memo)
+        return copied_dict
+    if isinstance(val, list):
+        copied_list: list[Any] = []
+        memo[obj_id] = copied_list
+        copied_list.extend(_clone_container(item, memo) for item in val)
+        return copied_list
+    if isinstance(val, set):
+        copied_set: set[Any] = set()
+        memo[obj_id] = copied_set
+        copied_set.update(_clone_container(item, memo) for item in val)
+        return copied_set
+    if isinstance(val, tuple):
+        return tuple(_clone_container(item, memo) for item in val)
+    try:
+        return copy.deepcopy(val, memo)
+    except Exception:
+        return val
+
+
+def _safe_equal(lhs: Any, rhs: Any) -> bool:
+    """带环引用 RecursionError 保护的安全相等比较。"""
+    try:
+        return bool(lhs == rhs)
+    except RecursionError:
+        return lhs is rhs
+
+
+def _merge_dict_three_way(
+    target: dict[Any, Any],
+    ours: dict[Any, Any],
+    snap: dict[Any, Any],
+    _seen: set[tuple[int, int, int]] | None = None,
+) -> None:
+    """相对 snap 执行键级三方合并：保留并发双侧新增/修改子键、尾部 append 及显式删除。"""
+    seen = _seen if _seen is not None else set()
+    triple = (id(target), id(ours), id(snap))
+    if triple in seen:
+        return
+    seen.add(triple)
+    try:
+        for k in list(snap.keys()):
+            if k not in ours:
+                target.pop(k, None)
+        for k, o_val in ours.items():
+            if k not in snap:
+                target[k] = _clone_container(o_val)
+                continue
+            s_val = snap[k]
+            if _safe_equal(o_val, s_val):
+                continue
+            t_val = target.get(k)
+            if isinstance(t_val, dict) and isinstance(o_val, dict) and isinstance(s_val, dict):
+                _merge_dict_three_way(t_val, o_val, s_val, seen)
+            elif (
+                isinstance(t_val, list)
+                and isinstance(o_val, list)
+                and isinstance(s_val, list)
+                and len(o_val) >= len(s_val)
+                and _safe_equal(o_val[: len(s_val)], s_val)
+            ):
+                tail = o_val[len(s_val) :]
+                if tail:
+                    t_val.extend(_clone_container(item) for item in tail)
+            else:
+                target[k] = _clone_container(o_val)
+    finally:
+        seen.discard(triple)
+
+
+def deduplicate_tool_calls(
+    tool_calls: Sequence[ToolCall],
+    *,
+    step: int,
+) -> list[tuple[ToolCall, str]]:
+    """对同一步空或重复 `tool_call_id` 做确定性重映射，返回 `(去重后 ToolCall, 原始 call_id)` 列表。"""
+    used: set[str] = set()
+    out: list[tuple[ToolCall, str]] = []
+    for idx, tc in enumerate(tool_calls):
+        orig_id = tc.id or ""
+        base_id = orig_id or f"call_{step}_{idx}"
+        eff_id = base_id
+        if eff_id in used:
+            seq = 2
+            while f"{base_id}__dup{seq}" in used:
+                seq += 1
+            eff_id = f"{base_id}__dup{seq}"
+        used.add(eff_id)
+        if eff_id == tc.id:
+            out.append((tc, orig_id))
+        else:
+            out.append((replace(tc, id=eff_id), orig_id))
+    return out
+
+
+def build_iso_context(
+    ctx: AgentContext,
+    *,
+    step_id: str,
+    event_sink: EventSink,
+    entry_tokens: dict[tuple[str, str], int],
+) -> tuple[AgentContext, dict[str, Any], dict[str, Any]]:
+    """为并发工具构造隔离可变容器的 `AgentContext` 副本，返回 `(iso_ctx, meta_snap, extras_snap)`。"""
+    iso_meta = {k: _clone_container(v) for k, v in ctx.metadata.items()}
+    iso_extras = {k: _clone_container(v) for k, v in ctx.extras.items()}
+    meta_snap = {k: _clone_container(v) for k, v in iso_meta.items()}
+    extras_snap = {k: _clone_container(v) for k, v in iso_extras.items()}
+    iso_ctx = replace(
+        ctx,
+        current_step_id=step_id,
+        event_sink=event_sink,
+        metadata=iso_meta,
+        extras=iso_extras,
+        active_packs=list(ctx.active_packs) if ctx.active_packs is not None else None,
+        extra_tool_names=list(ctx.extra_tool_names),
+        pack_router_scores=dict(ctx.pack_router_scores),
+        seen_tool_result_hashes=set(ctx.seen_tool_result_hashes),
+        _approved_tool_calls=dict(entry_tokens),
+    )
+    return iso_ctx, meta_snap, extras_snap
 
 
 def normalize_tool_args(raw_args: Any) -> dict[str, Any]:
@@ -92,8 +230,14 @@ def record_observation(tc: ToolCall, tool_msg: LlmMessage, observations_out: lis
     observations_out.append(f"- {tc.name}: {obs_txt.replace(chr(10), ' ')[:200]}")
 
 
-def merge_iso_context(ctx: AgentContext, iso_ctx: AgentContext | None) -> None:
-    """将并发隔离子上下文中的渐进披露与审批消费状态合并回父上下文。"""
+def merge_iso_context(
+    ctx: AgentContext,
+    iso_ctx: AgentContext | None,
+    *,
+    meta_snap: dict[str, Any] | None = None,
+    extras_snap: dict[str, Any] | None = None,
+) -> None:
+    """将并发隔离子上下文中的渐进披露、审批消费与新增/变更的可变容器安全合并回父上下文。"""
     if iso_ctx is None:
         return
     if iso_ctx.active_packs is not ctx.active_packs and iso_ctx.active_packs is not None:
@@ -105,5 +249,13 @@ def merge_iso_context(ctx: AgentContext, iso_ctx: AgentContext | None) -> None:
         ctx.active_packs = merged_packs
     if iso_ctx.extra_tool_names is not ctx.extra_tool_names and iso_ctx.extra_tool_names:
         ctx.extra_tool_names = list(dict.fromkeys([*ctx.extra_tool_names, *iso_ctx.extra_tool_names]))
+    if iso_ctx.seen_tool_result_hashes is not ctx.seen_tool_result_hashes and iso_ctx.seen_tool_result_hashes:
+        ctx.seen_tool_result_hashes.update(iso_ctx.seen_tool_result_hashes)
+    if iso_ctx.pack_router_scores is not ctx.pack_router_scores and iso_ctx.pack_router_scores:
+        ctx.pack_router_scores.update(iso_ctx.pack_router_scores)
     if iso_ctx.hitl_approval_consumed:
         ctx.hitl_approval_consumed = True
+    if iso_ctx.metadata is not ctx.metadata and meta_snap is not None:
+        _merge_dict_three_way(ctx.metadata, iso_ctx.metadata, meta_snap)
+    if iso_ctx.extras is not ctx.extras and extras_snap is not None:
+        _merge_dict_three_way(ctx.extras, iso_ctx.extras, extras_snap)

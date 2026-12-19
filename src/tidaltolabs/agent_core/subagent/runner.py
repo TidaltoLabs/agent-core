@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import inspect
 import logging
@@ -16,6 +17,7 @@ from tidaltolabs.agent_llm import DecisionQuestion
 
 from tidaltolabs.agent_core.compaction import ContextGovernance
 from tidaltolabs.agent_core.context import (
+    RESERVED_METADATA_KEYS,
     AgentContext,
     ToolCallRequest,
     ToolResult,
@@ -80,12 +82,13 @@ def _safe_deepcopy(val: Any, _seen: dict[int, Any] | None = None) -> Any:
 
 
 def clone_isolated_dict(raw: Mapping[str, Any], *, drop_keys: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """递归深拷贝映射（安全跳过不可拷贝句柄），防止子代理反向污染父级嵌套状态。"""
+    """递归深拷贝映射（安全跳过不可拷贝句柄，按 casefold 剥离保留键），防止子代理反向污染父级嵌套状态。"""
     memo: dict[int, Any] = {}
+    folded_drop = frozenset(k.casefold() for k in drop_keys)
     return {
         k: _safe_deepcopy(v, memo)
         for k, v in raw.items()
-        if k not in drop_keys
+        if not (isinstance(k, str) and k.casefold() in folded_drop)
     }
 
 
@@ -172,7 +175,7 @@ class _SubagentArtifactCollectorHook:
         return AfterToolOutcome(observation_text=result.text)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class SubagentSpec:
     """子代理任务定义（system_prompt 默认 None，运行时由 PromptCatalog 填充）。"""
 
@@ -392,7 +395,7 @@ class SubagentRunner:
             run_id=parent_ctx.run_id,
             llm=parent_ctx.llm,
             depth=parent_ctx.depth + 1,
-            metadata=clone_isolated_dict(parent_ctx.metadata),
+            metadata=clone_isolated_dict(parent_ctx.metadata, drop_keys=RESERVED_METADATA_KEYS),
             extras=clone_isolated_dict(parent_ctx.extras),
             turn_id=f"{parent_ctx.turn_id}:{subagent_id}" if parent_ctx.turn_id else subagent_id,
             latest_user_text=parent_ctx.latest_user_text,
@@ -432,12 +435,13 @@ class SubagentRunner:
             if base_sub_prompt.strip():
                 user_suffix_blocks.append(f"{cat.subagent_constraints_header}\n{base_sub_prompt.strip()}")
         elif spec.preserve_tool_prefix:
-            raw_parent_override = parent_ctx.metadata.get("system_prefix_override")
+            # 仅信任父上下文显式受信任字段，严禁信任来自 metadata 的保留键防止系统前缀劫持
+            raw_parent_override = parent_ctx.system_prefix_override
             if isinstance(raw_parent_override, str) and raw_parent_override.strip():
                 effective_system_prompt = raw_parent_override
             else:
                 effective_system_prompt = mode.resolve_system_prompt(parent_ctx)
-            guard_append = parent_ctx.metadata.get("guard_system_prefix_append")
+            guard_append = parent_ctx.guard_system_prefix_append
             if isinstance(guard_append, str) and guard_append.strip():
                 effective_system_prompt = f"{effective_system_prompt}\n\n{guard_append.strip()}"
             if base_sub_prompt.strip():
@@ -511,8 +515,11 @@ class SubagentRunner:
         )
 
         async def _consume_stream() -> None:
-            async for frame in run_kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled):
-                await projector.handle_frame(frame)
+            async with contextlib.aclosing(
+                run_kernel.stream_spec(turn_spec, child_ctx, is_cancelled=is_cancelled)
+            ) as stream:
+                async for frame in stream:
+                    await projector.handle_frame(frame)
 
         async def _safe_close_open_steps(*, summary: str, error_code: str) -> None:
             try:

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from tidaltolabs.agent_core.context import AgentContext, ToolResult
+from tidaltolabs.agent_core.context import AgentContext, ToolResult, freeze_json_value
 from tidaltolabs.agent_core.policy import ToolRiskLevel
 
 ToolHandler = Callable[[dict[str, Any], AgentContext], Awaitable[ToolResult]]
@@ -53,13 +53,13 @@ class ToolDisclosureEffect(Protocol):
     def apply(self, arguments: Mapping[str, Any], ctx: AgentContext) -> DisclosureDelta: ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ToolSpec:
     """工具注册契约（同时服务于模型 Schema 露出、熔断作用域与控制平面调度）。"""
 
     name: str
     description: str
-    parameters_schema: dict[str, Any]
+    parameters_schema: Mapping[str, Any]
     handler: ToolHandler
     modes: frozenset[str] = field(default_factory=frozenset)
     risk_level: ToolRiskLevel = ToolRiskLevel.READ
@@ -81,6 +81,10 @@ class ToolSpec:
     scope_key: str = "default"
     scope_key_resolver: ScopeKeyResolver | None = None
     timeout_sec: float | None = None
+
+    def __post_init__(self) -> None:
+        # 递归冻结 parameters_schema，防止运行时或下游跨租户原地篡改
+        object.__setattr__(self, "parameters_schema", freeze_json_value(self.parameters_schema))
 
     def resolve_scope_key(self, args: dict[str, Any], ctx: AgentContext) -> str:
         """统一解析并归一化该次工具调用的局部熔断作用域键。"""

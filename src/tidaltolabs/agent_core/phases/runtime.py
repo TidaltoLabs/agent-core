@@ -223,6 +223,8 @@ class TurnRunContext:
         ]
         if compacted_layers:
             eff_telemetry.setdefault("compactedLayers", list(compacted_layers))
+        if eff_finish_reason == "circuit_breaker":
+            eff_telemetry.setdefault("status", "error")
 
         done_payload: dict[str, Any] = {
             **extra_done,
@@ -232,6 +234,8 @@ class TurnRunContext:
             "totalMs": int((time.monotonic() - self.turn_started) * 1000),
             "totalSteps": total_steps,
         }
+        if eff_finish_reason == "circuit_breaker":
+            done_payload["status"] = "error"
         if reason_detail:
             done_payload["reasonDetail"] = reason_detail
         yield self.next_frame("done", done_payload)

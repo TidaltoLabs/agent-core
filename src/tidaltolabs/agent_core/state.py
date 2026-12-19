@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from tidaltolabs.agent_llm import ChatOptions, LlmMessage, ToolCall
+from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, ToolCall
 from tidaltolabs.agent_protocol import (
     TERMINAL_TURN_PHASES,
     HitlRequestPayload,
@@ -17,7 +17,7 @@ from tidaltolabs.agent_protocol import (
 )
 
 from tidaltolabs.agent_core.compaction import BudgetTier
-from tidaltolabs.agent_core.context import AgentContext, TurnInput, TurnUsageState
+from tidaltolabs.agent_core.context import AgentContext, TurnInput, TurnUsageState, freeze_json_value
 from tidaltolabs.agent_core.hooks import FailurePolicy, TurnErrorOutcome
 from tidaltolabs.agent_core.output_guard import (
     OutputRetryPolicy,
@@ -35,7 +35,7 @@ BeforeStepCallback = Callable[[int, AgentContext], Awaitable[Sequence[LlmMessage
 OnStepPersistedCallback = Callable[[Sequence[LlmMessage], str], Awaitable[None]]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ExecutionProfile:
     """不可变轮次执行能力档案（取代 TurnSpec 上的 9 个散落布尔开关）。"""
 
@@ -89,6 +89,7 @@ class CompactionState:
     compacted_layers: list[str] = field(default_factory=list)
     budget_nudged_steps: set[int] = field(default_factory=set)
     context_window_override: int | None = None
+    context_overflow_retried: bool = False
 
 
 @dataclass
@@ -190,7 +191,7 @@ RunStartedExtraBuilder = Callable[
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class LoopConfig:
     """主循环执行配置（支持并发分组限流、工具超时、思考降级、输出守卫与提示词目录注入）。"""
 
@@ -216,8 +217,12 @@ class LoopConfig:
     max_reconcile_passes: int = 2
     prompt_catalog: PromptCatalog | None = None
 
+    def __post_init__(self) -> None:
+        # 使用兼容 stdlib/jsonschema 的 FrozenDict 冻结，防止运行期跨租户污染
+        object.__setattr__(self, "concurrency_limits", freeze_json_value(dict(self.concurrency_limits)))
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, kw_only=True)
 class TurnSpec:
     """主代理与子代理共享的不可变轮次规格声明（以 ExecutionProfile 替代散落开关）。"""
 
@@ -258,80 +263,25 @@ class TurnState:
     pending_hitl: HitlRequestPayload | None = None
     draft_text: str = ""
     draft_thinking: str = ""
+    draft_thinking_blocks: tuple[LlmContentBlock, ...] = ()
+    draft_thinking_signature: str | None = None
+    draft_thought_signatures: dict[str, str] = field(default_factory=dict)
+    draft_source_model: str = ""
+    draft_source_api: str = ""
     terminal_reason: str = "stop"
     reason_detail: str | None = None
     error_outcome: TurnErrorOutcome | None = None
     active_llm_slot: str | None = None
     active_provider_id: str | None = None
-    usage: TurnUsageState = field(default_factory=TurnUsageState)
+    # 未显式传入 usage 时在 __post_init__ 中绑定 ctx.usage，确保零镜像同步
+    usage: TurnUsageState = field(default=None)  # type: ignore[assignment]
     compaction: CompactionState = field(default_factory=CompactionState)
     tools: ToolVisibilityState = field(default_factory=ToolVisibilityState)
     retries: RetryState = field(default_factory=RetryState)
 
-    def __init__(
-        self,
-        spec: TurnSpec,
-        mode: ModeSpec,
-        ctx: AgentContext,
-        *,
-        phase: TurnPhase = "ingress",
-        transitions: list[TransitionRecord] | None = None,
-        step: int = 0,
-        messages: list[LlmMessage] | None = None,
-        ephemeral_tail_messages: list[LlmMessage] | None = None,
-        route_hints: dict[str, Any] | None = None,
-        effective_enable_thinking: bool = True,
-        pending_external_messages: list[LlmMessage] | None = None,
-        last_step_observations: list[str] | None = None,
-        pending_tool_calls: tuple[ToolCall, ...] = (),
-        pending_hitl: HitlRequestPayload | None = None,
-        draft_text: str = "",
-        draft_thinking: str = "",
-        terminal_reason: str = "stop",
-        reason_detail: str | None = None,
-        error_outcome: TurnErrorOutcome | None = None,
-        active_llm_slot: str | None = None,
-        active_provider_id: str | None = None,
-        usage: TurnUsageState | None = None,
-        compaction: CompactionState | None = None,
-        tools: ToolVisibilityState | None = None,
-        retries: RetryState | None = None,
-    ) -> None:
-        self.spec = spec
-        self.mode = mode
-        self.ctx = ctx
-        self.phase = phase
-        self.transitions = list(transitions) if transitions is not None else []
-        self.step = step
-        self.messages = list(messages) if messages is not None else []
-        self.ephemeral_tail_messages = (
-            list(ephemeral_tail_messages) if ephemeral_tail_messages is not None else []
-        )
-        self.route_hints = dict(route_hints) if route_hints is not None else {}
-        self.effective_enable_thinking = effective_enable_thinking
-        self.pending_external_messages = (
-            list(pending_external_messages) if pending_external_messages is not None else []
-        )
-        self.last_step_observations = (
-            list(last_step_observations) if last_step_observations is not None else []
-        )
-        self.pending_tool_calls = pending_tool_calls
-        self.pending_hitl = pending_hitl
-        self.draft_text = draft_text
-        self.draft_thinking = draft_thinking
-        self.terminal_reason = terminal_reason
-        self.reason_detail = reason_detail
-        self.error_outcome = error_outcome
-        self.active_llm_slot = active_llm_slot
-        self.active_provider_id = active_provider_id
-        # 未显式传入 usage 时默认与 ctx.usage 共享同一实例引用，确保零镜像同步
-        self.usage = usage if usage is not None else ctx.usage
-        self.compaction = compaction if compaction is not None else CompactionState()
-        self.tools = tools if tools is not None else ToolVisibilityState()
-        self.retries = retries if retries is not None else RetryState()
-        self.__post_init__()
-
     def __post_init__(self) -> None:
+        if self.usage is None:
+            self.usage = self.ctx.usage
         if not self.ctx.latest_user_text and self.spec.turn_input.message:
             self.ctx.latest_user_text = self.spec.turn_input.message
         if self.compaction.context_window_override is None and self.spec.context_window is not None:

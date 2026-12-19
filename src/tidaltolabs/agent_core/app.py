@@ -15,7 +15,7 @@ from typing import Any, Protocol
 from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import CompactionConfig, ContextGovernance
-from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnInput
+from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnInput, strip_reserved_metadata
 from tidaltolabs.agent_core.disclosure import (
     ProgressiveDisclosureHook,
     ToolResultBudgetHook,
@@ -447,7 +447,7 @@ class AgentRuntimeApp:
                 "AgentRuntimeApp has no default llm configured and no per-turn llm was provided.",
                 status_code=500,
             )
-        metadata = dict(turn.metadata) if turn else {}
+        metadata = strip_reserved_metadata(turn.metadata) if turn else {}
         return AgentContext(
             user_id=user_id,
             username=username,

@@ -287,7 +287,9 @@ class DecisionPipeline:
                 ok=cur_result.ok,
                 data=cur_result.data,
                 text=outcome.observation_text,
-                summary=cur_result.summary,
+                summary={**(cur_result.summary or {}), **(outcome.result_summary or {})}
+                if outcome.result_summary is not None
+                else cur_result.summary,
                 error_code=cur_result.error_code,
                 error_message=eff_err_msg,
                 scope_key=cur_result.scope_key,

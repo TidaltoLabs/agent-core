@@ -634,7 +634,10 @@ def test_architecture_gates_pep420_loc_exports_and_english_only_runtime() -> Non
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_nodes:
                 if any("\u4e00" <= ch <= "\u9fff" for ch in node.value):
-                    # 仅放行 compaction.py 与 tool_graph.py 的 CJK 字符区间端点
-                    if py_file.name in ("compaction.py", "tool_graph.py") and node.value in ("\u4e00", "\u9fff"):
+                    # 仅放行 compaction.py、compaction_helpers.py 与 tool_graph.py 的 CJK 字符区间端点
+                    if py_file.name in ("compaction.py", "compaction_helpers.py", "tool_graph.py") and node.value in (
+                        "\u4e00",
+                        "\u9fff",
+                    ):
                         continue
                     pytest.fail(f"Runtime Chinese literal found in {py_file}:{node.lineno}: {node.value!r}")

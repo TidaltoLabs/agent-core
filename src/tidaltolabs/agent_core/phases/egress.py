@@ -334,6 +334,8 @@ class FinalizePhaseHandler:
             terminal_phase: TurnPhase = "cancelled"
         elif finish_reason in {"hitl_paused", "disambiguation_required"}:
             terminal_phase = "parked_hitl"
+        elif finish_reason == "circuit_breaker":
+            terminal_phase = "failed"
         else:
             terminal_phase = "done"
 

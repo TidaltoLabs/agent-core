@@ -17,7 +17,7 @@ from tidaltolabs.agent_llm import (
     run_judgment,
 )
 
-from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest
+from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, thaw_json_value
 from tidaltolabs.agent_core.hooks import (
     BeforeToolVerdict,
     FailurePolicy,
@@ -355,7 +355,8 @@ class SchemaValidateAndRepairHook:
 
         cat = self._catalog
         args = dict(call.arguments or {})
-        schema = self._schema_resolver(spec, ctx) if self._schema_resolver is not None else spec.parameters_schema
+        raw_schema = self._schema_resolver(spec, ctx) if self._schema_resolver is not None else spec.parameters_schema
+        schema = thaw_json_value(raw_schema)
 
         if is_malformed_tool_args(args):
             errs = validate_tool_arguments(

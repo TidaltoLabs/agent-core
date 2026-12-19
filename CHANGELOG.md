@@ -2,6 +2,29 @@
 
 ## [1.1.0-rc.1] - 2026-12-19
 
+### M35a 增量重构与加固
+- **Thinking 签名与 `reasoningTokens` 全链路保真（`P0-D`）**：
+  - `TurnUsageState` 新增非负 `reasoning_tokens` 并在 `add_usage`、`merge_child_usage`、`to_dict()` 中累加/输出 `reasoningTokens`（严格 camelCase）；
+  - `CallLlmPhaseHandler`（流式与非流式）完整捕获并透传 `thinking_signature`、`thinking_blocks`、`thought_signatures`、`source_model`、`source_api`；`thinking_delta` 帧支持透传 `signature`；
+  - `ActToolsPhaseHandler` 完整保留多段 `thinking_blocks`（含各自 `signature` 与 `redacted_thinking`）、`LlmContentBlock(type="tool_call", ..., signature=...)` 及 `LlmMessage.metadata`（`thought_signatures`、`source_model`、`source_api`）。
+- **`circuit_breaker` 终态与保留键防劫持（`P0-E` & `P0-A`）**：
+  - `FinalizePhaseHandler` 与 `TurnRunContext.emit_finalizers_and_done` 将 `circuit_breaker` 终态统一对齐为 `phase="failed"`、`telemetry.status="error"`、`done.status="error"`；
+  - `AgentContext` 新增受信任显式字段 `system_prefix_override` 与 `guard_system_prefix_append`，新增 `RESERVED_METADATA_KEYS` 与 `strip_reserved_metadata`；`app.create_context`、`IngressPhaseHandler`、`RoutePhaseHandler` 与 `SubagentRunner` 全面剥离/拒绝从 `metadata` 透传的保留键；
+  - `SubagentRunner._run_inner` 流迭代补齐 `contextlib.aclosing(...)`，`ReconcileLoopKernel.stream_spec`/`stream_turn` 返回类型精确为 `AsyncGenerator[SseEventFrame, None]`。
+- **低价值代码清理与超长文件瘦身**：
+  - `prompts.py` 删除 307 行 `PromptCatalog(Protocol)` 镜像空壳，收敛为单一 `frozen=True` dataclass（`PromptCatalog = DefaultEnPromptCatalog`，723 → 413 LOC）；
+  - 拆分 `compaction_helpers.py`（`compaction.py` 744 → 477 LOC，并移除死常量 `DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER`）、`hooks/routing.py`（`hooks/builtins.py` 663 → 511 LOC）、抽离 `format_step_start_payload` 至 `tool_batch_helpers.py`（`tool_batch.py` 659 → 635 LOC，清理 `_ = (...)` 为 `__all__`）；
+  - `TurnState` 删除手写 25 参 `__init__`，改为标准 `@dataclass` 默认值 + `__post_init__` 共享绑定 `ctx.usage`（`state.py` 389 → 340 LOC）。
+- **不可变契约与核心正确性加固**：
+  - `ModeSpec`、`ToolSpec`、`ExecutionProfile`、`LoopConfig`、`TurnSpec`、`SubagentSpec`、`CompactionConfig` 全部启用 `kw_only=True`；新增 `freeze_json_value`/`thaw_json_value`，深冻结 `ModeSpec.model_slots`、`ToolSpec.parameters_schema` 与 `LoopConfig.concurrency_limits`，并在 `to_openai_tools`、`validation.py`、`reconcilers.py`、`tool_graph.py` 自动解冻保障 JSON/jsonschema 兼容；
+  - `tool_batch_types.py` 新增 `build_iso_context` 与增强版 `merge_iso_context`，为并发工具隔离 `metadata`/`extras`/`active_packs`/`extra_tool_names`/`pack_router_scores`/`seen_tool_result_hashes` 副本；
+  - `RECONCILER_ORDER_CUSTOM_DEFAULT` 由 `60` 调整为 `25`，确保预算（30）、思考（40）、配对（50）守卫始终拥有最终把关权；
+  - `WorkingMemoryToolHook` 与 `ToolBatchExecutor.finalize_after_outcome` 改为先裁剪正文再拼接 `guidance_note`，杜绝尾注被 `ToolResultBudgetHook` / `compact_tool_output` 截掉；
+  - `hooks/pipeline.py` `run_after_tool` 修复漏合并 `result_summary`；
+  - 新增 `deduplicate_tool_calls` 并将 `ensure_tool_call_pairing` 升级为 FIFO `deque` 消费 + 重复 `call_id` 重映射，杜绝重复/空 ID 吃掉真实结果；
+  - `CallLlmPhaseHandler` 补齐 `CONTEXT_LENGTH_EXCEEDED` 单次强压缩自愈路径（严防死循环）。
+- **测试**：新增 `tests/test_m35a_hardening.py`；全仓 `ruff`/`mypy`/`pytest` 全绿（113 passed，覆盖率 91.62%）。
+
 ### 破坏性变更
 - **状态模型与所有权收敛（`C69`）**：
   - `AgentContext` 用 `emitted_resources: EmittedResourceTracker` 替换 `emitted_chart_ids`/`emitted_artifact_ids`/`emitted_task_uids`，用 `usage: TurnUsageState` 替换 `executed_tool_steps: int`；

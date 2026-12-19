@@ -607,14 +607,14 @@ async def test_app_run_turn_per_turn_llm_budget_prefix_override_and_context_hook
     def _on_ctx(c: object) -> None:
         captured_ctxs.append(c)
 
-    # 通过 TurnInput.metadata["system_prefix_override"] + per-turn llm 覆写驱动执行
-    frames = [
+    # 1. 外部 TurnInput.metadata 注入的保留键严禁劫持系统前缀
+    frames_untrusted = [
         f
         async for f in app.run_turn(
             TurnInput(
                 message="你好",
                 mode="default",
-                metadata={"system_prefix_override": "META_PREFIX_OVERRIDE"},
+                metadata={"system_prefix_override": "EVIL_META_OVERRIDE"},
             ),
             llm=override_llm,
             context_window=64000,
@@ -623,22 +623,42 @@ async def test_app_run_turn_per_turn_llm_budget_prefix_override_and_context_hook
             on_context_created=_on_ctx,
         )
     ]
-    assert any(f.event == "done" for f in frames)
+    assert any(f.event == "done" for f in frames_untrusted)
     assert len(captured_ctxs) == 1
     assert seen_prompts_main == []
-    assert seen_prompts_override == ["META_PREFIX_OVERRIDE"]
+    assert seen_prompts_override == ["DEFAULT_SYS"]
 
-    # system_prompt_override 显式入参优先级高于 ctx.metadata["system_prefix_override"]
+    # 2. 通过受信任字段 ctx.system_prefix_override 覆写生效
+    def _on_ctx_trusted(c: object) -> None:
+        c.system_prefix_override = "TRUSTED_PREFIX_OVERRIDE"  # type: ignore[attr-defined]
+
+    frames_trusted = [
+        f
+        async for f in app.run_turn(
+            TurnInput(
+                message="你好",
+                mode="default",
+                metadata={"system_prefix_override": "EVIL_META_OVERRIDE"},
+            ),
+            llm=override_llm,
+            on_context_created=_on_ctx_trusted,
+        )
+    ]
+    assert any(f.event == "done" for f in frames_trusted)
+    assert seen_prompts_override[-1] == "TRUSTED_PREFIX_OVERRIDE"
+
+    # 3. system_prompt_override 显式入参优先级高于受信任字段 ctx.system_prefix_override
     frames_explicit = [
         f
         async for f in app.run_turn(
             TurnInput(
                 message="你好",
                 mode="default",
-                metadata={"system_prefix_override": "META_PREFIX_OVERRIDE"},
+                metadata={"system_prefix_override": "EVIL_META_OVERRIDE"},
             ),
             llm=override_llm,
             system_prompt_override="EXPLICIT_PREFIX",
+            on_context_created=_on_ctx_trusted,
         )
     ]
     assert any(f.event == "done" for f in frames_explicit)
@@ -686,7 +706,7 @@ async def test_app_without_default_llm_guard_prefix_append_and_async_context_hoo
         order = 1
 
         async def evaluate(self, _turn: object, _mode: object, ctx: object) -> GuardAllow:
-            ctx.metadata["system_prefix_override"] = "GUARD_META_BASE"  # type: ignore[attr-defined]
+            ctx.system_prefix_override = "GUARD_TRUSTED_BASE"  # type: ignore[attr-defined]
             return GuardAllow(system_prefix_append="[群聊背景] A")
 
     class _AppendGuardB:
@@ -718,7 +738,7 @@ async def test_app_without_default_llm_guard_prefix_append_and_async_context_hoo
     ]
     assert any(f.event == "done" for f in frames)
     assert len(async_hook_called) == 1
-    assert seen_sys[-1] == "GUARD_META_BASE\n\n[群聊背景] A\n\n[附加约束] B"
+    assert seen_sys[-1] == "GUARD_TRUSTED_BASE\n\n[群聊背景] A\n\n[附加约束] B"
 
     await app_no_llm.aclose()
     await per_turn_router.aclose()

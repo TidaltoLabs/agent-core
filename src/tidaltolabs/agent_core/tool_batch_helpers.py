@@ -17,6 +17,7 @@ from tidaltolabs.agent_core.event_stream import iter_coro_with_event_sink
 from tidaltolabs.agent_core.hooks import AfterToolOutcome, DecisionPipeline
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.tool_batch_types import (
+    StepPresentationResolver,
     make_tool_msg,
     merge_iso_context,
     record_observation,
@@ -25,6 +26,67 @@ from tidaltolabs.agent_core.tools import ToolAuditEvent, ToolRegistry, ToolSpec
 
 EmitAuditFn = Callable[..., Any]
 FinalizeAfterFn = Callable[..., tuple[list[tuple[str, dict[str, Any]]], LlmMessage, AfterToolOutcome]]
+
+
+def format_step_start_payload(
+    *,
+    resolver: StepPresentationResolver | None,
+    step_idx: int,
+    step_id: str,
+    tc_obj: ToolCall,
+    spec_obj: ToolSpec | None,
+    norm_args_obj: dict[str, Any],
+    mode: ModeSpec,
+    ctx: AgentContext,
+) -> dict[str, Any]:
+    """生成标准化 `step_start` 事件负载。"""
+    scope = spec_obj.resolve_scope_key(norm_args_obj, ctx) if spec_obj is not None else "default"
+    pres = (
+        resolver(
+            ToolCallRequest(call_id=tc_obj.id, name=tc_obj.name, arguments=norm_args_obj, scope_key=scope),
+            spec_obj,
+            mode,
+            ctx,
+        )
+        if resolver is not None
+        else None
+    )
+    if pres is not None:
+        title = pres.title or (spec_obj.effective_display_title if spec_obj else tc_obj.name)
+        stage = pres.stage or (spec_obj.stage if spec_obj else "")
+        phase_lbl = pres.phase
+        category = pres.category or (spec_obj.pack if spec_obj else "")
+        hidden = bool(pres.hidden or (spec_obj.is_hidden_in_ui if spec_obj else False))
+        is_meta = bool(pres.is_meta or (spec_obj.is_meta if spec_obj else False))
+        args_summary = pres.args_summary
+    else:
+        title = spec_obj.effective_display_title if spec_obj else tc_obj.name
+        stage = spec_obj.stage if spec_obj else ""
+        phase_lbl = ""
+        category = spec_obj.pack if spec_obj else ""
+        hidden = bool(spec_obj.is_hidden_in_ui) if spec_obj else False
+        is_meta = bool(spec_obj.is_meta) if spec_obj else False
+        args_summary = None
+
+    payload: dict[str, Any] = {
+        "stepId": step_id,
+        "toolName": tc_obj.name,
+        "title": title,
+        "stage": stage,
+        "stepIndex": step_idx,
+        "toolCallId": tc_obj.id,
+    }
+    if phase_lbl:
+        payload["phase"] = phase_lbl
+    if category:
+        payload["category"] = category
+    if args_summary is not None:
+        payload["argsSummary"] = args_summary
+    if hidden:
+        payload["hidden"] = True
+    if is_meta:
+        payload["isMeta"] = True
+    return payload
 
 
 def group_batches(
@@ -161,7 +223,12 @@ async def commit_executed_siblings(
         step_id: str = ent["step_id"]
         t0: float = ent["t0"]
         eff_args = bv.override_args if getattr(bv, "override_args", None) is not None else ent["norm_args"]
-        merge_iso_context(ctx, ent.get("iso_ctx"))
+        merge_iso_context(
+            ctx,
+            ent.get("iso_ctx"),
+            meta_snap=ent.get("iso_meta_snap"),
+            extras_snap=ent.get("iso_extras_snap"),
+        )
         eff_scope = resolve_effective_scope(t_spec, eff_args, exec_res, bv, ent["scope_key"], ctx)
         call_req = ToolCallRequest(call_id=tc.id, name=tc.name, arguments=eff_args, scope_key=eff_scope)
         after_box: list[Any] = []

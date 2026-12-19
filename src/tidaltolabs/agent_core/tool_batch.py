@@ -29,6 +29,7 @@ from tidaltolabs.agent_core.tool_batch_helpers import (
     close_unrun_entries,
     commit_executed_siblings,
     drain_new_approvals,
+    format_step_start_payload,
     group_batches,
     resolve_effective_scope,
 )
@@ -36,6 +37,7 @@ from tidaltolabs.agent_core.tool_batch_types import (
     StepPresentation,
     StepPresentationResolver,
     ToolBatchOutcome,
+    build_iso_context,
     compose_tool_observation,
     normalize_tool_args,
 )
@@ -50,14 +52,14 @@ from tidaltolabs.agent_core.tool_batch_types import (
 )
 from tidaltolabs.agent_core.tools import ToolAuditEvent, ToolPolicyError, ToolRegistry, ToolSpec
 
-_ = (
-    make_queue_sink,
-    normalize_tool_args,
-    compose_tool_observation,
-    StepPresentation,
-    StepPresentationResolver,
-    ToolBatchOutcome,
-)  # 保留历史导出兼容性
+__all__ = [
+    "StepPresentation",
+    "StepPresentationResolver",
+    "ToolBatchExecutor",
+    "ToolBatchOutcome",
+    "compose_tool_observation",
+    "normalize_tool_args",
+]
 
 
 class ToolBatchExecutor:
@@ -114,53 +116,16 @@ class ToolBatchExecutor:
         ctx: AgentContext,
     ) -> dict[str, Any]:
         """生成标准化 `step_start` 事件负载。"""
-        scope = spec_obj.resolve_scope_key(norm_args_obj, ctx) if spec_obj is not None else "default"
-        pres = (
-            self._step_presentation_resolver(
-                ToolCallRequest(call_id=tc_obj.id, name=tc_obj.name, arguments=norm_args_obj, scope_key=scope),
-                spec_obj,
-                mode,
-                ctx,
-            )
-            if self._step_presentation_resolver is not None
-            else None
+        return format_step_start_payload(
+            resolver=self._step_presentation_resolver,
+            step_idx=step_idx,
+            step_id=step_id,
+            tc_obj=tc_obj,
+            spec_obj=spec_obj,
+            norm_args_obj=norm_args_obj,
+            mode=mode,
+            ctx=ctx,
         )
-        if pres is not None:
-            title = pres.title or (spec_obj.effective_display_title if spec_obj else tc_obj.name)
-            stage = pres.stage or (spec_obj.stage if spec_obj else "")
-            phase_lbl = pres.phase
-            category = pres.category or (spec_obj.pack if spec_obj else "")
-            hidden = bool(pres.hidden or (spec_obj.is_hidden_in_ui if spec_obj else False))
-            is_meta = bool(pres.is_meta or (spec_obj.is_meta if spec_obj else False))
-            args_summary = pres.args_summary
-        else:
-            title = spec_obj.effective_display_title if spec_obj else tc_obj.name
-            stage = spec_obj.stage if spec_obj else ""
-            phase_lbl = ""
-            category = spec_obj.pack if spec_obj else ""
-            hidden = bool(spec_obj.is_hidden_in_ui) if spec_obj else False
-            is_meta = bool(spec_obj.is_meta) if spec_obj else False
-            args_summary = None
-
-        payload: dict[str, Any] = {
-            "stepId": step_id,
-            "toolName": tc_obj.name,
-            "title": title,
-            "stage": stage,
-            "stepIndex": step_idx,
-            "toolCallId": tc_obj.id,
-        }
-        if phase_lbl:
-            payload["phase"] = phase_lbl
-        if category:
-            payload["category"] = category
-        if args_summary is not None:
-            payload["argsSummary"] = args_summary
-        if hidden:
-            payload["hidden"] = True
-        if is_meta:
-            payload["isMeta"] = True
-        return payload
 
     async def _emit_short_circuit_audit(
         self,
@@ -278,9 +243,13 @@ class ToolBatchExecutor:
             step_end_payload["summary"] = str(exec_res.summary["brief"])
         emitted.append(("step_end", step_end_payload))
 
-        raw_obs = compose_tool_observation(after_outcome.observation_text, after_outcome.guidance_note)
-        compact_obs = self._compaction.compact_tool_output(raw_obs, max_chars=after_outcome.max_observation_chars)
-        return emitted, _make_tool_msg(tc, compact_obs, is_error=not exec_res.ok), after_outcome
+        # 先对正文按预算裁剪，再在末尾追加 guidance_note，严防熔断引导备注被截断
+        compact_body = self._compaction.compact_tool_output(
+            after_outcome.observation_text,
+            max_chars=after_outcome.max_observation_chars,
+        )
+        final_obs = compose_tool_observation(compact_body, after_outcome.guidance_note)
+        return emitted, _make_tool_msg(tc, final_obs, is_error=not exec_res.ok), after_outcome
 
     async def execute_step(
         self,
@@ -468,14 +437,16 @@ class ToolBatchExecutor:
                         eff = bv.override_args if bv.override_args is not None else ent["norm_args"]
                         grp_name = spec_obj.concurrency_group if spec_obj else None
                         grp_sem = self._group_sems.get(grp_name) if grp_name else None
-                        # 独立 _approved_tool_calls 字典：严格物理隔离，兄弟与外层预存令牌零共享
-                        iso_ctx = replace(
+                        # 物理隔离：克隆可变容器并独立 _approved_tool_calls，杜绝并发工具相互踩踏与令牌共享
+                        iso_ctx, meta_snap, extras_snap = build_iso_context(
                             ctx,
-                            current_step_id=ent["step_id"],
+                            step_id=ent["step_id"],
                             event_sink=make_queue_sink(_q),
-                            _approved_tool_calls=dict(ent["entry_tokens"]),
+                            entry_tokens=ent["entry_tokens"],
                         )
                         ent["iso_ctx"] = iso_ctx
+                        ent["iso_meta_snap"] = meta_snap
+                        ent["iso_extras_snap"] = extras_snap
                         try:
                             grp_ctx = grp_sem if grp_sem is not None else contextlib.nullcontext()
                             async with self._parallel_sem, grp_ctx:
@@ -569,7 +540,12 @@ class ToolBatchExecutor:
                             continue
 
                         eff_args = bv.override_args if bv.override_args is not None else norm_args
-                        _merge_iso_context(ctx, ent.get("iso_ctx"))
+                        _merge_iso_context(
+                            ctx,
+                            ent.get("iso_ctx"),
+                            meta_snap=ent.get("iso_meta_snap"),
+                            extras_snap=ent.get("iso_extras_snap"),
+                        )
                         exec_res = dispatched_results[idx]
                         eff_scope = resolve_effective_scope(
                             t_spec, eff_args, exec_res, bv, ent["scope_key"], ctx,

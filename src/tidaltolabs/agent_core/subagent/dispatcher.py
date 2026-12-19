@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from tidaltolabs.agent_core.context import AgentContext, ToolResult, TurnUsageState
+from tidaltolabs.agent_core.context import RESERVED_METADATA_KEYS, AgentContext, ToolResult, TurnUsageState
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.prompts import PromptCatalog
 from tidaltolabs.agent_core.subagent.projector import SubagentEventCallback
@@ -159,7 +159,7 @@ class PolymorphicSubtaskDispatcher:
             run_id=ctx.run_id,
             llm=ctx.llm,
             depth=ctx.depth + 1,
-            metadata=clone_isolated_dict(ctx.metadata),
+            metadata=clone_isolated_dict(ctx.metadata, drop_keys=RESERVED_METADATA_KEYS),
             extras=clone_isolated_dict(ctx.extras),
             turn_id=f"{ctx.turn_id}:{subagent_id}" if ctx.turn_id else subagent_id,
             latest_user_text=ctx.latest_user_text,

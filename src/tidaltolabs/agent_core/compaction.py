@@ -18,37 +18,28 @@ from tidaltolabs.agent_llm import (
     run_judgment,
 )
 
+from tidaltolabs.agent_core.compaction_helpers import (
+    TIGHTENED_KEEP_TOOL_ROUNDS,
+    apply_active_window_pruning,
+    ensure_tool_call_pairing,
+    estimate_messages_tokens,
+    estimate_text_tokens,
+    extract_message_text,
+    find_safe_split_index,
+    group_atomic_units,
+    micro_compact_messages,
+    truncate_message_to_budget,
+)
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
-from tidaltolabs.agent_core.prompts_zh import LEGACY_MICRO_COMPACT_MARKERS
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 
 #: 4 档位上下文预算策略（0=直通 / 1=收紧近期工具保留数 / 2=触发滚动摘要 / 3=诚实无工具降级）
 BudgetTier = Literal[0, 1, 2, 3]
 #: 压缩至少需省下 5% Token 才判定为有效收益，防止压不动的大消息引发每轮空转
 MIN_COMPACT_GAIN_RATIO = 0.05
-#: 进入档位 1 时收紧保留的近期工具调用轮数
-TIGHTENED_KEEP_TOOL_ROUNDS = 2
-DEFAULT_MISSING_TOOL_RESULT_PLACEHOLDER = DEFAULT_PROMPT_CATALOG.missing_tool_result_placeholder
 
 
-def extract_message_text(msg: LlmMessage) -> str:
-    """统一提取 LlmMessage 的可读内容（覆盖 text/tool_call/tool_result/artifact_ref，跳过 thinking）。"""
-    parts: list[str] = []
-    for blk in msg.blocks:
-        if blk.type == "text" and blk.text:
-            parts.append(blk.text)
-        elif blk.type == "tool_call":
-            args_str = json.dumps(blk.arguments, ensure_ascii=False, sort_keys=True, default=str)
-            parts.append(f"[tool_call:{blk.name}({args_str})]")
-        elif blk.type == "tool_result" and blk.content:
-            parts.append(blk.content)
-        elif blk.type == "artifact_ref":
-            label = blk.title or blk.task_uid
-            parts.append(f"[artifact:{blk.task_type}:{label}]")
-    return "\n".join(p for p in parts if p)
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class CompactionConfig:
     """三层压缩阈值与四档位上下文预算比例配置。"""
 
@@ -133,284 +124,6 @@ class CompactionOutcome:
     before_tokens: int
     after_tokens: int
     llm_failed: bool = False
-
-
-def estimate_text_tokens(text: str | None) -> int:
-    """保守估算文本 Token 数（中文约 1.5 tokens，其他字符约 0.35 tokens）。"""
-    if not text:
-        return 0
-    zh_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    other_count = len(text) - zh_count
-    return int(zh_count * 1.5 + other_count * 0.35) + 4
-
-
-def _estimate_single_message_tokens(msg: LlmMessage) -> int:
-    total = 12
-    for b in msg.blocks:
-        if b.type == "text":
-            total += estimate_text_tokens(b.text)
-        elif b.type == "thinking":
-            total += estimate_text_tokens(b.thinking)
-        elif b.type == "tool_call":
-            total += estimate_text_tokens(f"{b.name}:{b.arguments}")
-        elif b.type == "tool_result":
-            total += estimate_text_tokens(b.content)
-        elif b.type == "artifact_ref":
-            total += estimate_text_tokens(f"{b.task_type}:{b.title or b.task_uid}")
-    return total
-
-
-def estimate_messages_tokens(messages: Sequence[LlmMessage]) -> int:
-    """估算强类型 `LlmMessage` 消息序列的总 Token 占用。"""
-    return sum(_estimate_single_message_tokens(msg) for msg in messages)
-
-
-def _has_tool_calls(msg: LlmMessage) -> bool:
-    return msg.role == "assistant" and any(b.type == "tool_call" for b in msg.blocks)
-
-
-def _is_tool_role(msg: LlmMessage) -> bool:
-    return msg.role == "tool"
-
-
-def micro_compact_messages(
-    messages: Sequence[LlmMessage],
-    *,
-    keep_recent_tool_rounds: int = 3,
-    stub_threshold_chars: int = 400,
-    prompt_catalog: PromptCatalog | None = None,
-) -> tuple[list[LlmMessage], int]:
-    """Layer 1b：将较早轮次的大体积 `tool` 输出折叠为结构化短存根（修复 keep=0 时 -0 切片失效）。"""
-    cat = prompt_catalog or DEFAULT_PROMPT_CATALOG
-    msg_list = list(messages)
-    keep = max(0, int(keep_recent_tool_rounds))
-    assistant_tool_indices = [idx for idx, m in enumerate(msg_list) if _has_tool_calls(m)]
-    if not assistant_tool_indices:
-        return msg_list, 0
-    if keep == 0:
-        cutoff = len(msg_list)
-    elif len(assistant_tool_indices) <= keep:
-        return msg_list, 0
-    else:
-        cutoff = assistant_tool_indices[-keep]
-
-    dedup_markers = (cat.micro_compact_marker, *LEGACY_MICRO_COMPACT_MARKERS)
-    compacted_cnt = 0
-    out: list[LlmMessage] = []
-    for idx, msg in enumerate(msg_list):
-        if idx < cutoff and _is_tool_role(msg):
-            new_blocks = []
-            changed = False
-            for b in msg.blocks:
-                if (
-                    b.type == "tool_result"
-                    and len(b.content) > stub_threshold_chars
-                    and not any(b.content.startswith(m) for m in dedup_markers)
-                ):
-                    first_line = next((ln.strip() for ln in b.content.splitlines() if ln.strip()), "")[:120]
-                    stub = cat.micro_compact_stub(len(b.content), first_line)
-                    new_blocks.append(
-                        type(b)(
-                            type="tool_result",
-                            call_id=b.call_id,
-                            name=b.name,
-                            content=stub,
-                            is_error=b.is_error,
-                        )
-                    )
-                    changed = True
-                    compacted_cnt += 1
-                else:
-                    new_blocks.append(b)
-            if changed:
-                out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=msg.metadata))
-            else:
-                out.append(msg)
-        else:
-            out.append(msg)
-    return out, compacted_cnt
-
-
-def apply_active_window_pruning(
-    messages: list[LlmMessage],
-    *,
-    keep_recent_tool_rounds: int = TIGHTENED_KEEP_TOOL_ROUNDS,
-    stub_threshold_chars: int = 400,
-    prompt_catalog: PromptCatalog | None = None,
-) -> tuple[list[LlmMessage], int]:
-    """按预算档位收紧活跃工具窗口，将超出最近保留轮次的较大工具结果替换为紧凑存根。"""
-    return micro_compact_messages(
-        messages,
-        keep_recent_tool_rounds=max(0, int(keep_recent_tool_rounds)),
-        stub_threshold_chars=stub_threshold_chars,
-        prompt_catalog=prompt_catalog,
-    )
-
-
-def ensure_tool_call_pairing(
-    messages: Sequence[LlmMessage],
-    *,
-    missing_placeholder: str | None = None,
-    merge_system_messages: bool = True,
-) -> list[LlmMessage]:
-    """协议配对守卫：保证唯一头部 system、tool_call ↔ tool 严格配对、原地复用保幂等与 metadata。"""
-    placeholder = (
-        missing_placeholder
-        if missing_placeholder is not None
-        else DEFAULT_PROMPT_CATALOG.missing_tool_result_placeholder
-    )
-    system_msgs = [m for m in messages if m.role == "system"]
-    body_msgs = [m for m in messages if m.role != "system"]
-
-    # 为每个 call_id 索引首次出现的 (源消息, tool_result block)，单块时直接复用原对象以维持对象幂等与 metadata
-    indexed_results: dict[str, tuple[LlmMessage, LlmContentBlock]] = {}
-    for msg in body_msgs:
-        if msg.role != "tool":
-            continue
-        for blk in msg.blocks:
-            if blk.type == "tool_result" and blk.call_id and blk.call_id not in indexed_results:
-                indexed_results[blk.call_id] = (msg, blk)
-
-    consumed_call_ids: set[str] = set()
-    repaired_body: list[LlmMessage] = []
-
-    for msg_idx, msg in enumerate(body_msgs):
-        if msg.role == "tool":
-            continue
-        if msg.role != "assistant":
-            repaired_body.append(msg)
-            continue
-
-        has_empty_call_id = any(b.type == "tool_call" and not b.call_id for b in msg.blocks)
-        if has_empty_call_id:
-            new_blocks: list[LlmContentBlock] = []
-            for blk_idx, b in enumerate(msg.blocks):
-                if b.type == "tool_call" and not b.call_id:
-                    syn_id = f"synthetic_call_{msg_idx}_{blk_idx}"
-                    new_blocks.append(
-                        LlmContentBlock(
-                            type="tool_call",
-                            call_id=syn_id,
-                            name=b.name,
-                            arguments=b.arguments,
-                        )
-                    )
-                else:
-                    new_blocks.append(b)
-            eff_msg = LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=dict(msg.metadata))
-        else:
-            eff_msg = msg
-
-        repaired_body.append(eff_msg)
-        tc_blocks = [b for b in eff_msg.blocks if b.type == "tool_call" and b.call_id]
-        if not tc_blocks:
-            continue
-        for tc in tc_blocks:
-            hit = indexed_results.get(tc.call_id)
-            if hit is not None and tc.call_id not in consumed_call_ids:
-                consumed_call_ids.add(tc.call_id)
-                src_msg, res_blk = hit
-                if len(src_msg.blocks) == 1:
-                    repaired_body.append(src_msg)
-                else:
-                    repaired_body.append(
-                        LlmMessage(role="tool", blocks=(res_blk,), metadata=dict(src_msg.metadata))
-                    )
-            else:
-                repaired_body.append(
-                    LlmMessage(
-                        role="tool",
-                        blocks=(
-                            LlmContentBlock(
-                                type="tool_result",
-                                call_id=tc.call_id,
-                                name=tc.name,
-                                content=placeholder,
-                                is_error=True,
-                            ),
-                        ),
-                    )
-                )
-
-    if not system_msgs:
-        return repaired_body
-    if merge_system_messages and len(system_msgs) > 1:
-        merged_sys_text = "\n\n".join(extract_message_text(m) for m in system_msgs if extract_message_text(m))
-        return [LlmMessage.text("system", merged_sys_text), *repaired_body]
-    return [*system_msgs, *repaired_body]
-
-
-def _find_safe_split_index(msgs: Sequence[LlmMessage], raw_split: int) -> int:
-    """调整 Tier 2 摘要切片边界，避免劈开 assistant(tool_call) 与后续 tool(tool_result) 配对。"""
-    n = len(msgs)
-    idx = max(0, min(raw_split, n))
-    if idx == 0 or idx >= n:
-        return idx
-    if msgs[idx].role != "tool":
-        return idx
-    # 优先向前退回至对应 assistant(tool_call) 之前
-    back = idx
-    while back > 0 and msgs[back].role == "tool":
-        back -= 1
-    if back > 0 and _has_tool_calls(msgs[back]):
-        return back
-    if back > 0:
-        return back
-    # 退至头部仍无合法切点时，向后跨过连续 tool 块
-    fwd = idx
-    while fwd < n and msgs[fwd].role == "tool":
-        fwd += 1
-    return fwd
-
-
-def _group_atomic_units(msgs: Sequence[LlmMessage]) -> list[list[LlmMessage]]:
-    """将非系统消息划分为原子交互组（assistant(tool_call)+紧随 tool 归为同组，防止丢弃半对）。"""
-    units: list[list[LlmMessage]] = []
-    i = 0
-    n = len(msgs)
-    while i < n:
-        m = msgs[i]
-        if _has_tool_calls(m):
-            group = [m]
-            i += 1
-            while i < n and msgs[i].role == "tool":
-                group.append(msgs[i])
-                i += 1
-            units.append(group)
-        else:
-            units.append([m])
-            i += 1
-    return units
-
-
-def _truncate_message_to_budget(msg: LlmMessage, max_chars: int, suffix: str) -> LlmMessage:
-    """按字符上限等比裁剪单条消息中的 text/tool_result 内容并剔除 thinking 块。"""
-    per_block = max(16, max_chars)
-    new_blocks: list[LlmContentBlock] = []
-    for b in msg.blocks:
-        if b.type in ("thinking", "redacted_thinking"):
-            continue
-        if b.type == "tool_result":
-            keep_len = max(0, per_block - len(suffix))
-            trimmed = b.content[:keep_len] + suffix if len(b.content) > per_block else b.content
-            new_blocks.append(
-                LlmContentBlock(
-                    type="tool_result",
-                    call_id=b.call_id,
-                    name=b.name,
-                    content=trimmed,
-                    is_error=b.is_error,
-                )
-            )
-        elif b.type == "text":
-            keep_len = max(0, per_block - len(suffix))
-            trimmed = b.text[:keep_len] + suffix if len(b.text) > per_block else b.text
-            new_blocks.append(LlmContentBlock(type="text", text=trimmed))
-        else:
-            new_blocks.append(b)
-    if not new_blocks:
-        new_blocks.append(LlmContentBlock(type="text", text=suffix.strip()))
-    return LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=dict(msg.metadata))
 
 
 class ContextGovernance:
@@ -537,7 +250,7 @@ class ContextGovernance:
                 after_tokens=before_tokens,
             )
 
-        split_idx = _find_safe_split_index(msgs, len(msgs) - keep_cnt)
+        split_idx = find_safe_split_index(msgs, len(msgs) - keep_cnt)
         if split_idx <= 0 or split_idx >= len(msgs):
             return CompactionOutcome(
                 compacted=False,
@@ -699,11 +412,16 @@ class ContextGovernance:
                         )
                         trimmed = True
 
-        # 第 4 级：按原子交互组丢弃最老非系统历史，直至严格 <= limit（极端单尾消息仍超则按比例截断）
+        # 第 4 级：按原子交互组丢弃最老非系统历史（保留全部前导 system 消息），直至严格 <= limit
         if estimate_messages_tokens(out) > limit:
-            sys_head = [m for m in out[:1] if m.role == "system"]
+            sys_head: list[LlmMessage] = []
+            for m in out:
+                if m.role == "system":
+                    sys_head.append(m)
+                else:
+                    break
             body = out[len(sys_head) :]
-            units = _group_atomic_units(body)
+            units = group_atomic_units(body)
             while len(units) > 1 and estimate_messages_tokens([*sys_head, *(m for u in units for m in u)]) > limit:
                 units.pop(0)
                 trimmed = True
@@ -721,7 +439,7 @@ class ContextGovernance:
                         break
                     m = out[idx]
                     est_chars = max(32, int(len(extract_message_text(m)) * ratio * 0.8))
-                    out[idx] = _truncate_message_to_budget(m, est_chars, cat.overflow_text_truncated_suffix)
+                    out[idx] = truncate_message_to_budget(m, est_chars, cat.overflow_text_truncated_suffix)
                     trimmed = True
                 # 若仍略超（例如中文 1.5 tokens/char），继续二分收缩
                 shrink_cap = 200
@@ -729,7 +447,7 @@ class ContextGovernance:
                     for idx in range(len(sys_head), len(out)):
                         if estimate_messages_tokens(out) <= limit:
                             break
-                        out[idx] = _truncate_message_to_budget(
+                        out[idx] = truncate_message_to_budget(
                             out[idx],
                             shrink_cap,
                             cat.overflow_text_truncated_suffix,
@@ -742,3 +460,23 @@ class ContextGovernance:
                 missing_placeholder=self._catalog.missing_tool_result_placeholder,
             )
         return out, trimmed
+
+
+__all__ = [
+    "MIN_COMPACT_GAIN_RATIO",
+    "TIGHTENED_KEEP_TOOL_ROUNDS",
+    "BudgetAccount",
+    "BudgetTier",
+    "CompactionConfig",
+    "CompactionOutcome",
+    "ContextGovernance",
+    "apply_active_window_pruning",
+    "compaction_helped",
+    "decide_budget_tier",
+    "ensure_tool_call_pairing",
+    "estimate_messages_tokens",
+    "estimate_text_tokens",
+    "estimate_tools_tokens",
+    "extract_message_text",
+    "micro_compact_messages",
+]

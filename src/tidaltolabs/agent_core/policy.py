@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from tidaltolabs.agent_core.context import freeze_json_value
 from tidaltolabs.agent_core.errors import ModeAccessError, ToolPolicyError
 
 if TYPE_CHECKING:
@@ -149,28 +150,34 @@ class RoleBasedAccessPolicy:
         return bool(roles & spec.allowed_roles)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ModeSpec:
-    """模式定义规格：绑定不可变系统前缀、策略、模型槽位与循环预算。"""
+    """模式定义规格：绑定不可变系统前缀、策略、只读模型槽位与循环预算。"""
 
     name: str
     system_prompt: str | Callable[[AgentContext], str]
     description: str = ""
     access_policy: AccessPolicy = field(default_factory=AllowAllAccessPolicy)
     risk_policy: ToolRiskPolicy = field(default_factory=StandardRiskPolicy)
-    model_slots: dict[str, str] = field(
-        default_factory=lambda: {
-            "main": "chat.main",
-            "subagent": "chat.subagent",
-            "compactor": "chat.compactor",
-            "guard_decision": "decision.guard",
-            "router_decision": "decision.router",
-        }
+    model_slots: Mapping[str, str] = field(
+        default_factory=lambda: freeze_json_value(
+            {
+                "main": "chat.main",
+                "subagent": "chat.subagent",
+                "compactor": "chat.compactor",
+                "guard_decision": "decision.guard",
+                "router_decision": "decision.router",
+            }
+        )
     )
     default_max_steps: int = 16
     context_window_budget: int | None = None
     max_single_tool_result_chars: int | None = None
     allow_subagent: bool = True
+
+    def __post_init__(self) -> None:
+        # 使用兼容 stdlib/jsonschema 的 FrozenDict 防御性冻结，杜绝跨租户运行期原地污染
+        object.__setattr__(self, "model_slots", freeze_json_value(dict(self.model_slots)))
 
     def resolve_system_prompt(self, ctx: AgentContext) -> str:
         """获取静态系统前缀提示词。"""

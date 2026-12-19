@@ -56,9 +56,9 @@ class IngressPhaseHandler:
             yield run.next_frame("run_started", started_payload)
 
         if profile.run_pre_turn_guards:
-            # 跨轮复用同一 AgentContext 时先清理上一轮守卫追加前缀，避免残留泄漏至子代理
+            # 跨轮复用同一 AgentContext 时先清理上一轮受信任守卫追加前缀，避免残留泄漏至子代理
             run.guard_system_prefix_append = None
-            ctx.metadata.pop("guard_system_prefix_append", None)
+            ctx.guard_system_prefix_append = None
             guard_box: list[Any] = []
             async for ev_frame in run.iter_with_sink(
                 run.kernel._pipeline.run_pre_turn_guards(turn, mode, ctx),
@@ -96,7 +96,7 @@ class IngressPhaseHandler:
             if isinstance(guard_verdict.system_prefix_append, str) and guard_verdict.system_prefix_append.strip():
                 appended = guard_verdict.system_prefix_append.strip()
                 run.guard_system_prefix_append = appended
-                ctx.metadata["guard_system_prefix_append"] = appended
+                ctx.guard_system_prefix_append = appended
 
         f = await run.transition("route", reason="turn_routing")
         if f is not None:
@@ -209,14 +209,15 @@ class RoutePhaseHandler:
                 if route_verdict.user_directives:
                     run.user_directives = list(route_verdict.user_directives)
 
-        raw_meta_prefix = ctx.metadata.get("system_prefix_override")
-        meta_prefix_override = (
-            raw_meta_prefix if isinstance(raw_meta_prefix, str) and raw_meta_prefix.strip() else None
+        # 仅信任显式 spec.system_prompt_override 或服务端受信任字段 ctx.system_prefix_override，严禁信任 metadata
+        raw_trusted_prefix = ctx.system_prefix_override
+        trusted_prefix_override = (
+            raw_trusted_prefix if isinstance(raw_trusted_prefix, str) and raw_trusted_prefix.strip() else None
         )
         system_prefix = (
             spec.system_prompt_override
             if spec.system_prompt_override is not None
-            else (meta_prefix_override if meta_prefix_override is not None else mode.resolve_system_prompt(ctx))
+            else (trusted_prefix_override if trusted_prefix_override is not None else mode.resolve_system_prompt(ctx))
         )
         if run.guard_system_prefix_append:
             system_prefix = (

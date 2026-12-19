@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_llm import LlmMessage, TokenUsage
@@ -19,6 +20,110 @@ if TYPE_CHECKING:
 
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 ResourceExtractor = Callable[[SseEventFrame], Iterable[tuple[str, str]]]
+
+#: 严禁经外部 `metadata` 透传进系统提示词前缀的保留键集合（匹配时执行 casefold）
+RESERVED_METADATA_KEYS: frozenset[str] = frozenset(
+    {"system_prefix_override", "guard_system_prefix_append"}
+)
+_RESERVED_METADATA_KEYS_FOLDED: frozenset[str] = frozenset(k.casefold() for k in RESERVED_METADATA_KEYS)
+
+
+def strip_reserved_metadata(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """复制外部 metadata 并按 casefold 剥离系统前缀保留键，防止非受信任入参劫持系统提示词。"""
+    if not raw:
+        return {}
+    return {
+        k: v
+        for k, v in raw.items()
+        if not (isinstance(k, str) and k.casefold() in _RESERVED_METADATA_KEYS_FOLDED)
+    }
+
+
+class FrozenDict(dict[Any, Any]):
+    """不可变 dict 子类：兼容 json.dumps/jsonschema/asdict/deepcopy，原地写操作抛 TypeError。"""
+
+    def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError("FrozenDict does not support item assignment or mutation")
+
+    __setitem__ = _readonly
+    __delitem__ = _readonly
+    clear = _readonly
+    pop = _readonly
+    popitem = _readonly
+    setdefault = _readonly
+    update = _readonly
+    __ior__ = _readonly
+
+    def __copy__(self) -> dict[Any, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FrozenDict:
+        import copy
+
+        copied = FrozenDict(
+            {
+                copy.deepcopy(k, memo): copy.deepcopy(v, memo)
+                for k, v in self.items()
+            }
+        )
+        memo[id(self)] = copied
+        return copied
+
+
+class FrozenList(list[Any]):
+    """不可变 list 子类：兼容 json.dumps/jsonschema/asdict/deepcopy，原地写操作抛 TypeError。"""
+
+    def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError("FrozenList does not support item assignment or mutation")
+
+    __setitem__ = _readonly
+    __delitem__ = _readonly
+    append = _readonly
+    extend = _readonly
+    insert = _readonly
+    pop = _readonly
+    remove = _readonly
+    clear = _readonly
+    sort = _readonly
+    reverse = _readonly
+    __iadd__ = _readonly
+    __imul__ = _readonly
+
+    def __copy__(self) -> list[Any]:
+        return list(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FrozenList:
+        import copy
+
+        copied = FrozenList(copy.deepcopy(item, memo) for item in self)
+        memo[id(self)] = copied
+        return copied
+
+
+def freeze_json_value(value: Any) -> Any:
+    """递归冻结可变容器为兼容 stdlib/jsonschema 的只读子类，并将 bytearray 转为 bytes。"""
+    if isinstance(value, (Mapping, MappingProxyType)):
+        return FrozenDict({k: freeze_json_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return FrozenList(freeze_json_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(freeze_json_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(freeze_json_value(item) for item in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def thaw_json_value(value: Any) -> Any:
+    """将冻结容器还原为可 JSON 序列化的普通 dict/list 深拷贝（bytearray 转为 bytes）。"""
+    if isinstance(value, (Mapping, MappingProxyType)):
+        return {k: thaw_json_value(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return [thaw_json_value(item) for item in value]
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
 
 
 def compute_tool_args_hash(tool_name: str, arguments: Mapping[str, Any] | None) -> str:
@@ -41,35 +146,39 @@ class TurnUsageState:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    reasoning_tokens: int = 0
     llm_calls: int = 0
     executed_tool_steps: int = 0
     subagent_llm_calls: int = 0
 
     def add_usage(self, usage: TokenUsage | None, *, increment_llm_calls: bool = False) -> None:
-        """累加单次模型调用的 Token 消耗，可选递增 llm_calls。"""
+        """累加单次模型调用的 Token 消耗（含非负 reasoning_tokens），可选递增 llm_calls。"""
         if increment_llm_calls:
             self.llm_calls += 1
         if usage is None:
             return
-        self.prompt_tokens += int(usage.prompt_tokens)
-        self.completion_tokens += int(usage.completion_tokens)
-        self.cached_tokens += int(usage.cached_tokens)
+        self.prompt_tokens += max(0, int(usage.prompt_tokens))
+        self.completion_tokens += max(0, int(usage.completion_tokens))
+        self.cached_tokens += max(0, int(usage.cached_tokens))
+        self.reasoning_tokens += max(0, int(getattr(usage, "reasoning_tokens", 0) or 0))
 
     def merge_child_usage(self, child: TurnUsageState) -> None:
         """将子代理消耗合并回父账本（不污染父轮 executed_tool_steps）。"""
-        self.prompt_tokens += int(child.prompt_tokens)
-        self.completion_tokens += int(child.completion_tokens)
-        self.cached_tokens += int(child.cached_tokens)
+        self.prompt_tokens += max(0, int(child.prompt_tokens))
+        self.completion_tokens += max(0, int(child.completion_tokens))
+        self.cached_tokens += max(0, int(child.cached_tokens))
+        self.reasoning_tokens += max(0, int(child.reasoning_tokens))
         self.llm_calls += int(child.llm_calls)
         self.subagent_llm_calls += int(child.llm_calls)
 
     def to_dict(self) -> dict[str, int]:
-        """导出 SSE `done.usage` 契约格式字典。"""
+        """导出 SSE `done.usage` 契约格式字典（严格 camelCase，禁止 snake_case）。"""
         return {
             "promptTokens": self.prompt_tokens,
             "completionTokens": self.completion_tokens,
             "totalTokens": self.prompt_tokens + self.completion_tokens,
             "cachedTokens": self.cached_tokens,
+            "reasoningTokens": self.reasoning_tokens,
         }
 
 
@@ -230,6 +339,9 @@ class AgentContext:
     subagent_id: str | None = None
     phase: str = ""
     event_sink: EventSink | None = None
+    # 服务端受信任的系统前缀覆盖与守卫追加字段（与外部 metadata 物理隔离）
+    system_prefix_override: str | None = None
+    guard_system_prefix_append: str | None = None
     _approved_tool_calls: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
 
     def grant_tool_approval(self, tool_name: str, args_hash: str) -> None:
