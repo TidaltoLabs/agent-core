@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`TidaltoLabs/agent-kit` 的 **L1 水平触发控制平面与核心执行引擎**（PEP 420 原生命名空间包 `tidaltolabs.agent_core`，当前基准版本 `1.0.0b8`）。
+`TidaltoLabs/agent-kit` 的 **L1 水平触发控制平面与核心执行引擎**（PEP 420 原生命名空间包 `tidaltolabs.agent_core`，当前基准版本 `1.0.0`）。
 
 提供 **12 态强约束 `ReconcileLoopKernel`**（零 `AgentLoopEngine` 历史包袱）、可重收敛的声明式 `StateReconciler` 调谐框架、7 类 `DecisionPipeline` 钩子、工具发现与渐进披露、`LoopWorkingMemory` 熔断器、四档上下文预算与 80K KV 前缀保护、输出出口门禁、以及支持 KV Prefix 复用的主从同构 `SubagentRunner` / `PolymorphicSubtaskDispatcher`。严禁耦合具体 Web 框架、ORM 或云厂商存储。
 
@@ -24,14 +24,14 @@ flowchart LR
 
 ## 安装
 
-当前总仓统一预发布基准为 **`1.0.0b8`**（要求 Python `>=3.11`）：
+当前总仓统一预发布基准为 **`1.0.0`**（要求 Python `>=3.11`）：
 
 ```bash
 # uv（推荐）
-uv add --prerelease=allow "tidaltolabs-agent-core==1.0.0b8"
+uv add "tidaltolabs-agent-core==1.0.0"
 
 # 包含 jsonschema 增强参数校验
-uv add --prerelease=allow "tidaltolabs-agent-core[validation]==1.0.0b8"
+uv add "tidaltolabs-agent-core[validation]==1.0.0"
 ```
 
 ## 快速上手
@@ -76,7 +76,7 @@ async def main() -> None:
     await app.aclose()
 ```
 
-## 核心架构特性（`1.0.0b8` 基准）
+## 核心架构特性（`1.0.0` 基准）
 
 - **12 态表驱动与双趟重收敛**：`ReconcileLoopKernel` 消费 `agent_protocol.ALLOWED_TRANSITIONS`，每次阶段变化实时发射 `phase_changed` 帧；`StateReconciler` 声明显式 `name` / `order` / `failure_policy`，支持 `ReconcileResult(requeue=True)`（受 `LoopConfig.max_reconcile_passes = 2` 防死循环上限保护）。
 - **瞬态尾部投影（`ephemeral_tail_messages`）**：`BudgetNudgeReconciler` 的预算提示等瞬态信号写入每步清空的 `state.ephemeral_tail_messages`，仅在发往 LLM 瞬间拼接，**零持久历史污染**。

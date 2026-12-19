@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tidaltolabs-agent-core"
 version = "1.0.0"
-description = "System 0/1/2 control-plane skeleton, decision hooks, KV-preserving compaction, ReAct loop, subagent runner, and tool adapters for TidaltoLabs Agent Kit."
+description = "System 0/1/2 control-plane skeleton, decision hooks, KV-preserving compaction, level-triggered ReconcileLoopKernel and ReAct loop, subagent runner, and tool adapters for TidaltoLabs Agent Kit."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -22,7 +22,7 @@ keywords = [
   "tidaltolabs",
 ]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
