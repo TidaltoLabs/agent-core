@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## [1.0.0-rc.3] - 2026-12-19
+
+- 修复 `ToolBatchExecutor.execute_step` 批内逐条调用 `persist([tool_msg], "tool_results")` 的问题：改为聚合 `pending_tool_msgs` 在批次末尾及全部早退分支（`hitl_denied`/`pause_hitl`/`abort_loop`/异常）前统一单次落库，确保下游批量 `upsert_tool_results` 真正生效。
+- 收紧 `httpx>=0.27,<1.0`；全 8 仓锁步对齐 `v1.0.0-rc.3`（PyPI `1.0.0rc3`）。
+
 ## [1.0.0-rc.2] - 2026-12-19
 
 - `SubagentRunner.__init__` 新增 `loop_config: LoopConfig | None = None` 参数，支持完整透传并发分组、思考降级、独白控制等配置且不被旧独立参数默认值覆写。

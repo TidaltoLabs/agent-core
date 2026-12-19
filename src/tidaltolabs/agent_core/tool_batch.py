@@ -640,142 +640,163 @@ class ToolBatchExecutor:
                         with contextlib.suppress(BaseException):
                             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
-            # 3. 按原序执行后置 Hook、记录观测并处理命中 HITL 或熔断退出
-            for idx, ent in enumerate(batch_entries):
-                tc = ent["tc"]
-                norm_args = ent["norm_args"]
-                t_spec = ent["spec"]
-                step_id = ent["step_id"]
-                t0 = ent["t0"]
-                bv = ent["verdict"]
+            # 3. 按原序执行后置 Hook、记录观测并聚合批内 tool_results 单次落库
+            pending_tool_msgs: list[LlmMessage] = []
 
-                if isinstance(bv, (ToolShortCircuitOk, ToolShortCircuitErr)):
-                    step_end_payload, tool_msg = await self._resolve_short_circuit_verdict(
-                        verdict=bv,
+            async def _flush_pending_tool_msgs(buf: list[LlmMessage] = pending_tool_msgs) -> None:
+                if buf:
+                    to_flush = list(buf)
+                    buf.clear()
+                    await persist(to_flush, "tool_results")
+
+            try:
+                for idx, ent in enumerate(batch_entries):
+                    tc = ent["tc"]
+                    norm_args = ent["norm_args"]
+                    t_spec = ent["spec"]
+                    step_id = ent["step_id"]
+                    t0 = ent["t0"]
+                    bv = ent["verdict"]
+
+                    if isinstance(bv, (ToolShortCircuitOk, ToolShortCircuitErr)):
+                        step_end_payload, tool_msg = await self._resolve_short_circuit_verdict(
+                            verdict=bv,
+                            tc=tc,
+                            norm_args=norm_args,
+                            spec=t_spec,
+                            step_id=step_id,
+                            t0=t0,
+                            ctx=ctx,
+                        )
+                        yield next_frame("step_end", step_end_payload)
+                        messages.append(tool_msg)
+                        if tc.id:
+                            handled_call_ids.add(tc.id)
+                        pending_tool_msgs.append(tool_msg)
+                        obs_txt = tool_msg.plain_text()
+                        observations_out.append(f"- {tc.name}: {obs_txt.replace(chr(10), ' ')[:200]}")
+                        continue
+
+                    eff_args = bv.override_args if bv.override_args is not None else norm_args
+                    iso_ctx = ent.get("iso_ctx")
+                    if iso_ctx is not None:
+                        if iso_ctx.active_packs is not ctx.active_packs and iso_ctx.active_packs is not None:
+                            if ctx.active_packs is None:
+                                ctx.active_packs = list(iso_ctx.active_packs)
+                            else:
+                                ctx.active_packs = list(dict.fromkeys([*ctx.active_packs, *iso_ctx.active_packs]))
+                        if iso_ctx.extra_tool_names is not ctx.extra_tool_names and iso_ctx.extra_tool_names:
+                            merged_names = [*ctx.extra_tool_names, *iso_ctx.extra_tool_names]
+                            ctx.extra_tool_names = list(dict.fromkeys(merged_names))
+                        if iso_ctx.hitl_approval_consumed:
+                            ctx.hitl_approval_consumed = True
+                    exec_res = dispatched_results[idx]
+                    call_req = ToolCallRequest(
+                        call_id=tc.id,
+                        name=tc.name,
+                        arguments=eff_args,
+                        scope_key=exec_res.scope_key,
+                    )
+                    after_outcome = await self._pipeline.run_after_tool(
+                        call_req,
+                        exec_res,
+                        t_spec,
+                        mode,
+                        ctx,
+                    )
+                    hitl_denied = after_outcome.pause_hitl is not None and not allow_hitl
+                    if hitl_denied:
+                        exec_res = ToolResult(
+                            ok=False,
+                            error_code="HITL_DISABLED",
+                            error_message="当前上下文禁止人工交互确认",
+                        )
+                        after_outcome = AfterToolOutcome(
+                            observation_text=(
+                                "[HITL_DISABLED] 当前模式或子代理禁止触发人工交互确认，"
+                                "请勿依赖人工确认并直接基于已有只读信息收口。"
+                            ),
+                            step_status_override="blocked",
+                            pause_hitl=None,
+                        )
+                    emitted, tool_msg, out_ref = self.finalize_after_outcome(
                         tc=tc,
-                        norm_args=norm_args,
                         spec=t_spec,
                         step_id=step_id,
                         t0=t0,
+                        exec_res=exec_res,
+                        after_outcome=after_outcome,
                         ctx=ctx,
                     )
-                    yield next_frame("step_end", step_end_payload)
+                    for ev_type, ev_payload in emitted:
+                        yield next_frame(ev_type, ev_payload)
                     messages.append(tool_msg)
                     if tc.id:
                         handled_call_ids.add(tc.id)
-                    await persist([tool_msg], "tool_results")
+                    pending_tool_msgs.append(tool_msg)
                     obs_txt = tool_msg.plain_text()
                     observations_out.append(f"- {tc.name}: {obs_txt.replace(chr(10), ' ')[:200]}")
-                    continue
 
-                eff_args = bv.override_args if bv.override_args is not None else norm_args
-                iso_ctx = ent.get("iso_ctx")
-                if iso_ctx is not None:
-                    if iso_ctx.active_packs is not ctx.active_packs and iso_ctx.active_packs is not None:
-                        if ctx.active_packs is None:
-                            ctx.active_packs = list(iso_ctx.active_packs)
-                        else:
-                            ctx.active_packs = list(dict.fromkeys([*ctx.active_packs, *iso_ctx.active_packs]))
-                    if iso_ctx.extra_tool_names is not ctx.extra_tool_names and iso_ctx.extra_tool_names:
-                        ctx.extra_tool_names = list(dict.fromkeys([*ctx.extra_tool_names, *iso_ctx.extra_tool_names]))
-                    if iso_ctx.hitl_approval_consumed:
-                        ctx.hitl_approval_consumed = True
-                exec_res = dispatched_results[idx]
-                call_req = ToolCallRequest(
-                    call_id=tc.id,
-                    name=tc.name,
-                    arguments=eff_args,
-                    scope_key=exec_res.scope_key,
-                )
-                after_outcome = await self._pipeline.run_after_tool(
-                    call_req,
-                    exec_res,
-                    t_spec,
-                    mode,
-                    ctx,
-                )
-                hitl_denied = after_outcome.pause_hitl is not None and not allow_hitl
-                if hitl_denied:
-                    exec_res = ToolResult(
-                        ok=False,
-                        error_code="HITL_DISABLED",
-                        error_message="当前上下文禁止人工交互确认",
-                    )
-                    after_outcome = AfterToolOutcome(
-                        observation_text=(
-                            "[HITL_DISABLED] 当前模式或子代理禁止触发人工交互确认，"
-                            "请勿依赖人工确认并直接基于已有只读信息收口。"
-                        ),
-                        step_status_override="blocked",
-                        pause_hitl=None,
-                    )
-                emitted, tool_msg, out_ref = self.finalize_after_outcome(
-                    tc=tc,
-                    spec=t_spec,
-                    step_id=step_id,
-                    t0=t0,
-                    exec_res=exec_res,
-                    after_outcome=after_outcome,
-                    ctx=ctx,
-                )
-                for ev_type, ev_payload in emitted:
-                    yield next_frame(ev_type, ev_payload)
-                messages.append(tool_msg)
-                if tc.id:
-                    handled_call_ids.add(tc.id)
-                await persist([tool_msg], "tool_results")
-                obs_txt = tool_msg.plain_text()
-                observations_out.append(f"- {tc.name}: {obs_txt.replace(chr(10), ' ')[:200]}")
+                    if hitl_denied:
+                        await _flush_pending_tool_msgs()
+                        for closed_frame in await self._close_unrun_entries(
+                            entries=batch_entries[idx + 1 :],
+                            ctx=ctx,
+                            reject_reason="HITL_DISABLED",
+                            summary_text="当前上下文禁止人工交互确认，后续工具调用已跳过",
+                            next_frame=next_frame,
+                        ):
+                            yield closed_frame
+                        await _fill_unhandled_tool_calls("（当前模式或子代理禁止触发人工确认，后续工具调用已跳过。）")
+                        outcome_box.append(outcome)
+                        return
 
-                if hitl_denied:
-                    for closed_frame in await self._close_unrun_entries(
-                        entries=batch_entries[idx + 1 :],
-                        ctx=ctx,
-                        reject_reason="HITL_DISABLED",
-                        summary_text="当前上下文禁止人工交互确认，后续工具调用已跳过",
-                        next_frame=next_frame,
-                    ):
-                        yield closed_frame
-                    await _fill_unhandled_tool_calls("（当前模式或子代理禁止触发人工确认，后续工具调用已跳过。）")
-                    outcome_box.append(outcome)
-                    return
+                    if self.should_refresh_tools(ctx, out_ref, exec_res):
+                        outcome.needs_refresh = True
 
-                if self.should_refresh_tools(ctx, out_ref, exec_res):
-                    outcome.needs_refresh = True
+                    if out_ref.pause_hitl is not None and allow_hitl:
+                        await _flush_pending_tool_msgs()
+                        for closed_frame in await self._close_unrun_entries(
+                            entries=batch_entries[idx + 1 :],
+                            ctx=ctx,
+                            reject_reason="CONCURRENT_BATCH_HITL_PAUSED",
+                            summary_text="因同批前序工具触发人工确认已暂停",
+                            next_frame=next_frame,
+                        ):
+                            yield closed_frame
+                        await _fill_unhandled_tool_calls("（本轮因人工确认请求已暂停，后续工具调用暂未执行。）")
+                        yield next_frame(
+                            "hitl_request",
+                            out_ref.pause_hitl.model_dump(by_alias=True, exclude_none=True),
+                        )
+                        outcome.hitl_paused = True
+                        outcome.hitl_finish_reason = out_ref.pause_finish_reason
+                        outcome.hitl_request = out_ref.pause_hitl
+                        outcome_box.append(outcome)
+                        return
 
-                if out_ref.pause_hitl is not None and allow_hitl:
-                    for closed_frame in await self._close_unrun_entries(
-                        entries=batch_entries[idx + 1 :],
-                        ctx=ctx,
-                        reject_reason="CONCURRENT_BATCH_HITL_PAUSED",
-                        summary_text="因同批前序工具触发人工确认已暂停",
-                        next_frame=next_frame,
-                    ):
-                        yield closed_frame
-                    await _fill_unhandled_tool_calls("（本轮因人工确认请求已暂停，后续工具调用暂未执行。）")
-                    yield next_frame(
-                        "hitl_request",
-                        out_ref.pause_hitl.model_dump(by_alias=True, exclude_none=True),
-                    )
-                    outcome.hitl_paused = True
-                    outcome.hitl_finish_reason = out_ref.pause_finish_reason
-                    outcome.hitl_request = out_ref.pause_hitl
-                    outcome_box.append(outcome)
-                    return
+                    if out_ref.abort_loop:
+                        await _flush_pending_tool_msgs()
+                        for closed_frame in await self._close_unrun_entries(
+                            entries=batch_entries[idx + 1 :],
+                            ctx=ctx,
+                            reject_reason="BATCH_LOOP_ABORTED",
+                            summary_text="因同批前序工具触发熔断或终止已跳过",
+                            next_frame=next_frame,
+                        ):
+                            yield closed_frame
+                        outcome.aborted = True
+                        outcome.abort_reason = out_ref.abort_reason
+                        await _fill_unhandled_tool_calls("（本轮达到执行上限或熔断，后续工具调用已中止。）")
+                        outcome_box.append(outcome)
+                        return
 
-                if out_ref.abort_loop:
-                    for closed_frame in await self._close_unrun_entries(
-                        entries=batch_entries[idx + 1 :],
-                        ctx=ctx,
-                        reject_reason="BATCH_LOOP_ABORTED",
-                        summary_text="因同批前序工具触发熔断或终止已跳过",
-                        next_frame=next_frame,
-                    ):
-                        yield closed_frame
-                    outcome.aborted = True
-                    outcome.abort_reason = out_ref.abort_reason
-                    await _fill_unhandled_tool_calls("（本轮达到执行上限或熔断，后续工具调用已中止。）")
-                    outcome_box.append(outcome)
-                    return
+                await _flush_pending_tool_msgs()
+            except asyncio.CancelledError:
+                await asyncio.shield(_flush_pending_tool_msgs())
+                raise
+            except Exception:
+                await _flush_pending_tool_msgs()
+                raise
 
         outcome_box.append(outcome)

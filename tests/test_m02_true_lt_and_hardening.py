@@ -413,6 +413,76 @@ async def test_m02_disclosure_rbac_no_shrink_and_concurrent_hitl_pairing() -> No
     await client.aclose()
 
 
+async def test_tool_batch_executor_batches_parallel_tool_results_persist() -> None:
+    """验证并发只读工具批正常完成时，persist(..., 'tool_results') 仅单次调用且包含批内全部 2 条消息。"""
+    call_idx = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return _sse(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {"index": 0, "id": "p1", "function": {"name": "r1", "arguments": "{}"}},
+                                        {"index": 1, "id": "p2", "function": {"name": "r2", "arguments": "{}"}},
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            )
+        return _sse([{"choices": [{"delta": {"content": "好了"}, "finish_reason": "stop"}]}])
+
+    client, router = _router(_handler)
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="m", system_prompt="sys", model_slots={"main": "chat.main"}))
+
+    @local_tool(
+        name="r1",
+        description="r1",
+        parameters_schema={"type": "object", "properties": {}},
+        concurrency_safe=True,
+        risk_level=ToolRiskLevel.READ,
+    )
+    async def _r1(_args: dict[str, Any], _ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="val")
+
+    @local_tool(
+        name="r2",
+        description="r2",
+        parameters_schema={"type": "object", "properties": {}},
+        concurrency_safe=True,
+        risk_level=ToolRiskLevel.READ,
+    )
+    async def _r2(_args: dict[str, Any], _ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="val")
+
+    app.registry.register(_r1)
+    app.registry.register(_r2)
+
+    persisted: list[tuple[str, int]] = []
+
+    async def _persist(msgs: Any, kind: str) -> None:
+        persisted.append((kind, len(msgs)))
+
+    _ = [
+        f
+        async for f in app.run_turn(
+            TurnInput(message="并发查两项", mode="m"),
+            on_step_persisted=_persist,
+        )
+    ]
+    assert persisted == [("assistant_tool_calls", 1), ("tool_results", 2), ("final_answer", 1)]
+    await client.aclose()
+
+
 async def test_m02_subagent_cancel_error_stream_synth_mcp_http_and_guards() -> None:
     """验证 Subagent 取消透传/error=ok False、stream_synthesis 取消、MCP 会话隔离锁定、HTTP URL 编码与零数仓词表。"""
     # 1. OutputSurfaceGuard 默认不含数仓业务字段前缀，注入自定义规则可生效
@@ -1131,6 +1201,7 @@ async def test_m02_review_fixes_streaming_hitl_isolation_and_guards() -> None:
 
 async def test_v1_beta2_lt_compaction_events_artifact_guard_route_hitl_and_batch_honesty() -> None:
     """验证 beta.2 LT 四项收口：compacted 事件+摘要、artifact 清理、route HITL 与批诚实 step_end。"""
+
     from tidaltolabs.agent_llm import LlmMessage
 
     # 1. ReconcilePhaseHandler 发射 context_compacted、Tier 2 透传 rolling_summary 与 compactedLayers
@@ -1388,3 +1459,213 @@ async def test_v1_beta2_lt_compaction_events_artifact_guard_route_hitl_and_batch
     assert len(bh_ends) == 2
     assert all(e.status == "ok" and e.ok is True for e in bh_ends)  # type: ignore[union-attr]
     await c_bh.aclose()
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_persist_flushes_on_cancel_and_early_exits() -> None:
+    """校验并发批在 CancelledError、hitl_denied、pause_hitl、abort_loop 与短路混合下聚合落库且不丢前序结果。"""
+    import asyncio as _asyncio
+    from collections.abc import Sequence as _Sequence
+
+    from tidaltolabs.agent_llm import LlmMessage
+
+    from tidaltolabs.agent_core import (
+        BeforeToolVerdict,
+        ToolShortCircuitOk,
+    )
+
+    # 1. CancelledError 发生在第二工具 after_tool 时，第一工具结果必须经 shield 落库
+    def _two_tools_handler(req: httpx.Request) -> httpx.Response:
+        return _sse(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "cc1", "function": {"name": "c_one", "arguments": "{}"}},
+                                    {"index": 1, "id": "cc2", "function": {"name": "c_two", "arguments": "{}"}},
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ]
+        )
+
+    c_cc, r_cc = _router(_two_tools_handler)
+    app_cc = AgentRuntimeApp(llm=r_cc)
+    app_cc.register_mode(ModeSpec(name="default", system_prompt="sys"))
+
+    @local_tool(name="c_one", description="1", parameters_schema={"type": "object"}, concurrency_safe=True)
+    async def c_one(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="one")
+
+    @local_tool(name="c_two", description="2", parameters_schema={"type": "object"}, concurrency_safe=True)
+    async def c_two(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="two")
+
+    class _CancelOnSecondAfter:
+        order = 5
+
+        async def after_tool(
+            self,
+            call: ToolCallRequest,
+            _r: ToolResult,
+            _s: Any,
+            _m: Any,
+            _c: Any,
+        ) -> AfterToolOutcome:
+            if call.name == "c_two":
+                raise _asyncio.CancelledError("stop now")
+            return AfterToolOutcome(observation_text="ok1")
+
+    app_cc.register_tool(c_one)
+    app_cc.register_tool(c_two)
+    app_cc.register_hook(_CancelOnSecondAfter())
+    persisted_cc: list[tuple[str, list[str]]] = []
+
+    async def _persist_cc(msgs: _Sequence[LlmMessage], kind: str) -> None:
+        persisted_cc.append((kind, [b.call_id for m in msgs for b in m.blocks if b.call_id]))
+
+    with pytest.raises(_asyncio.CancelledError):
+        async for _ in app_cc.run_turn(TurnInput(message="cancel test"), on_step_persisted=_persist_cc):
+            pass
+    tool_flushes_cc = [ids for k, ids in persisted_cc if k == "tool_results"]
+    assert tool_flushes_cc == [["cc1"]]
+    await c_cc.aclose()
+
+    # 2. 短路 + pause_hitl + hitl_denied + abort_loop 早退均先聚合落库前序结果
+    for mode_case in ("pause_hitl", "hitl_denied", "abort_loop"):
+        call_n = 0
+
+        def _make_handler() -> Any:
+            def _h(req: httpx.Request) -> httpx.Response:
+                nonlocal call_n
+                call_n += 1
+                if call_n == 1:
+                    return _sse(
+                        [
+                            {
+                                "choices": [
+                                    {
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "sc1",
+                                                    "function": {"name": "s_short", "arguments": "{}"},
+                                                },
+                                                {
+                                                    "index": 1,
+                                                    "id": "sc2",
+                                                    "function": {"name": "s_trigger", "arguments": "{}"},
+                                                },
+                                                {
+                                                    "index": 2,
+                                                    "id": "sc3",
+                                                    "function": {"name": "s_after", "arguments": "{}"},
+                                                },
+                                            ]
+                                        },
+                                        "finish_reason": "tool_calls",
+                                    }
+                                ]
+                            }
+                        ]
+                    )
+                return _sse([{"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}])
+
+            return _h
+
+        c_m, r_m = _router(_make_handler())
+        app_m = AgentRuntimeApp(llm=r_m)
+        app_m.register_mode(ModeSpec(name="default", system_prompt="sys"))
+
+        @local_tool(name="s_short", description="s", parameters_schema={"type": "object"}, concurrency_safe=True)
+        async def s_short(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+            return ToolResult(ok=True, text="never")
+
+        @local_tool(name="s_trigger", description="t", parameters_schema={"type": "object"}, concurrency_safe=True)
+        async def s_trigger(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+            return ToolResult(ok=True, text="triggered")
+
+        @local_tool(name="s_after", description="a", parameters_schema={"type": "object"}, concurrency_safe=True)
+        async def s_after(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+            return ToolResult(ok=True, text="after")
+
+        class _ShortAndTrigger:
+            order = 5
+
+            def __init__(self, mc: str) -> None:
+                self._mc = mc
+
+            async def before_tool(
+                self,
+                call: ToolCallRequest,
+                _s: Any,
+                _m: Any,
+                _c: Any,
+            ) -> BeforeToolVerdict:
+                if call.name == "s_short":
+                    return ToolShortCircuitOk(observation="cached")
+                return ToolProceed()
+
+            async def after_tool(
+                self,
+                call: ToolCallRequest,
+                _r: ToolResult,
+                _s: Any,
+                _m: Any,
+                _c: Any,
+            ) -> AfterToolOutcome:
+                if call.name == "s_trigger":
+                    if self._mc in ("pause_hitl", "hitl_denied"):
+                        return AfterToolOutcome(
+                            observation_text="need approval",
+                            pause_hitl=HitlRequestPayload(
+                                request_id=f"req_{self._mc}",
+                                kind="approval",
+                                prompt="ok?",
+                                options=[HitlOption(id="y", label="yes")],
+                            ),
+                        )
+                    return AfterToolOutcome(
+                        observation_text="aborted",
+                        abort_loop=True,
+                        abort_reason="test_abort",
+                    )
+                return AfterToolOutcome(observation_text="ok")
+
+        app_m.register_tool(s_short)
+        app_m.register_tool(s_trigger)
+        app_m.register_tool(s_after)
+        app_m.register_hook(_ShortAndTrigger(mode_case))
+        persisted_m: list[tuple[str, list[str]]] = []
+
+        async def _persist_m(msgs: _Sequence[LlmMessage], kind: str) -> None:
+            persisted_m.append((kind, [b.call_id for m in msgs for b in m.blocks if b.call_id]))  # noqa: B023
+
+        allow_hitl = mode_case != "hitl_denied"
+        turn_in = TurnInput(message="go")
+        mode_m = ModeSpec(name="default", system_prompt="sys")
+        ctx_m = app_m.create_context(
+            user_id="u",
+            username="u",
+            mode="default",
+            conversation_uid=f"c_{mode_case}",
+            turn=turn_in,
+        )
+        from tidaltolabs.agent_core import TurnSpec as _TurnSpec
+
+        async for _ in app_m.kernel.stream_spec(
+            _TurnSpec(turn_input=turn_in, mode=mode_m, allow_hitl=allow_hitl),
+            ctx_m,
+            on_step_persisted=_persist_m,
+        ):
+            pass
+        tool_batches = [ids for k, ids in persisted_m if k == "tool_results"]
+        # 第一批必须一次性聚合包含短路 s_short(sc1) 与触发 s_trigger(sc2)
+        assert tool_batches[0] == ["sc1", "sc2"], f"{mode_case}: {tool_batches}"
+        await c_m.aclose()
