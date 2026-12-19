@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## [1.0.0] - 2026-12-19
+
+- **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖下界统一为 `>=1.0.0,<2.0`，保留 `ToolBatchExecutor` 批量落库与 `CancelledError` shield 护栏。
+
 ## [1.0.0-rc.3] - 2026-12-19
 
 - 修复 `ToolBatchExecutor.execute_step` 批内逐条调用 `persist([tool_msg], "tool_results")` 的问题：改为聚合 `pending_tool_msgs` 在批次末尾及全部早退分支（`hitl_denied`/`pause_hitl`/`abort_loop`/异常）前统一单次落库，确保下游批量 `upsert_tool_results` 真正生效。
