@@ -189,7 +189,8 @@ class TurnRunContext:
                         yield self.next_frame("content_delta", {"delta": eff_final_text})
             for extra_ev in fin_out.extra_events:
                 ev_type = str(extra_ev.get("event") or "custom_artifact")
-                ev_payload = dict(extra_ev.get("data") or extra_ev)
+                raw_data = extra_ev["data"] if "data" in extra_ev and extra_ev["data"] is not None else extra_ev
+                ev_payload = dict(raw_data)
                 if ev_type == "async_task_created":
                     raw_uid = str(ev_payload.get("taskUid") or "").strip()
                     if raw_uid and ctx.emitted_resources.contains("async_task", raw_uid):

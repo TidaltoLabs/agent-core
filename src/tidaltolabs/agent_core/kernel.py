@@ -372,7 +372,8 @@ class ReconcileLoopKernel:
                 raise
             for extra_ev in err_outcome.extra_events:
                 ev_type = str(extra_ev.get("event") or "error")
-                ev_payload = dict(extra_ev.get("data") or extra_ev)
+                raw_data = extra_ev["data"] if "data" in extra_ev and extra_ev["data"] is not None else extra_ev
+                ev_payload = dict(raw_data)
                 yield run_ctx.next_frame(ev_type, ev_payload)
             yield run_ctx.next_frame(
                 "error",

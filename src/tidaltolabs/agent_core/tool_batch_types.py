@@ -118,6 +118,7 @@ def _merge_dict_three_way(
                 _merge_dict_three_way(t_val, o_val, s_val, seen)
             elif (
                 isinstance(t_val, list)
+                and not isinstance(t_val, FrozenList)
                 and isinstance(o_val, list)
                 and isinstance(s_val, list)
                 and len(o_val) >= len(s_val)

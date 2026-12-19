@@ -226,7 +226,10 @@ class ToolBatchExecutor:
         """统一收敛工具后检产物、自愈重试、step_end 状态及上下文压缩消息。"""
         _ = spec, ctx
         emitted: list[tuple[str, dict[str, Any]]] = [
-            (str(ev.get("event") or "custom_artifact"), dict(ev.get("data") or ev))
+            (
+                str(ev.get("event") or "custom_artifact"),
+                dict(ev["data"] if "data" in ev and ev["data"] is not None else ev),
+            )
             for ev in after_outcome.extra_events
         ]
         emitted.extend(("step_retry", {"stepId": step_id, **dict(r)}) for r in after_outcome.step_retries)
