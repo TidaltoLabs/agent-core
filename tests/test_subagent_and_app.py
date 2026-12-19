@@ -184,7 +184,7 @@ async def test_seamless_fixes_extra_events_overflow_hitl_and_realtime_subagent()
         local_tool,
     )
 
-    assert pkg.__version__ == "1.0.0rc1"
+    assert pkg.__version__ == "1.0.0rc2"
 
     # 1. 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=10))
@@ -682,3 +682,51 @@ async def test_app_without_default_llm_guard_prefix_append_and_async_context_hoo
 
     await app_no_llm.aclose()
     await per_turn_router.aclose()
+
+
+async def test_subagent_runner_accepts_loop_config_and_preserves_fields() -> None:
+    """验证 SubagentRunner 支持透传 loop_config 且不被旧参数默认值覆写。"""
+    from tidaltolabs.agent_core import (
+        ContextGovernance,
+        DecisionPipeline,
+        LoopConfig,
+        OutputRetryPolicy,
+        OutputSurfaceGuard,
+        SubagentRunner,
+        ToolRegistry,
+    )
+
+    custom_retry = OutputRetryPolicy(max_retries=3)
+    custom_guard = OutputSurfaceGuard()
+    custom_cfg = LoopConfig(
+        output_retry_policy=custom_retry,
+        surface_guard=custom_guard,
+        max_parallel_tools=7,
+        max_empty_retries=4,
+    )
+    runner = SubagentRunner(
+        registry=ToolRegistry(),
+        compaction=ContextGovernance(),
+        pipeline=DecisionPipeline(),
+        loop_config=custom_cfg,
+    )
+    assert runner._loop_config.max_parallel_tools == 7
+    assert runner._loop_config.max_empty_retries == 4
+    assert runner._loop_config.output_retry_policy is custom_retry
+    assert runner._loop_config.surface_guard is custom_guard
+    assert runner._kernel._cfg is custom_cfg
+
+    # 显式传入旧参数时应精准覆盖对应字段，其余字段仍保留 loop_config 值
+    override_retry = OutputRetryPolicy(max_retries=5)
+    runner_override = SubagentRunner(
+        registry=ToolRegistry(),
+        compaction=ContextGovernance(),
+        pipeline=DecisionPipeline(),
+        loop_config=custom_cfg,
+        retry_policy=override_retry,
+    )
+    assert runner_override._loop_config.max_parallel_tools == 7
+    assert runner_override._loop_config.output_retry_policy is override_retry
+    assert runner_override._loop_config.surface_guard is custom_guard
+    assert runner_override._kernel._cfg.max_parallel_tools == 7
+    assert runner_override._kernel._cfg.output_retry_policy is override_retry

@@ -9,7 +9,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_llm import DecisionQuestion
@@ -341,6 +341,7 @@ class SubagentRunner:
         surface_guard: OutputSurfaceGuard | None = None,
         step_options_resolver: StepOptionsResolver | None = None,
         step_presentation_resolver: StepPresentationResolver | None = None,
+        loop_config: LoopConfig | None = None,
         kernel: ReconcileLoopKernel | None = None,
         emit_phase_changed: bool = True,
         artifact_collectors: Sequence[SubagentArtifactCollector] = (),
@@ -348,16 +349,31 @@ class SubagentRunner:
         self._registry = registry
         self._compaction = compaction or ContextGovernance()
         self._pipeline = pipeline or DecisionPipeline()
-        self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1)
-        self._surface_guard = surface_guard or OutputSurfaceGuard()
         self._emit_phase_changed = emit_phase_changed
         self._artifact_collectors = tuple(artifact_collectors)
-        self._loop_config = LoopConfig(
-            output_retry_policy=self._retry_policy,
-            surface_guard=self._surface_guard,
-            step_options_resolver=step_options_resolver,
-            step_presentation_resolver=step_presentation_resolver,
-        )
+        if loop_config is not None:
+            # 以调用方传入的 loop_config 为基底，仅在旧独立参数显式非 None 时按需覆写
+            overrides: dict[str, Any] = {}
+            if retry_policy is not None:
+                overrides["output_retry_policy"] = retry_policy
+            if surface_guard is not None:
+                overrides["surface_guard"] = surface_guard
+            if step_options_resolver is not None:
+                overrides["step_options_resolver"] = step_options_resolver
+            if step_presentation_resolver is not None:
+                overrides["step_presentation_resolver"] = step_presentation_resolver
+            self._loop_config = replace(loop_config, **overrides) if overrides else loop_config
+            self._retry_policy = self._loop_config.output_retry_policy
+            self._surface_guard = self._loop_config.surface_guard
+        else:
+            self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1)
+            self._surface_guard = surface_guard or OutputSurfaceGuard()
+            self._loop_config = LoopConfig(
+                output_retry_policy=self._retry_policy,
+                surface_guard=self._surface_guard,
+                step_options_resolver=step_options_resolver,
+                step_presentation_resolver=step_presentation_resolver,
+            )
         self._kernel = kernel or ReconcileLoopKernel(
             registry=self._registry,
             pipeline=self._pipeline,

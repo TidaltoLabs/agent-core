@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## [1.0.0-rc.2] - 2026-12-19
+
+- `SubagentRunner.__init__` 新增 `loop_config: LoopConfig | None = None` 参数，支持完整透传并发分组、思考降级、独白控制等配置且不被旧独立参数默认值覆写。
+- 同步内部依赖下界至 `>=1.0.0rc2,<2.0`。
+
 ## [1.0.0-rc.1] - 2026-12-18
 
 - 内部 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-llm` 依赖收紧至 `>=1.0.0rc1,<2.0`（附带主版本上界）；
