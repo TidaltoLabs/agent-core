@@ -21,13 +21,38 @@ def _clone_container(val: Any, _seen: dict[int, Any] | None = None) -> Any:
     """逐元素递归深拷贝可变容器，仅对单个不可拷贝叶子节点回退原引用。"""
     if val is None or isinstance(val, (bool, int, float, str, bytes)):
         return val
-    if isinstance(val, (FrozenDict, FrozenList)):
-        # 已冻结的不可变容器直接原样保留，避免被误解冻为普通可变容器
-        return val
     memo = _seen if _seen is not None else {}
     obj_id = id(val)
     if obj_id in memo:
         return memo[obj_id]
+    if isinstance(val, FrozenDict):
+        # 维持只读外层并登记 memo 防自环；仅当内部存在克隆变化（如混入普通 dict/list）时新建只读壳
+        copied_fdict = FrozenDict()
+        memo[obj_id] = copied_fdict
+        changed = False
+        for k, v in val.items():
+            ck = _clone_container(k, memo)
+            cv = _clone_container(v, memo)
+            if ck is not k or cv is not v:
+                changed = True
+            dict.__setitem__(copied_fdict, ck, cv)
+        if not changed:
+            memo[obj_id] = val
+            return val
+        return copied_fdict
+    if isinstance(val, FrozenList):
+        copied_flist = FrozenList()
+        memo[obj_id] = copied_flist
+        changed = False
+        for item in val:
+            ci = _clone_container(item, memo)
+            if ci is not item:
+                changed = True
+            list.append(copied_flist, ci)
+        if not changed:
+            memo[obj_id] = val
+            return val
+        return copied_flist
     if isinstance(val, dict):
         copied_dict: dict[Any, Any] = {}
         memo[obj_id] = copied_dict
@@ -84,7 +109,12 @@ def _merge_dict_three_way(
             if _safe_equal(o_val, s_val):
                 continue
             t_val = target.get(k)
-            if isinstance(t_val, dict) and isinstance(o_val, dict) and isinstance(s_val, dict):
+            if (
+                isinstance(t_val, dict)
+                and not isinstance(t_val, FrozenDict)
+                and isinstance(o_val, dict)
+                and isinstance(s_val, dict)
+            ):
                 _merge_dict_three_way(t_val, o_val, s_val, seen)
             elif (
                 isinstance(t_val, list)

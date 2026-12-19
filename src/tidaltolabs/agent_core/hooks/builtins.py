@@ -423,34 +423,34 @@ class RiskApprovalBeforeToolHook:
 
         expected_hash = compute_tool_args_hash(spec.name, call.arguments)
         res = ctx.hitl_resolution
-        if (
-            res is not None
-            and not ctx.hitl_approval_consumed
-            and isinstance(res.payload, Mapping)
-            and res.payload.get("toolName") == spec.name
-        ):
-            if res.action == "cancel":
+        if res is not None and not ctx.hitl_approval_consumed:
+            payload_matches_tool = isinstance(res.payload, Mapping) and res.payload.get("toolName") == spec.name
+            req_id_matches = res.request_id == f"approval_{call.call_id}"
+            # 取消/修订允许按 toolName 或审批 request_id 匹配，避免前端未回传 toolName 时无限重弹
+            if res.action == "cancel" and (payload_matches_tool or req_id_matches):
                 ctx.hitl_approval_consumed = True
                 return ToolShortCircuitErr("HITL_REJECTED", cat.risk_hitl_rejected_hint(spec.name))
-            if res.action == "revise":
+            if res.action == "revise" and (payload_matches_tool or req_id_matches):
                 return ToolShortCircuitErr("HITL_REVISION_REQUIRED", cat.approval_revision_required_hint)
-            provided_hash = res.payload.get("argumentsHash")
-            if (
-                res.action == "confirm"
-                and res.approved is True
-                and isinstance(provided_hash, str)
-                and hmac.compare_digest(provided_hash, expected_hash)
-            ):
-                ctx.hitl_approval_consumed = True
-                ctx.grant_tool_approval(spec.name, expected_hash)
-                return ToolProceed()
+            # 放行分支仍严格要求 toolName 与 argumentsHash 强绑定校验
+            if payload_matches_tool and isinstance(res.payload, Mapping):
+                provided_hash = res.payload.get("argumentsHash")
+                if (
+                    res.action == "confirm"
+                    and res.approved is True
+                    and isinstance(provided_hash, str)
+                    and hmac.compare_digest(provided_hash, expected_hash)
+                ):
+                    ctx.hitl_approval_consumed = True
+                    ctx.grant_tool_approval(spec.name, expected_hash)
+                    return ToolProceed()
 
-            # 参数哈希缺失或失配：不消费且不放行，重新下发审批卡并标注 arguments_mismatch
-            return ToolPauseHitl(
-                request=self._build_approval_request(
-                    call, spec, expected_hash, reason="arguments_mismatch"
+                # 参数哈希缺失或失配：不消费且不放行，重新下发审批卡并标注 arguments_mismatch
+                return ToolPauseHitl(
+                    request=self._build_approval_request(
+                        call, spec, expected_hash, reason="arguments_mismatch"
+                    )
                 )
-            )
 
         return ToolPauseHitl(request=self._build_approval_request(call, spec, expected_hash))
 

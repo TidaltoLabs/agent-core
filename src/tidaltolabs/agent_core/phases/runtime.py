@@ -234,8 +234,6 @@ class TurnRunContext:
             "totalMs": int((time.monotonic() - self.turn_started) * 1000),
             "totalSteps": total_steps,
         }
-        if eff_finish_reason == "circuit_breaker":
-            done_payload["status"] = "error"
         if reason_detail:
             done_payload["reasonDetail"] = reason_detail
         yield self.next_frame("done", done_payload)

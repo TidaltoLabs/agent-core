@@ -332,6 +332,7 @@ class ContextGovernance:
                     ensure_tool_call_pairing(
                         msg_list,
                         missing_placeholder=self._catalog.missing_tool_result_placeholder,
+                        merge_system_messages=False,
                     ),
                     False,
                 )
@@ -340,11 +341,18 @@ class ContextGovernance:
         cat = self._catalog
         out: list[LlmMessage] = list(msg_list)
         trimmed = False
-        keep_tail = min(2, max(0, len(out) - 1))
-        end_idx = max(1, len(out) - keep_tail)
+        # 计算全部前导 system 消息数量，避免硬编码跳过 1 条导致多 system 消息被误改
+        leading_sys = 0
+        for m in out:
+            if m.role == "system":
+                leading_sys += 1
+            else:
+                break
+        keep_tail = min(2, max(0, len(out) - leading_sys))
+        end_idx = max(leading_sys, len(out) - keep_tail)
 
         # 第 1 级：压窄早期 tool_result
-        for idx in range(1, end_idx):
+        for idx in range(leading_sys, end_idx):
             if estimate_messages_tokens(out) <= limit:
                 break
             m = out[idx]
@@ -370,10 +378,12 @@ class ContextGovernance:
 
         # 第 2 级：剥离全部非系统消息中的 thinking / redacted_thinking 块
         if estimate_messages_tokens(out) > limit:
-            for idx in range(1, len(out)):
+            for idx in range(leading_sys, len(out)):
                 if estimate_messages_tokens(out) <= limit:
                     break
                 m = out[idx]
+                if m.role == "system":
+                    continue
                 kept_blocks = tuple(b for b in m.blocks if b.type not in ("thinking", "redacted_thinking"))
                 if len(kept_blocks) != len(m.blocks):
                     out[idx] = (
@@ -386,7 +396,7 @@ class ContextGovernance:
         # 第 3 级：仅截断早期超长 text 块，原样保留 tool_call/tool_result 等非文本块，禁止重复序列化
         if estimate_messages_tokens(out) > limit:
             keep_chars = max(24, min(480, limit // 4))
-            for idx in range(1, end_idx):
+            for idx in range(leading_sys, end_idx):
                 if estimate_messages_tokens(out) <= limit:
                     break
                 m = out[idx]
@@ -458,6 +468,7 @@ class ContextGovernance:
             out = ensure_tool_call_pairing(
                 out,
                 missing_placeholder=self._catalog.missing_tool_result_placeholder,
+                merge_system_messages=False,
             )
         return out, trimmed
 

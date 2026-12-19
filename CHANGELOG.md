@@ -25,6 +25,13 @@
   - `CallLlmPhaseHandler` 补齐 `CONTEXT_LENGTH_EXCEEDED` 单次强压缩自愈路径（严防死循环）。
 - **测试**：新增 `tests/test_m35a_hardening.py`；全仓 `ruff`/`mypy`/`pytest` 全绿（113 passed，覆盖率 91.62%）。
 
+### M37-Fix 盲审 P0/P1 修复
+- **高危审批取消/修订防重弹（`P0-C`）**：`RiskApprovalBeforeToolHook` 对 `cancel`/`revise` 放宽为匹配 `payload.toolName == spec.name` **或** `request_id == f"approval_{call.call_id}"`，终结前端仅回传 `request_id` 时无限重弹审批卡；`confirm` 放行分支继续严格强制校验 `toolName` 与 `hmac.compare_digest(argumentsHash)`。
+- **冻结容器自环与并发嵌套隔离（`REPRO2`/`REPRO3`）**：`FrozenDict.__deepcopy__` 与 `FrozenList.__deepcopy__` 改为先建空壳并登记 `memo` 再通过基类方法填充，消除自环 `RecursionError` 并保持只读语义；`_clone_container` 对混入普通可变子对象的 `FrozenDict`/`FrozenList` 递归克隆隔离且维持只读外层与自环安全（纯不可变容器仍原样复用）；`_merge_dict_three_way` 增加 `not isinstance(t_val, FrozenDict)` 防护。
+- **多前导 `system` 消息保真（`REPRO4`/`REPRO5`）**：`enforce_overflow_guard` 动态计算前导 `system` 数量（第 1/2/3 级均跳过全部前导 `system`）并向内部 `ensure_tool_call_pairing` 显式传入 `merge_system_messages=False`；`CallLlmPhaseHandler` 移除 `CONTEXT_LENGTH_EXCEEDED` 自愈路径中冗余的 `ensure_tool_call_pairing` 调用。
+- **流式切模来源保真与 `DonePayload` 幽灵字段清理（`P0-D`/`P2`）**：`CallLlmPhaseHandler` 流式 `done` 分支读取 `chunk.model` / `chunk.api` 更新 `state.draft_source_model` / `state.draft_source_api`；`TurnRunContext.emit_finalizers_and_done` 移除 `DonePayload` Schema 外幽灵字段 `done_payload["status"]`（仅保留 `telemetry["status"]`）。
+- **测试**：新增 `tests/test_m37_fix.py` 覆盖上述全部回归场景，同步更新 `tests/test_m35a_hardening.py` 对 `DonePayload` 幽灵字段的断言。
+
 ### 破坏性变更
 - **状态模型与所有权收敛（`C69`）**：
   - `AgentContext` 用 `emitted_resources: EmittedResourceTracker` 替换 `emitted_chart_ids`/`emitted_artifact_ids`/`emitted_task_uids`，用 `usage: TurnUsageState` 替换 `executed_tool_steps: int`；

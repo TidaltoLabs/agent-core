@@ -60,13 +60,11 @@ class FrozenDict(dict[Any, Any]):
     def __deepcopy__(self, memo: dict[int, Any]) -> FrozenDict:
         import copy
 
-        copied = FrozenDict(
-            {
-                copy.deepcopy(k, memo): copy.deepcopy(v, memo)
-                for k, v in self.items()
-            }
-        )
+        # 先创建空壳并登记 memo 防止自环 RecursionError，再用基类写入保留只读语义
+        copied = FrozenDict()
         memo[id(self)] = copied
+        for k, v in self.items():
+            dict.__setitem__(copied, copy.deepcopy(k, memo), copy.deepcopy(v, memo))
         return copied
 
 
@@ -95,8 +93,11 @@ class FrozenList(list[Any]):
     def __deepcopy__(self, memo: dict[int, Any]) -> FrozenList:
         import copy
 
-        copied = FrozenList(copy.deepcopy(item, memo) for item in self)
+        # 先创建空壳并登记 memo 防止自环 RecursionError，再用基类写入保留只读语义
+        copied = FrozenList()
         memo[id(self)] = copied
+        for item in self:
+            list.append(copied, copy.deepcopy(item, memo))
         return copied
 
 

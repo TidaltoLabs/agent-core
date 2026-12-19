@@ -10,7 +10,6 @@ from tidaltolabs.agent_llm import LlmContentBlock, LlmError, LlmMessage, TokenUs
 from tidaltolabs.agent_protocol import SseEventFrame, TurnPhase
 
 from tidaltolabs.agent_core.compaction import (
-    ensure_tool_call_pairing,
     estimate_messages_tokens,
     micro_compact_messages,
 )
@@ -201,6 +200,10 @@ class CallLlmPhaseHandler:
                             c_tsigs = getattr(chunk, "thought_signatures", None)
                             if isinstance(c_tsigs, dict) and c_tsigs:
                                 step_thought_signatures = dict(c_tsigs)
+                            if chunk.model:
+                                step_source_model = chunk.model
+                            if chunk.api:
+                                step_source_api = chunk.api
                 else:
                     comp_resp = await chat_client.complete(
                         llm_messages,
@@ -283,10 +286,6 @@ class CallLlmPhaseHandler:
                     compacted_msgs,
                     hard_limit_tokens=target_limit,
                     ensure_pairing=True,
-                )
-                compacted_msgs = ensure_tool_call_pairing(
-                    compacted_msgs,
-                    missing_placeholder=run.kernel._catalog.missing_tool_result_placeholder,
                 )
                 state.messages = compacted_msgs
                 state.compaction.last_compacted_msg_count = len(state.messages)

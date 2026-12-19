@@ -267,7 +267,7 @@ async def test_circuit_breaker_terminal_phase_failed_and_status_error() -> None:
     assert getattr(done, "finish_reason", None) == "circuit_breaker"
     assert getattr(done, "telemetry", {}).get("phase") == "failed"
     assert getattr(done, "telemetry", {}).get("status") == "error"
-    assert getattr(done, "status", None) == "error"
+    assert "status" not in done.model_dump(by_alias=True)
 
 
 async def test_immutable_specs_kw_only_and_mapping_proxy() -> None:
