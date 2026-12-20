@@ -368,3 +368,78 @@ async def test_stream_done_overrides_source_model_and_api() -> None:
     assert len(persisted) == 1
     assert persisted[0].metadata["source_model"] == "fallback-model-b"
     assert persisted[0].metadata["source_api"] == "anthropic-messages"
+
+
+async def test_stream_done_duck_typed_chunk_without_model_or_api() -> None:
+    """验证流式 done 块为缺少 model/api 属性的鸭子类型对象时不会抛 AttributeError。"""
+
+    class _MinimalDoneChunk:
+        def __init__(self, tool_calls: tuple[ToolCall, ...] = (), usage: TokenUsage | None = None) -> None:
+            self.kind = "done"
+            self.tool_calls = tool_calls
+            self.usage = usage
+
+    class _DuckStreamClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+            class _ModelInfo:
+                id = "primary/duck-model"
+                model_name = "duck-model"
+                provider = "primary"
+                api = "openai-completions"
+
+            self.model = _ModelInfo()
+
+        async def stream(
+            self,
+            messages: Any,
+            *,
+            tools: Any = (),
+            options: Any = None,
+        ) -> AsyncIterator[Any]:
+            _ = messages, tools, options
+            self.calls += 1
+            if self.calls == 1:
+                yield _MinimalDoneChunk(
+                    tool_calls=(ToolCall(id="tc_duck", name="duck_ping", arguments={}),),
+                    usage=TokenUsage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+                )
+                return
+            yield ChatStreamChunk(kind="content_delta", delta="duck_ok")
+            yield _MinimalDoneChunk(usage=TokenUsage(prompt_tokens=3, completion_tokens=1, total_tokens=4))
+
+    class _Router:
+        def __init__(self, client: _DuckStreamClient) -> None:
+            self._client = client
+
+        def chat(self, _slot: str) -> _DuckStreamClient:
+            return self._client
+
+        def list_slots(self, *, kind: str = "chat") -> list[str]:
+            _ = kind
+            return ["chat.main"]
+
+        def resolve_context_window(self, _slot: str, *, is_slot: bool = True, default: int = 128000) -> int:
+            _ = is_slot
+            return default
+
+    app = make_app(lambda _r: make_sse_text("unused"))
+    app.llm = _Router(_DuckStreamClient())
+
+    @local_tool(name="duck_ping", description="duck ping", parameters_schema={"type": "object", "properties": {}})
+    async def duck_ping(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="pong")
+
+    app.register_tool(duck_ping)
+    persisted: list[LlmMessage] = []
+
+    async def on_persist(msgs: Any, kind: str) -> None:
+        if kind == "assistant_tool_calls":
+            persisted.extend(msgs)
+
+    frames = [f async for f in app.run_turn(TurnInput(message="go"), on_step_persisted=on_persist)]
+    assert any(f.event == "content_delta" and getattr(f.payload, "delta", "") == "duck_ok" for f in frames)
+    assert len(persisted) == 1
+    assert persisted[0].metadata["source_model"] == "duck-model"
+    assert persisted[0].metadata["source_api"] == "openai-completions"

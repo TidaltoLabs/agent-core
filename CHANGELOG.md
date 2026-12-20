@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [1.1.0-rc.3] - 2026-12-20
+
+### 修复
+- **P1 — `ToolPauseHitl` 提前落库跳过消息污染修复（`tool_batch.py`）**：
+  - `_fill_unhandled` 新增关键字参数 `exclude_call_ids: Collection[str] = ()`，仅将本次实际补齐的 `call_id` 写入 `handled_call_ids`；
+  - `ToolPauseHitl` 暂停分支排除当前暂停的 `tc.id`，避免将 `hitl_paused_skip_reason` 提前落库覆盖后续审批恢复写回的真实工具结果。
+- **P2 — 流式 `done` 块属性防御性读取（`phases/loop_steps.py`）**：
+  - 将 `chunk.model` / `chunk.api` 直接属性访问统一改为 `getattr(..., None)` + 非空字符串校验，与 `thinking_signature`/`thinking_blocks`/`thought_signatures` 防御风格保持一致，兼容极简鸭子类型流块。
+- **测试**：
+  - 更新并发 `ToolPauseHitl` 批处理断言为仅落库兄弟工具结果，新增单工具触发 `ToolPauseHitl` 不写 `tool_results` 的回归单测；
+  - 新增缺少 `model`/`api` 属性的鸭子类型 `Chunk` 回归单测。
+- **锁步升版**：对齐 `tidaltolabs-agent-protocol` 与 `tidaltolabs-agent-llm` 依赖下界至 `>=1.1.0rc3,<2.0`，升版至 `1.1.0rc3`。
+
 ## [1.1.0-rc.2] - 2026-12-20
 
 ### 破坏性变更

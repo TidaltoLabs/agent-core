@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -279,14 +279,17 @@ class ToolBatchExecutor:
         outcome = ToolBatchOutcome()
         handled_call_ids: set[str] = set()
 
-        async def _fill_unhandled(reason_text: str) -> None:
-            missing = [
-                _make_tool_msg(tc_item, reason_text, is_error=True)
-                for tc_item, _na in norm_calls
-                if tc_item.id and tc_item.id not in handled_call_ids
-            ]
+        async def _fill_unhandled(reason_text: str, *, exclude_call_ids: Collection[str] = ()) -> None:
+            # 排除等待 HITL 审批的 call_id，且仅将本次实际补齐的 call_id 标为已处理，避免覆盖后续恢复写回的真实结果
+            excluded = set(exclude_call_ids)
+            missing_ids: list[str] = []
+            missing: list[LlmMessage] = []
+            for tc_item, _na in norm_calls:
+                if tc_item.id and tc_item.id not in handled_call_ids and tc_item.id not in excluded:
+                    missing_ids.append(tc_item.id)
+                    missing.append(_make_tool_msg(tc_item, reason_text, is_error=True))
             if missing:
-                handled_call_ids.update(tc_item.id for tc_item, _na in norm_calls if tc_item.id)
+                handled_call_ids.update(missing_ids)
                 messages.extend(missing)
                 await persist(missing, "tool_results")
 
@@ -410,7 +413,10 @@ class ToolBatchExecutor:
                                 "latencyMs": int((time.monotonic() - t0) * 1000),
                                 "summary": cat.hitl_waiting_summary,
                             })
-                            await _fill_unhandled(cat.hitl_paused_skip_reason)
+                            await _fill_unhandled(
+                                cat.hitl_paused_skip_reason,
+                                exclude_call_ids={tc.id} if tc.id else (),
+                            )
                             yield next_frame(
                                 "hitl_request",
                                 before_verdict.request.model_dump(by_alias=True, exclude_none=True),

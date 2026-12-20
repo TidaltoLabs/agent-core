@@ -169,9 +169,12 @@ async def test_concurrent_hitl_before_tool_pairing_and_parked_hitl() -> None:
     app.register_progressive_disclosure(pack_descriptions={"reader": "reader tools"})
     app.register_hook(_PauseSecondHook())
     persisted: list[tuple[str, int]] = []
+    persisted_tool_msgs: list[LlmMessage] = []
 
     async def on_p(msgs: Any, kind: str) -> None:
         persisted.append((kind, len(msgs)))
+        if kind == "tool_results":
+            persisted_tool_msgs.extend(msgs)
 
     frames = [
         f
@@ -186,7 +189,10 @@ async def test_concurrent_hitl_before_tool_pairing_and_parked_hitl() -> None:
     step_ends = [f for f in frames if f.event == "step_end"]
     assert len(step_starts) == 2 and len(step_ends) == 2
     assert all(e.payload.status == "blocked" for e in step_ends)  # type: ignore[union-attr]
-    assert persisted == [("assistant_tool_calls", 1), ("tool_results", 2)]
+    assert persisted == [("assistant_tool_calls", 1), ("tool_results", 1)]
+    assert len(persisted_tool_msgs) == 1
+    assert persisted_tool_msgs[0].blocks[0].call_id == "c_r1"
+    assert persisted_tool_msgs[0].blocks[0].name == "read_a"
     assert frames[-1].event == "done" and frames[-1].payload.finish_reason == "hitl_paused"  # type: ignore[union-attr]
     assert [f.payload.to_phase for f in frames if f.event == "phase_changed"] == [  # type: ignore[union-attr]
         "route",
@@ -196,6 +202,59 @@ async def test_concurrent_hitl_before_tool_pairing_and_parked_hitl() -> None:
         "finalize",
         "parked_hitl",
     ]
+
+
+async def test_single_tool_pause_hitl_does_not_persist_skip_reason() -> None:
+    """验证单工具触发 ToolPauseHitl 时不落库伪造的跳过结果，避免污染后续审批恢复写回。"""
+    app = make_app(lambda _r: make_sse_tool_calls([("c_only", "danger_op", {"id": "42"})]))
+
+    @local_tool(
+        name="danger_op",
+        description="danger operation",
+        parameters_schema={"type": "object", "properties": {"id": {"type": "string"}}},
+        risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+    )
+    async def danger_op(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="real_result")
+
+    class _PauseSingleHook:
+        order = 10
+
+        async def before_tool(self, call: ToolCallRequest, _s: Any, _m: ModeSpec, _c: AgentContext) -> Any:
+            return ToolPauseHitl(
+                request=HitlRequestPayload(
+                    request_id=f"approval_{call.call_id}",
+                    kind="approval",
+                    prompt="Confirm danger_op?",
+                    options=[HitlOption(id="yes", label="Yes")],
+                )
+            )
+
+    app.register_tool(danger_op)
+    app.register_hook(_PauseSingleHook())
+
+    persisted: list[tuple[str, int]] = []
+    persisted_tool_msgs: list[LlmMessage] = []
+
+    async def on_p(msgs: Any, kind: str) -> None:
+        persisted.append((kind, len(msgs)))
+        if kind == "tool_results":
+            persisted_tool_msgs.extend(msgs)
+
+    frames = [
+        f
+        async for f in app.run_turn(
+            TurnInput(message="run danger op"),
+            on_step_persisted=on_p,
+        )
+    ]
+    assert persisted == [("assistant_tool_calls", 1)]
+    assert persisted_tool_msgs == []
+    assert not any(k == "tool_results" for k, _ in persisted)
+    assert frames[-1].event == "done" and frames[-1].payload.finish_reason == "hitl_paused"  # type: ignore[union-attr]
+    hitl_frames = [f for f in frames if f.event == "hitl_request"]
+    assert len(hitl_frames) == 1
+    assert hitl_frames[0].payload.request_id == "approval_c_only"  # type: ignore[union-attr]
 
 
 async def test_after_tool_pause_hitl_and_fail_closed_finalizer() -> None:

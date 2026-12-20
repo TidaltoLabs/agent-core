@@ -200,10 +200,12 @@ class CallLlmPhaseHandler:
                             c_tsigs = getattr(chunk, "thought_signatures", None)
                             if isinstance(c_tsigs, dict) and c_tsigs:
                                 step_thought_signatures = dict(c_tsigs)
-                            if chunk.model:
-                                step_source_model = chunk.model
-                            if chunk.api:
-                                step_source_api = chunk.api
+                            c_model = getattr(chunk, "model", None)
+                            if isinstance(c_model, str) and c_model:
+                                step_source_model = c_model
+                            c_api = getattr(chunk, "api", None)
+                            if isinstance(c_api, str) and c_api:
+                                step_source_api = c_api
                 else:
                     comp_resp = await chat_client.complete(
                         llm_messages,
