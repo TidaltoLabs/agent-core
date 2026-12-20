@@ -35,6 +35,12 @@
   - `context.py` 新增 `route_initial_packs` 与共享 `resolve_effective_packs`，对齐 `frozen_prefix_guard` 软引导与 `ProgressiveDisclosureHook.before_tool` 硬拦截口径；
   - `compaction_helpers.py` 将 `matched_real_call_ids` 升级为 `(call_id, tool_name)` 二元组（兼容无名占位），避免同 `call_id` 异名工具误删孤儿占位；
   - `compat_check.py` 跳过 `dist`/`build`/`.ruff_cache`/`.tox`、禁用 `followlinks` 防环并容错非 UTF-8/不可读文件；`subagent/dispatcher.py` 兜底用量补传 `reasoningTokens`。
+- **R06 终局盲审收口（1 P1 + 4 P2）**：
+  - `subagent/runner.py` 在 `preserve_tool_prefix=False` 时不再向 `child_ctx` 继承父 `active_packs`/`route_initial_packs`/`extra_tool_names`，`reconcilers.py` 在 `spec.locked_tools is not None` 时跳过动态解锁引导尾注，彻底消除子代理与共享 `ProgressiveDisclosureHook.before_tool` 口径分裂；
+  - `disclosure.py` `after_tool` 将 `route_initial_packs` 视为预设包基线支持 `expand_tool_access` 扩容合并；
+  - `prompts/_en.py` & `prompts/_zh.py` 新增 `frozen_disclosure_notice` 与 `tool_not_unlocked_hint`，软引导与 `TOOL_NOT_UNLOCKED` 硬拦截按 `PromptCatalog` 双语输出并动态读取实际挂载的元工具名；
+  - `tool_batch.py` 在 `after_tool` `pause_hitl` 分支为跳过兄弟占位消息补充 `hitl_request_id`；
+  - `reconcilers.py` / `phases/loop_steps.py` / `hooks/routing.py` 统一回加 `usage` 时补 `increment_llm_calls=True`；`is_placeholder_tool_message` 单一实现下沉至 `context.py` 消除 `compaction_helpers.py` 重复逻辑。
 
 ### 测试
 - `dev` 依赖新增 `hypothesis>=6.100`，新增 `tests/test_state_machine_properties.py` 穷举 `12×12=144` 全跃迁与随机事件序列 6 大全局不变量；

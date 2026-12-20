@@ -349,6 +349,7 @@ class ToolBatchExecutor:
             fill_reason: str,
             *,
             fill_result_kind: ToolResultKind = "executed",
+            hitl_request_id: str | None = None,
         ) -> AsyncIterator[SseEventFrame]:
             # P1-1：统一先结算 tail_entries 内全部已判定 ToolShortCircuitOk/Err 的兄弟，再收口已执行与未执行条目
             non_sc_tail: list[Mapping[str, Any]] = []
@@ -381,7 +382,7 @@ class ToolBatchExecutor:
                 reject_reason=reject_reason, summary_text=summary_text, next_frame=next_frame,
             ):
                 yield cf
-            await _fill_unhandled(fill_reason, result_kind=fill_result_kind)
+            await _fill_unhandled(fill_reason, result_kind=fill_result_kind, hitl_request_id=hitl_request_id)
 
         for _is_concurrent, items in group_batches(norm_calls, self._registry):
             if await is_cancelled():
@@ -704,6 +705,7 @@ class ToolBatchExecutor:
                                 batch_entries[idx + 1 :], pending_msgs, "CONCURRENT_BATCH_HITL_PAUSED",
                                 cat.hitl_paused_skip_reason, cat.hitl_paused_skip_reason,
                                 fill_result_kind="hitl_sibling_skipped",
+                                hitl_request_id=out_ref.pause_hitl.request_id,
                             ):
                                 yield ef
                             yield next_frame(

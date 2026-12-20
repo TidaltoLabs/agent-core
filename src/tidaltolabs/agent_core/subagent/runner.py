@@ -432,8 +432,19 @@ class SubagentRunner:
             turn_id=f"{parent_ctx.turn_id}:{subagent_id}" if parent_ctx.turn_id else subagent_id,
             latest_user_text=parent_ctx.latest_user_text,
             active_mode=mode,
-            active_packs=list(parent_ctx.active_packs) if parent_ctx.active_packs is not None else None,
-            extra_tool_names=list(parent_ctx.extra_tool_names),
+            # P1-1：preserve_tool_prefix=False 时工具集由 _select_tools 锁定至 locked_tools，
+            # 不继承父上下文包限制，避免共享 ProgressiveDisclosureHook 误拦截子代理已选工具
+            active_packs=(
+                list(parent_ctx.active_packs)
+                if (spec.preserve_tool_prefix and parent_ctx.active_packs is not None)
+                else None
+            ),
+            route_initial_packs=(
+                list(parent_ctx.route_initial_packs)
+                if (spec.preserve_tool_prefix and parent_ctx.route_initial_packs is not None)
+                else None
+            ),
+            extra_tool_names=list(parent_ctx.extra_tool_names) if spec.preserve_tool_prefix else [],
             usage=TurnUsageState(),
             dispatch_payload_store=parent_ctx.dispatch_payload_store,
             is_cancelled_fn=is_cancelled,

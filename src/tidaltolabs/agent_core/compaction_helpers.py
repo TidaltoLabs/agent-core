@@ -3,26 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
 
-from tidaltolabs.agent_core.context import PLACEHOLDER_RESULT_KINDS
+from tidaltolabs.agent_core.context import is_placeholder_tool_message as _is_placeholder_msg
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, LEGACY_MICRO_COMPACT_MARKERS, PromptCatalog
 
 #: 进入档位 1 时收紧保留的近期工具调用轮数
 TIGHTENED_KEEP_TOOL_ROUNDS = 2
-
-
-def _is_placeholder_msg(msg: LlmMessage) -> bool:
-    """判定 tool 消息是否为内核生成的占位结果（非真实执行结果）。"""
-    meta = msg.metadata
-    if not isinstance(meta, Mapping):
-        return False
-    if meta.get("is_placeholder") is True:
-        return True
-    raw_kind = meta.get("result_kind")
-    return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS
 
 
 def extract_message_text(msg: LlmMessage) -> str:

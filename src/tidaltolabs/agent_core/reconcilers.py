@@ -226,17 +226,20 @@ class ToolVisibilityReconciler:
         return sorted(specs, key=lambda s: s.name)
 
     def _append_frozen_guidance_tail(self, state: TurnState) -> None:
+        # 子代理显式锁定 locked_tools 时，工具白名单已完全确定，不注入动态解锁引导尾注
+        if state.spec.locked_tools is not None:
+            return
         packs, extra_names = self._read_packs_and_extra(state)
         if packs is None and not extra_names:
             return
         unlocked_specs = self._resolve_visible_specs(state)
         unlocked_names = sorted(s.name for s in unlocked_specs)
         summary = ", ".join(unlocked_names) if unlocked_names else "(none)"
+        meta_tools = sorted(s.name for s in state.tools.visible_specs if s.is_meta)
         state.ephemeral_tail_messages.append(
             LlmMessage.text(
                 "user",
-                f"[Tool disclosure notice] Currently unlocked tools: {summary}. "
-                "Do not invoke locked tools; call search_tools or expand_tool_access to unlock them first.",
+                self._catalog.frozen_disclosure_notice(summary, meta_tools),
             )
         )
 
@@ -474,7 +477,7 @@ class ContextBudgetReconciler:
                 outcome = None
 
             if outcome is not None and outcome.usage is not None:
-                state.usage.add_usage(outcome.usage)
+                state.usage.add_usage(outcome.usage, increment_llm_calls=True)
 
             if outcome is not None and outcome.llm_failed:
                 logger.warning(

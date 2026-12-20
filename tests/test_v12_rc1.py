@@ -1078,3 +1078,245 @@ async def test_redteam_p2_compat_check_unreadable_and_subagent_propagation_and_r
     )
     assert get_tool_message_result_kind(msg) == "aborted"
     assert is_placeholder_tool_message(msg) is True
+
+
+async def test_r06_p1_1_subagent_frozen_prefix_guard_executes_selected_db_tool() -> None:
+    """R06 P1-1：父 active_packs=['core'] 且 frozen_prefix_guard 下，子代理选中 pack::db 可正常执行 db_query。"""
+    router = ScriptedLlmRouter(
+        chat_replies=[
+            ScriptedReply(tool_calls=(ToolCall(id="sdb1", name="db_query", arguments={}),)),
+            ScriptedReply(content="db ok"),
+        ],
+        decision_clients=FakeDecisionClient({"pack::db": 0.95}),
+    )
+    app = AgentRuntimeApp(llm=router, loop_config=LoopConfig(disclosure_mode="frozen_prefix_guard"))
+    mode = ModeSpec(name="default", system_prompt="sys", allow_subagent=True)
+    app.register_mode(mode)
+
+    @local_tool(name="core_ping", description="core", parameters_schema={"type": "object"}, pack="core")
+    async def core_ping(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="pong")
+
+    @local_tool(name="db_query", description="query db", parameters_schema={"type": "object"}, pack="db")
+    async def db_query(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="DB_ROWS_42")
+
+    app.register_tool(core_ping)
+    app.register_tool(db_query)
+    app.register_progressive_disclosure(pack_descriptions={"core": "core", "db": "database"})
+
+    parent_ctx = app.create_context(user_id="u1", username="u1")
+    parent_ctx.active_packs = ["core"]
+    parent_ctx.route_initial_packs = ["core"]
+
+    from tidaltolabs.agent_core import SubagentSpec
+
+    res = await app.subagent_runner.run(
+        SubagentSpec(title="db", goal="query", pack_descriptions={"db": "database"}, preserve_tool_prefix=False),
+        mode,
+        parent_ctx,
+    )
+    assert res.ok is True
+    assert res.routing_mode == "system1_packed"
+    assert "db" in res.routed_packs
+    # 确认发往子代理 LLM 的消息中未注入错误锁定引导尾注，且工具真实执行成功
+    child_calls = router.chat("chat.main").calls
+    assert len(child_calls) == 2
+    assert not any("Tool disclosure notice" in str(m.blocks) for m in child_calls[0]["messages"])
+    assert any(
+        b.type == "tool_result" and "DB_ROWS_42" in b.content
+        for m in child_calls[1]["messages"]
+        for b in m.blocks
+    )
+
+
+async def test_r06_p2_1_p2_2_expand_from_route_initial_and_bilingual_meta_tools() -> None:
+    """R06 P2-1/P2-2：route_initial_packs 支持 expand 扩容；frozen 引导与拦截支持中英文与动态元工具名。"""
+    # P2-1：active_packs=None + route_initial_packs=["core"] 时 expand_tool_access 正常扩容
+    app = AgentRuntimeApp(
+        llm=ScriptedLlmRouter(),
+        profile=LocaleProfile.zh(),
+        loop_config=LoopConfig(disclosure_mode="frozen_prefix_guard"),
+    )
+    mode = ModeSpec(name="default", system_prompt="sys")
+    app.register_mode(mode)
+
+    @local_tool(name="core_t", description="c", parameters_schema={"type": "object"}, pack="core")
+    async def core_t(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="core")
+
+    @local_tool(name="db_t", description="d", parameters_schema={"type": "object"}, pack="db")
+    async def db_t(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="db")
+
+    @local_tool(
+        name="custom_finder",
+        description="find",
+        parameters_schema={"type": "object"},
+        pack="core",
+        is_meta=True,
+    )
+    async def custom_finder(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="found")
+
+    app.register_tool(core_t)
+    app.register_tool(db_t)
+    app.register_tool(custom_finder)
+    app.register_progressive_disclosure(
+        pack_descriptions={"core": "core", "db": "db"},
+        include_search=False,
+        include_expand=True,
+    )
+    disc_hook = next(
+        h for h in app.pipeline.after_tool_hooks if isinstance(h, guards_mod.ProgressiveDisclosureHook)
+    )
+    ctx_zh = app.create_context(user_id="u", username="u")
+    ctx_zh.active_packs = None
+    ctx_zh.route_initial_packs = ["core"]
+
+    # P2-2：中文提示 + 动态元工具名（custom_finder / expand_tool_access），不含不存在的 search_tools
+    st = TurnState(spec=TurnSpec(turn_input=TurnInput(message="m"), mode=mode), mode=mode, ctx=ctx_zh)
+    await app.kernel._visibility_reconciler.reconcile(st)
+    tail_text = st.ephemeral_tail_messages[-1].blocks[0].text
+    assert "工具披露提示" in tail_text
+    assert "custom_finder" in tail_text and "expand_tool_access" in tail_text
+    assert "search_tools" not in tail_text
+
+    v_locked = await disc_hook.before_tool(ToolCallRequest("1", "db_t", {}), db_t, mode, ctx_zh)
+    assert isinstance(v_locked, ToolShortCircuitErr)
+    assert "尚未解锁" in v_locked.hint and "custom_finder" in v_locked.hint and "search_tools" not in v_locked.hint
+
+    # 无元工具模式：不引导调用任何不存在的元工具
+    app_nometa = AgentRuntimeApp(llm=ScriptedLlmRouter(), loop_config=LoopConfig(disclosure_mode="frozen_prefix_guard"))
+    app_nometa.register_mode(mode)
+    app_nometa.register_tool(core_t)
+    app_nometa.register_tool(db_t)
+    ctx_en = app_nometa.create_context(user_id="u", username="u")
+    ctx_en.active_packs = ["core"]
+    st_en = TurnState(spec=TurnSpec(turn_input=TurnInput(message="m"), mode=mode), mode=mode, ctx=ctx_en)
+    await app_nometa.kernel._visibility_reconciler.reconcile(st_en)
+    en_tail = st_en.ephemeral_tail_messages[-1].blocks[0].text
+    assert "Tool disclosure notice" in en_tail and "search_tools" not in en_tail and "expand_tool_access" not in en_tail
+
+    # 执行 P2-1 expand_tool_access 扩容合并
+    expand_spec = app.registry.get("expand_tool_access")
+    assert expand_spec is not None
+    await disc_hook.after_tool(
+        ToolCallRequest("e1", "expand_tool_access", {"packs": ["db"]}),
+        ToolResult(ok=True, text="ok"),
+        expand_spec,
+        mode,
+        ctx_zh,
+    )
+    assert ctx_zh.active_packs == ["core", "db"]
+
+
+async def test_r06_p2_3_and_p2_7_after_pause_request_id_and_usage_accounting() -> None:
+    """R06 P2-3/P2-7：after_tool pause_hitl 写 hitl_request_id，Tier2 与消歧 judgment 计入 llm_calls/usage。"""
+    from tidaltolabs.agent_core.context import is_placeholder_tool_message as ctx_is_ph
+
+    assert is_placeholder_tool_message is ctx_is_ph
+
+    # P2-3：after_tool 触发 pause_hitl 时，后续未执行兄弟占位携带 hitl_request_id
+    router = ScriptedLlmRouter(
+        [
+            ScriptedReply(
+                tool_calls=(
+                    ToolCall(id="pa1", name="t1", arguments={}),
+                    ToolCall(id="pa2", name="t2", arguments={}),
+                )
+            )
+        ]
+    )
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+
+    @local_tool(name="t1", description="1", parameters_schema={"type": "object"}, concurrency_safe=False)
+    async def t1(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="one")
+
+    @local_tool(name="t2", description="2", parameters_schema={"type": "object"}, concurrency_safe=False)
+    async def t2(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="two")
+
+    class _AfterPauseFirst:
+        order = 10
+
+        async def after_tool(self, call: ToolCallRequest, res: ToolResult, _s: Any, _m: Any, _c: Any) -> Any:
+            from tidaltolabs.agent_core.hooks import AfterToolOutcome
+
+            if call.name == "t1":
+                return AfterToolOutcome(
+                    observation_text=res.text,
+                    pause_hitl=HitlRequestPayload(
+                        request_id="after_req_99",
+                        kind="approval",
+                        prompt="pause?",
+                        options=[HitlOption(id="y", label="yes")],
+                    ),
+                )
+            return AfterToolOutcome(observation_text=res.text)
+
+    app.register_tool(t1)
+    app.register_tool(t2)
+    app.register_hook(_AfterPauseFirst())
+    persisted: list[LlmMessage] = []
+
+    async def _persist(msgs: Any, kind: str) -> None:
+        if kind == "tool_results":
+            persisted.extend(msgs)
+
+    _ = await collect_turn_frames(app.run_turn(TurnInput(message="go"), on_step_persisted=_persist))
+    by_id = {m.blocks[0].call_id: m for m in persisted}
+    assert get_tool_message_result_kind(by_id["pa2"]) == "hitl_sibling_skipped"
+    assert by_id["pa2"].metadata.get("hitl_request_id") == "after_req_99"
+
+    # P2-7：Tier 2 摘要与 DisambiguationRouterHook judgment_spec 计入 llm_calls 和 usage
+    gov = ContextGovernance(CompactionConfig(history_compact_trigger_tokens=10, keep_recent_history_messages=2))
+
+    async def _fake_compact(**_kw: Any) -> CompactionOutcome:
+        return CompactionOutcome(
+            compacted=True,
+            summary="S" * 10,
+            kept_history=[LlmMessage.text("user", "u1"), LlmMessage.text("assistant", "a1")],
+            before_tokens=500,
+            after_tokens=100,
+            usage=TokenUsage(prompt_tokens=12, completion_tokens=3, total_tokens=15),
+        )
+
+    gov.maybe_compact_history = _fake_compact  # type: ignore[method-assign]
+    rec = ContextBudgetReconciler(gov)
+    ctx = make_test_context(llm=ScriptedLlmRouter(context_window=200))
+    st = TurnState(
+        spec=TurnSpec(turn_input=TurnInput(message="m"), mode=ModeSpec(name="default", system_prompt="sys")),
+        mode=ModeSpec(name="default", system_prompt="sys"),
+        ctx=ctx,
+        messages=[LlmMessage.text("user", "U" * 400) for _ in range(4)],
+    )
+    await rec.reconcile(st)
+    assert st.usage.llm_calls == 1 and st.usage.prompt_tokens == 12
+
+    d_judg = DisambiguationRouterHook(
+        config=DisambiguationConfig(
+            judgment_spec=JudgmentSpec(
+                name="j",
+                output="text",
+                max_attempts=1,
+                failure_policy="fail_open",
+                max_tokens=64,
+            ),
+            judgment_input_builder=lambda t, _m, _c: JudgmentInput(
+                instruction="check", materials=[("q", t.message)], directive="ok"
+            ),
+            hitl_request_builder=lambda _t, _m, _c, _v: HitlRequestPayload(
+                request_id="jg_u", kind="disambiguation", prompt="Pick?", options=[HitlOption(id="1", label="1")]
+            ),
+        )
+    )
+    j_ctx = make_test_context(
+        llm=ScriptedLlmRouter(
+            [ScriptedReply(content="ambig", usage=TokenUsage(prompt_tokens=9, completion_tokens=4, total_tokens=13))]
+        )
+    )
+    _ = await d_judg.route(TurnInput(message="x"), ModeSpec(name="default", system_prompt="s"), j_ctx)
+    assert j_ctx.usage.llm_calls == 1 and j_ctx.usage.prompt_tokens == 9 and j_ctx.usage.completion_tokens == 4

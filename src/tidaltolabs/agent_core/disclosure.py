@@ -107,6 +107,7 @@ class ProgressiveDisclosureHook:
         registry: ToolRegistry | None = None,
         failure_policy: FailurePolicy = "fail_open",
         disclosure_mode: DisclosureMode = "dynamic_schema",
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
         self.order = order
         self.before_tool_order = before_tool_order
@@ -115,6 +116,18 @@ class ProgressiveDisclosureHook:
         self._allowed_packs = frozenset(allowed_packs) if allowed_packs is not None else None
         self._registry = registry
         self._disclosure_mode: DisclosureMode = disclosure_mode
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
+        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
+
+    def _resolve_meta_tools(self, mode: ModeSpec, ctx: AgentContext) -> list[str]:
+        if self._registry is None:
+            return []
+        return sorted(s.name for s in self._registry.list_tools(mode, ctx) if s.is_meta)
 
     async def before_tool(
         self,
@@ -124,7 +137,6 @@ class ProgressiveDisclosureHook:
         ctx: AgentContext,
     ) -> BeforeToolVerdict:
         """在 frozen_prefix_guard 模式下硬拦截尚未解锁的工具调用，避免重排工具 Schema 前缀。"""
-        _ = mode
         if self._disclosure_mode != "frozen_prefix_guard" or spec is None or spec.is_meta:
             return ToolProceed()
         packs, extra_names = resolve_effective_packs(ctx)
@@ -134,10 +146,16 @@ class ProgressiveDisclosureHook:
         unlocked_extras = set(extra_names)
         if spec.pack in unlocked_packs or spec.name in unlocked_extras:
             return ToolProceed()
+        # 优先使用显式或已绑定目录；若仍为默认英文则回落至 ctx.working_memory 携带的目录
+        wm_cat = getattr(ctx.working_memory, "prompt_catalog", None)
+        cat = (
+            wm_cat
+            if (self._explicit_catalog is None and self._catalog is DEFAULT_PROMPT_CATALOG and wm_cat is not None)
+            else self._catalog
+        )
         return ToolShortCircuitErr(
             "TOOL_NOT_UNLOCKED",
-            f"Tool '{call.name}' is locked in the current step. "
-            "Unlock it via search_tools or expand_tool_access first.",
+            cat.tool_not_unlocked_hint(call.name, self._resolve_meta_tools(mode, ctx)),
         )
 
     async def after_tool(
@@ -179,7 +197,8 @@ class ProgressiveDisclosureHook:
         if delta is None:
             return AfterToolOutcome(observation_text=obs)
 
-        raw_packs = ctx.active_packs
+        # P2-1：active_packs 为 None 但 route_initial_packs 非空时，将其作为预设包基线再执行扩容合并
+        raw_packs = ctx.active_packs if ctx.active_packs is not None else ctx.route_initial_packs
         has_preset_packs = raw_packs is not None
         cur_packs: list[str] = list(raw_packs or ()) if has_preset_packs else []
         pack_set = set(cur_packs)

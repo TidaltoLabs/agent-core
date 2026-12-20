@@ -281,3 +281,45 @@ def test_random_event_sequences_preserve_six_global_invariants(
         assert usage["totalTokens"] == usage["promptTokens"] + usage["completionTokens"]
 
     asyncio.run(_run())
+
+
+async def test_subagent_frozen_prefix_guard_regression() -> None:
+    """回归：frozen_prefix_guard 下父上下文限制 active_packs 时，子代理仍可调用其显式选中的工具。"""
+    from tidaltolabs.agent_core import SubagentSpec
+    from tidaltolabs.agent_core.testing import FakeDecisionClient
+
+    router = ScriptedLlmRouter(
+        chat_replies=[
+            ScriptedReply(tool_calls=(ToolCall(id="sf1", name="db_read", arguments={}),)),
+            ScriptedReply(content="sub_done"),
+        ],
+        decision_clients=FakeDecisionClient({"pack::db": 0.9}),
+    )
+    app = AgentRuntimeApp(llm=router, loop_config=LoopConfig(disclosure_mode="frozen_prefix_guard"))
+    mode = ModeSpec(name="default", system_prompt="SYS", allow_subagent=True)
+    app.register_mode(mode)
+
+    @local_tool(name="core_t", description="c", parameters_schema={"type": "object"}, pack="core")
+    async def core_t(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="core")
+
+    @local_tool(name="db_read", description="d", parameters_schema={"type": "object"}, pack="db")
+    async def db_read(_a: dict[str, Any], _c: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text="SUB_DB_OK")
+
+    app.register_tool(core_t)
+    app.register_tool(db_read)
+    app.register_progressive_disclosure(pack_descriptions={"core": "core", "db": "db"})
+    parent_ctx = app.create_context(user_id="u", username="u")
+    parent_ctx.active_packs = ["core"]
+    res = await app.subagent_runner.run(
+        SubagentSpec(title="s", goal="read db", pack_descriptions={"db": "db"}, preserve_tool_prefix=False),
+        mode,
+        parent_ctx,
+    )
+    assert res.ok is True and res.summary == "sub_done"
+    assert any(
+        b.type == "tool_result" and "SUB_DB_OK" in b.content
+        for m in router.chat("chat.main").calls[1]["messages"]
+        for b in m.blocks
+    )

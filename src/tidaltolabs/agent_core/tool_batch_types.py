@@ -21,6 +21,7 @@ from tidaltolabs.agent_core.context import (
     FrozenList,
     ToolCallRequest,
     ToolResultKind,
+    is_placeholder_tool_message,
 )
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.tools import ToolSpec
@@ -287,15 +288,8 @@ def get_tool_message_result_kind(msg: LlmMessage) -> ToolResultKind:
     return "executed"
 
 
-def is_placeholder_tool_message(msg: LlmMessage) -> bool:
-    """判断 tool 消息是否为内核生成的占位结果（兼容仅标记 is_placeholder 或仅标记 result_kind）。"""
-    meta = msg.metadata
-    if not isinstance(meta, Mapping):
-        return False
-    if meta.get("is_placeholder") is True:
-        return True
-    raw_kind = meta.get("result_kind")
-    return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS
+# 保持 tool_batch_types 既有导出兼容，单一实现位于 context.py 避免循环导入
+_ = (PLACEHOLDER_RESULT_KINDS, is_placeholder_tool_message)
 
 
 def record_observation(tc: ToolCall, tool_msg: LlmMessage, observations_out: list[str]) -> None:

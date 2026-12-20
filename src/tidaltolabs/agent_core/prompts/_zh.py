@@ -288,6 +288,23 @@ class DefaultZhPromptCatalog(DefaultEnPromptCatalog):
         avail_part = f"当前模式合法工具：{', '.join(allowed)}" if allowed else ""
         return f"未知工具：{name}。{suggest_part}{avail_part}".strip()
 
+    def frozen_disclosure_notice(self, unlocked_summary: str, meta_tools: Sequence[str]) -> str:
+        """生成 frozen_prefix_guard 模式下的中文已解锁工具软引导尾注。"""
+        if meta_tools:
+            joined = " / ".join(meta_tools)
+            return (
+                f"[工具披露提示] 当前已解锁工具：{unlocked_summary}。"
+                f"请勿直接调用未解锁工具，可先调用 {joined} 按需解锁。"
+            )
+        return f"[工具披露提示] 当前已解锁工具：{unlocked_summary}。请勿直接调用未解锁工具。"
+
+    def tool_not_unlocked_hint(self, tool_name: str, meta_tools: Sequence[str]) -> str:
+        """生成 frozen_prefix_guard 模式下的中文未解锁工具拦截提示。"""
+        if meta_tools:
+            joined = " / ".join(meta_tools)
+            return f"工具 '{tool_name}' 当前尚未解锁，请先调用 {joined} 解锁后再重试。"
+        return f"工具 '{tool_name}' 当前尚未解锁。"
+
     def validation_malformed_json(self, raw: object) -> str:
         return (
             f"参数不是完整合法的 JSON 对象（疑似被截断或引号未转义），收到的原文：{raw!r}。"

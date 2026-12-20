@@ -302,7 +302,7 @@ class CallLlmPhaseHandler:
                             force=True,
                         )
                         if outcome.usage is not None:
-                            state.usage.add_usage(outcome.usage)
+                            state.usage.add_usage(outcome.usage, increment_llm_calls=True)
                         if outcome.compacted and outcome.summary:
                             cat = run.kernel._catalog
                             compacted_msgs = [

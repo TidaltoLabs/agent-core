@@ -38,6 +38,17 @@ TOOL_RESULT_KINDS: tuple[ToolResultKind, ...] = (
 #: 内核生成的非真实执行占位结果类别集合
 PLACEHOLDER_RESULT_KINDS: frozenset[str] = frozenset(k for k in TOOL_RESULT_KINDS if k != "executed")
 
+
+def is_placeholder_tool_message(msg: LlmMessage) -> bool:
+    """判断 tool 消息是否为内核生成的占位结果（兼容仅标记 is_placeholder 或仅标记 result_kind）。"""
+    meta = msg.metadata
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("is_placeholder") is True:
+        return True
+    raw_kind = meta.get("result_kind")
+    return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS
+
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 ResourceExtractor = Callable[[SseEventFrame], Iterable[tuple[str, str]]]
 

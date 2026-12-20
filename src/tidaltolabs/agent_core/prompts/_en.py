@@ -312,6 +312,26 @@ class DefaultEnPromptCatalog:
             parts.append(f"Available tools in current mode: {', '.join(allowed)}.")
         return " ".join(parts)
 
+    def frozen_disclosure_notice(self, unlocked_summary: str, meta_tools: Sequence[str]) -> str:
+        """生成 frozen_prefix_guard 模式下的已解锁工具软引导尾注。"""
+        if meta_tools:
+            joined = " / ".join(meta_tools)
+            return (
+                f"[Tool disclosure notice] Currently unlocked tools: {unlocked_summary}. "
+                f"Do not invoke locked tools; call {joined} to unlock them first."
+            )
+        return (
+            f"[Tool disclosure notice] Currently unlocked tools: {unlocked_summary}. "
+            "Do not invoke locked tools."
+        )
+
+    def tool_not_unlocked_hint(self, tool_name: str, meta_tools: Sequence[str]) -> str:
+        """生成 frozen_prefix_guard 模式下未解锁工具拦截提示。"""
+        if meta_tools:
+            joined = " / ".join(meta_tools)
+            return f"Tool '{tool_name}' is locked in the current step. Unlock it via {joined} first."
+        return f"Tool '{tool_name}' is locked in the current step."
+
     def validation_malformed_json(self, raw: object) -> str:
         return (
             f"Arguments are not a valid complete JSON object (raw: {raw!r}). "

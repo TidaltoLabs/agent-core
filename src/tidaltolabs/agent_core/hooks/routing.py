@@ -302,6 +302,8 @@ class DisambiguationRouterHook:
                     router=ctx.llm,
                     slot=self._slot,
                 )
+                if j_res.raw is not None and j_res.raw.usage is not None:
+                    ctx.usage.add_usage(j_res.raw.usage, increment_llm_calls=True)
                 if j_res.outcome == "ok" and j_res.value is not None:
                     if isinstance(j_res.value, (RouteHitlPause, HitlRequestPayload)):
                         return self._to_pause_verdict(turn, mode, ctx, j_res.value)
