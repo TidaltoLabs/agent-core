@@ -67,38 +67,46 @@ def _parse_mcp_sse_response(text: str, expected_id: int | str | None) -> dict[st
     return parsed_objects[-1] if parsed_objects else {}
 
 
+@dataclass(frozen=True, kw_only=True)
+class McpAdapterConfig:
+    """McpToolAdapter 声明式连接与会话配置参数。"""
+
+    modes: Iterable[str] = ()
+    pack: str = "mcp"
+    tool_prefix: str = ""
+    risk_level: ToolRiskLevel = ToolRiskLevel.READ
+    headers_provider: (
+        Callable[[AgentContext | None], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None
+    ) = None
+    timeout_sec: float = 30.0
+    http_client: httpx.AsyncClient | None = None
+    isolate_session_per_user: bool = True
+    max_sessions: int = 512
+
+
 class McpToolAdapter:
     """通用 Streamable HTTP MCP 客户端适配器（支持唯一 RPC ID、多行 SSE 聚合与按用户会话隔离）。"""
 
     def __init__(
         self,
-        *,
         name: str,
         url: str,
-        modes: Iterable[str] = (),
-        pack: str = "mcp",
-        tool_prefix: str = "",
-        risk_level: ToolRiskLevel = ToolRiskLevel.READ,
-        headers_provider: (
-            Callable[[AgentContext | None], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None
-        ) = None,
-        timeout_sec: float = 30.0,
-        http_client: httpx.AsyncClient | None = None,
-        isolate_session_per_user: bool = True,
-        max_sessions: int = 512,
+        *,
+        config: McpAdapterConfig | None = None,
     ) -> None:
+        cfg = config or McpAdapterConfig()
         self._name = name
         self._url = url
-        self._modes = frozenset(modes)
-        self._pack = pack
-        self._tool_prefix = tool_prefix
-        self._risk_level = risk_level
-        self._headers_provider = headers_provider
-        self._timeout_sec = timeout_sec
-        self._external_client = http_client
+        self._modes = frozenset(cfg.modes)
+        self._pack = cfg.pack
+        self._tool_prefix = cfg.tool_prefix
+        self._risk_level = cfg.risk_level
+        self._headers_provider = cfg.headers_provider
+        self._timeout_sec = cfg.timeout_sec
+        self._external_client = cfg.http_client
         self._owned_client: httpx.AsyncClient | None = None
-        self._isolate_session_per_user = isolate_session_per_user
-        self._max_sessions = max(1, int(max_sessions))
+        self._isolate_session_per_user = cfg.isolate_session_per_user
+        self._max_sessions = max(1, int(cfg.max_sessions))
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._id_counter = itertools.count(1)
 

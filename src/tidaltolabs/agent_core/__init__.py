@@ -80,6 +80,7 @@ from tidaltolabs.agent_core.subagent import (
     SubagentArtifactCollector,
     SubagentResult,
     SubagentRunner,
+    SubagentRunnerConfig,
     SubagentSpec,
 )
 from tidaltolabs.agent_core.tools import (
@@ -90,7 +91,7 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
-__version__ = "1.1.0rc1"
+__version__ = "1.1.0rc2"
 
 __all__ = [
     "__version__",
@@ -140,6 +141,7 @@ __all__ = [
     "SubagentArtifactCollector",
     "SubagentResult",
     "SubagentRunner",
+    "SubagentRunnerConfig",
     "SubagentSpec",
     "TextSanitizer",
     "ToolAdapter",

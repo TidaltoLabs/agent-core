@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from tidaltolabs.agent_llm import (
@@ -146,37 +147,45 @@ def validate_tool_arguments(
     return _builtin_validate(schema, args, catalog=cat)
 
 
+@dataclass(frozen=True, kw_only=True)
+class SchemaRepairConfig:
+    """SchemaValidateAndRepairHook 声明式配置参数。"""
+
+    order: int = 10
+    failure_policy: FailurePolicy = "fail_open"
+    max_attempts: int = 3
+    repair_slot: str = "chat.main"
+    enable_repair: bool = True
+    tolerate_name_drift: bool = True
+    max_tokens: int = 2048
+    use_jsonschema: bool = True
+    prompt_catalog: PromptCatalog | None = None
+
+
 class SchemaValidateAndRepairHook:
     """可插拔 BeforeToolHook（默认 order=10，早于 WorkingMemory 和 RiskApproval）：入参校验 + 窄范围修复。"""
 
     def __init__(
         self,
+        config: SchemaRepairConfig | None = None,
         *,
-        order: int = 10,
-        failure_policy: FailurePolicy = "fail_open",
-        max_attempts: int = 3,
-        repair_slot: str = "chat.main",
-        enable_repair: bool = True,
-        tolerate_name_drift: bool = True,
         should_repair: ShouldRepairFn | None = None,
         schema_resolver: SchemaResolverFn | None = None,
         post_repair_validator: PostRepairValidatorFn | None = None,
-        max_tokens: int = 2048,
-        use_jsonschema: bool = True,
-        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
-        self.order = order
-        self.failure_policy: FailurePolicy = failure_policy
-        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
-        self._max_attempts = max(1, int(max_attempts))
-        self._repair_slot = repair_slot
-        self._enable_repair = enable_repair
-        self._tolerate_name_drift = tolerate_name_drift
+        cfg = config or SchemaRepairConfig()
+        self.order = cfg.order
+        self.failure_policy: FailurePolicy = cfg.failure_policy
+        self._catalog: PromptCatalog = cfg.prompt_catalog or DEFAULT_PROMPT_CATALOG
+        self._max_attempts = max(1, int(cfg.max_attempts))
+        self._repair_slot = cfg.repair_slot
+        self._enable_repair = cfg.enable_repair
+        self._tolerate_name_drift = cfg.tolerate_name_drift
         self._should_repair = should_repair
         self._schema_resolver = schema_resolver
         self._post_repair_validator = post_repair_validator
-        self._max_tokens = max(128, int(max_tokens))
-        self._use_jsonschema = use_jsonschema
+        self._max_tokens = max(128, int(cfg.max_tokens))
+        self._use_jsonschema = cfg.use_jsonschema
 
     def _allow_repair(
         self,
@@ -399,3 +408,13 @@ class SchemaValidateAndRepairHook:
                 hint=cat.validation_invalid_hint(call.name, errors),
             )
         return repaired_verdict
+
+
+__all__ = [
+    "PostRepairValidatorFn",
+    "SchemaRepairConfig",
+    "SchemaResolverFn",
+    "SchemaValidateAndRepairHook",
+    "ShouldRepairFn",
+    "validate_tool_arguments",
+]

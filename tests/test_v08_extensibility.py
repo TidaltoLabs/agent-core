@@ -16,6 +16,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import (
@@ -41,6 +42,7 @@ from tidaltolabs.agent_core import (
     RouteContinue,
     RouteDirectAnswer,
     SubagentRunner,
+    SubagentRunnerConfig,
     SubagentSpec,
     ToolCallRequest,
     ToolPauseHitl,
@@ -59,7 +61,7 @@ from tidaltolabs.agent_core.hooks import GuardVerdict, RouteVerdict
 from tidaltolabs.agent_core.policy import AllowAllAccessPolicy, StandardRiskPolicy
 from tidaltolabs.agent_core.state import StepLlmDirective, StepOptionsContext
 from tidaltolabs.agent_core.tool_batch import StepPresentation
-from tidaltolabs.agent_core.validation import SchemaValidateAndRepairHook
+from tidaltolabs.agent_core.validation import SchemaRepairConfig, SchemaValidateAndRepairHook
 
 
 def _make_router(handler: Any) -> tuple[LlmRouter, httpx.AsyncClient]:
@@ -75,7 +77,7 @@ def _make_router(handler: Any) -> tuple[LlmRouter, httpx.AsyncClient]:
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return LlmRouter(cfg, http_client=client), client
+    return LlmRouter(cfg, options=RouterOptions(http_client=client)), client
 
 
 def _sse_text(content: str, *, usage: dict[str, int] | None = None) -> httpx.Response:
@@ -386,7 +388,7 @@ async def test_step_resolvers_micro_compact_callback_stream_synthesis_and_bugfix
         ) -> AfterToolOutcome:
             return AfterToolOutcome(observation_text=res.text, guidance_note="[引导] 下一步可直接收口")
 
-    app.register_hook(SchemaValidateAndRepairHook(order=5, enable_repair=False))
+    app.register_hook(SchemaValidateAndRepairHook(SchemaRepairConfig(order=5, enable_repair=False)))
     app.register_hook(_GuidanceAfter())
 
     persisted_msgs: list[tuple[str, list[str]]] = []
@@ -452,14 +454,16 @@ async def test_subagent_runner_v08_resolvers_and_events() -> None:
 
     registry.register(_ping)
     runner = SubagentRunner(
-        registry=registry,
-        step_options_resolver=lambda _sctx, _m, _c: StepLlmDirective(
-            options=ChatOptions(enable_thinking=False),
-            slot="chat.alt",
-        ),
-        step_presentation_resolver=lambda call, _s, _m, _c: StepPresentation(
-            title=f"子探:{call.arguments.get('target')}",
-            args_summary=dict(call.arguments),
+        registry,
+        config=SubagentRunnerConfig(
+            step_options_resolver=lambda _sctx, _m, _c: StepLlmDirective(
+                options=ChatOptions(enable_thinking=False),
+                slot="chat.alt",
+            ),
+            step_presentation_resolver=lambda call, _s, _m, _c: StepPresentation(
+                title=f"子探:{call.arguments.get('target')}",
+                args_summary=dict(call.arguments),
+            ),
         ),
     )
     mode = ModeSpec(name="m", system_prompt="sys")

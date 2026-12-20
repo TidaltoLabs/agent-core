@@ -11,6 +11,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -21,6 +22,7 @@ from tidaltolabs.agent_core import (
     LoopConfig,
     ModeSpec,
     SubagentRunner,
+    SubagentRunnerConfig,
     SubagentSpec,
     ToolRegistry,
     TurnInput,
@@ -219,7 +221,7 @@ async def test_engine_malformed_draft_retry_and_step5_exception_fallback() -> No
                 },
                 slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
             ),
-            http_client=client,
+            options=RouterOptions(http_client=client),
         )
         app = AgentRuntimeApp(
             llm=router,
@@ -277,7 +279,7 @@ async def test_engine_malformed_draft_retry_and_step5_exception_fallback() -> No
                 },
                 slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
             ),
-            http_client=client2,
+            options=RouterOptions(http_client=client2),
         )
         app2 = AgentRuntimeApp(
             llm=router2,
@@ -334,7 +336,7 @@ async def test_exit_gate_hook_and_subagent_output_guard() -> None:
                 },
                 slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
             ),
-            http_client=dummy_client,
+            options=RouterOptions(http_client=dummy_client),
         )
         ctx = AgentRuntimeApp(llm=dummy_router).create_context(user_id=1, username="u", mode="data")
         verdict = await hook.check_exit("[本轮执行摘要] draft", mode, ctx)
@@ -364,10 +366,10 @@ async def test_exit_gate_hook_and_subagent_output_guard() -> None:
                 },
                 slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
             ),
-            http_client=sub_client,
+            options=RouterOptions(http_client=sub_client),
         )
         app = AgentRuntimeApp(llm=sub_router, prompt_catalog=zh)
-        runner = SubagentRunner(registry=ToolRegistry(), prompt_catalog=zh)
+        runner = SubagentRunner(ToolRegistry(), config=SubagentRunnerConfig(prompt_catalog=zh))
         res = await runner.run(
             SubagentSpec(title="体检核查", goal="核查完成率", max_steps=3),
             mode,

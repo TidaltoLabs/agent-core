@@ -10,6 +10,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -23,7 +24,7 @@ from tidaltolabs.agent_core import (
     ToolSpec,
 )
 from tidaltolabs.agent_core.policy import AllowAllAccessPolicy, StandardRiskPolicy
-from tidaltolabs.agent_core.validation import SchemaValidateAndRepairHook, validate_tool_arguments
+from tidaltolabs.agent_core.validation import SchemaRepairConfig, SchemaValidateAndRepairHook, validate_tool_arguments
 
 
 async def test_schema_validation_builtin_and_side_repair() -> None:
@@ -93,7 +94,7 @@ async def test_schema_validation_builtin_and_side_repair() -> None:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     ctx = AgentContext(
         user_id="u",
         username="u",
@@ -110,7 +111,7 @@ async def test_schema_validation_builtin_and_side_repair() -> None:
         risk_policy=StandardRiskPolicy(),
     )
 
-    hook = SchemaValidateAndRepairHook(max_attempts=3, tolerate_name_drift=True)
+    hook = SchemaValidateAndRepairHook(SchemaRepairConfig(max_attempts=3, tolerate_name_drift=True))
     read_spec = ToolSpec(
         name="query_tasks",
         description="query",
@@ -183,7 +184,7 @@ async def test_schema_post_repair_validator_verdict() -> None:
             )
         )
     )
-    repair_router = LlmRouter(cfg, http_client=repair_client)
+    repair_router = LlmRouter(cfg, options=RouterOptions(http_client=repair_client))
     ctx_rep = AgentContext(
         user_id="u",
         username="u",

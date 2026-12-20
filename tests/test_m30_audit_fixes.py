@@ -21,6 +21,7 @@ from tidaltolabs.agent_core import (
     ModeSpec,
     SubagentResult,
     SubagentRunner,
+    SubagentRunnerConfig,
     SubagentSpec,
     ToolCallRequest,
     ToolProceed,
@@ -32,11 +33,11 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_core.context import compute_tool_args_hash
 from tidaltolabs.agent_core.errors import ToolExecutionError
-from tidaltolabs.agent_core.hooks import IntentGuardHook, OutputSanitizerExitGateHook
+from tidaltolabs.agent_core.hooks import IntentGuardConfig, IntentGuardHook, OutputSanitizerExitGateHook
 from tidaltolabs.agent_core.output_guard import OutputRetryPolicy
 from tidaltolabs.agent_core.policy import AccessPolicy
 from tidaltolabs.agent_core.subagent import PolymorphicSubtaskDispatcher, SubagentFrameProjector
-from tidaltolabs.agent_core.tools import McpToolAdapter
+from tidaltolabs.agent_core.tools import McpAdapterConfig, McpToolAdapter
 
 
 async def test_p1_1_approval_token_revoked_on_tamper_access_denied_and_before_hook_errors() -> None:
@@ -323,7 +324,7 @@ async def test_p1_3_subagent_timeout_e2e_projector_error_and_callback_isolation(
         def finalize(self, _ctx: Any) -> dict[str, Any]:
             return {"partial": True}
 
-    runner = SubagentRunner(registry=app.registry, artifact_collectors=(_Collector(),))
+    runner = SubagentRunner(app.registry, config=SubagentRunnerConfig(artifact_collectors=(_Collector(),)))
     res = await runner.run(
         SubagentSpec(title="timeout_e2e", goal="run slow", timeout_sec=0.08),
         ModeSpec(name="default", system_prompt="sys"),
@@ -429,7 +430,10 @@ async def test_p2_bundle_dispatcher_sse_nan_intent_exit_and_prefix_append() -> N
     async def _boom_fb(_t: Any, _m: Any, _c: Any) -> Any:
         raise RuntimeError("fb boom")
 
-    ig_fc = IntentGuardHook(use_system1=False, llm_fallback=_boom_fb, failure_policy="fail_closed")
+    ig_fc = IntentGuardHook(
+        IntentGuardConfig(use_system1=False, failure_policy="fail_closed"),
+        llm_fallback=_boom_fb,
+    )
     with pytest.raises(RuntimeError, match="fb boom"):
         await ig_fc.evaluate(TurnInput(message="x"), mode, ctx)
 
@@ -460,7 +464,7 @@ async def test_p2_bundle_dispatcher_sse_nan_intent_exit_and_prefix_append() -> N
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text='data: {"no_id": true}\n\n')
 
     mcp_c = httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler))
-    mcp = McpToolAdapter(name="p2", url="http://mcp.local/rpc", http_client=mcp_c)
+    mcp = McpToolAdapter("p2", "http://mcp.local/rpc", config=McpAdapterConfig(http_client=mcp_c))
     assert (await mcp._rpc("tools/call", {}, ctx))["ok"] is True
     sse_mode = "no_id"
     with pytest.raises(ToolExecutionError) as exc_info:

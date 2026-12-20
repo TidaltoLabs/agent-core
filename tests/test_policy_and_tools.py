@@ -27,6 +27,7 @@ from tidaltolabs.agent_core.tools import (
     HttpApiEndpoint,
     HttpApiToolAdapter,
     LocalToolAdapter,
+    McpAdapterConfig,
     McpToolAdapter,
 )
 
@@ -126,11 +127,13 @@ async def test_local_mcp_and_http_adapters_and_registry() -> None:
 
     mcp_client = httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler))
     mcp = McpToolAdapter(
-        name="crm",
-        url="https://crm.local/mcp",
-        tool_prefix="crm_",
-        headers_provider=lambda _ctx: {"X-Tenant": "t1"},
-        http_client=mcp_client,
+        "crm",
+        "https://crm.local/mcp",
+        config=McpAdapterConfig(
+            tool_prefix="crm_",
+            headers_provider=lambda _ctx: {"X-Tenant": "t1"},
+            http_client=mcp_client,
+        ),
     )
     mcp_tools = await mcp.discover_tools(_dummy_ctx())
     assert len(mcp_tools) == 1 and mcp_tools[0].name == "crm_lookup_crm"
@@ -330,7 +333,7 @@ async def test_v04_concurrency_safe_and_mcp_stateful_rehandshake() -> None:
         return httpx.Response(404)
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(stateful_handler))
-    mcp = McpToolAdapter(name="stateful", url="https://mcp.local/rpc", http_client=client)
+    mcp = McpToolAdapter("stateful", "https://mcp.local/rpc", config=McpAdapterConfig(http_client=client))
     ctx = _dummy_ctx()
     specs = await mcp.discover_tools(ctx)
     assert len(specs) == 1

@@ -10,6 +10,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -124,7 +125,7 @@ async def test_three_layer_compaction_and_prefix_preservation() -> None:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.compactor": SlotBinding(slot="chat.compactor", kind="chat", primary="p/c")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     hist = [
         LlmMessage.text("user", "问题" * 20),

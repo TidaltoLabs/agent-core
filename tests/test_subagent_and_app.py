@@ -12,6 +12,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
@@ -104,7 +105,7 @@ async def test_subagent_depth_lock_and_system1_pack_routing() -> None:
                 ),
             },
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     register_systemone_adapter(router)
 
@@ -283,7 +284,7 @@ def test_seamless_overflow_guard_preserves_call_id() -> None:
     import tidaltolabs.agent_core as pkg
     from tidaltolabs.agent_core import CompactionConfig, ContextGovernance
 
-    assert pkg.__version__ == "1.1.0rc1"
+    assert pkg.__version__ == "1.1.0rc2"
 
     # 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=100))
@@ -317,7 +318,7 @@ async def test_seamless_extra_events_hitl_and_realtime_subagent() -> None:
     seen_last_user_texts: list[str] = []
     handler = _make_seamless_mock_handler(seen_last_user_texts)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[arg-type]
-    router = LlmRouter(_make_seamless_router_config(), http_client=client)
+    router = LlmRouter(_make_seamless_router_config(), options=RouterOptions(http_client=client))
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys", risk_policy=StandardRiskPolicy()))
     app.register_hook(RiskApprovalBeforeToolHook())
@@ -456,7 +457,9 @@ async def test_polymorphic_subtask_dispatcher_unique_step_ids() -> None:
         return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "完成汇总"}}]})
 
     poly_client = httpx.AsyncClient(transport=httpx.MockTransport(poly_handler))
-    poly_app = AgentRuntimeApp(llm=LlmRouter(_make_seamless_router_config(), http_client=poly_client))
+    poly_app = AgentRuntimeApp(
+        llm=LlmRouter(_make_seamless_router_config(), options=RouterOptions(http_client=poly_client))
+    )
     poly_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     poly_app.register_tool(sub_metric)
 
@@ -595,7 +598,7 @@ async def test_app_run_turn_per_turn_llm_budget_prefix_override_and_context_hook
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         )
         hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-        return LlmRouter(cfg, http_client=hc), hc
+        return LlmRouter(cfg, options=RouterOptions(http_client=hc)), hc
 
     default_llm, default_hc = _make_router(seen_prompts_main)
     override_llm, override_hc = _make_router(seen_prompts_override)
@@ -693,7 +696,7 @@ async def test_app_without_default_llm_guard_prefix_append_and_async_context_hoo
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-    per_turn_router = LlmRouter(cfg, http_client=hc)
+    per_turn_router = LlmRouter(cfg, options=RouterOptions(http_client=hc))
 
     app_no_llm = AgentRuntimeApp()
     app_no_llm.register_mode(ModeSpec(name="default", system_prompt="DEFAULT_SYS"))
@@ -751,6 +754,7 @@ async def test_subagent_runner_accepts_loop_config_and_preserves_fields() -> Non
         DecisionPipeline,
         LoopConfig,
         SubagentRunner,
+        SubagentRunnerConfig,
         ToolRegistry,
     )
     from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
@@ -764,10 +768,10 @@ async def test_subagent_runner_accepts_loop_config_and_preserves_fields() -> Non
         max_empty_retries=4,
     )
     runner = SubagentRunner(
-        registry=ToolRegistry(),
+        ToolRegistry(),
         compaction=ContextGovernance(),
         pipeline=DecisionPipeline(),
-        loop_config=custom_cfg,
+        config=SubagentRunnerConfig(loop_config=custom_cfg),
     )
     assert runner._loop_config.max_parallel_tools == 7
     assert runner._loop_config.max_empty_retries == 4
@@ -775,14 +779,13 @@ async def test_subagent_runner_accepts_loop_config_and_preserves_fields() -> Non
     assert runner._loop_config.surface_guard is custom_guard
     assert runner._kernel._cfg is custom_cfg
 
-    # 显式传入旧参数时应精准覆盖对应字段，其余字段仍保留 loop_config 值
+    # 显式传入 SubagentRunnerConfig 字段时应精准覆盖对应字段，其余字段仍保留 loop_config 值
     override_retry = OutputRetryPolicy(max_retries=5)
     runner_override = SubagentRunner(
-        registry=ToolRegistry(),
+        ToolRegistry(),
         compaction=ContextGovernance(),
         pipeline=DecisionPipeline(),
-        loop_config=custom_cfg,
-        retry_policy=override_retry,
+        config=SubagentRunnerConfig(loop_config=custom_cfg, retry_policy=override_retry),
     )
     assert runner_override._loop_config.max_parallel_tools == 7
     assert runner_override._loop_config.output_retry_policy is override_retry

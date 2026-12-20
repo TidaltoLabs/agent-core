@@ -7,6 +7,7 @@ import hmac
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from tidaltolabs.agent_llm import DecisionQuestion
@@ -43,6 +44,7 @@ from tidaltolabs.agent_core.hooks.contracts import (
 from tidaltolabs.agent_core.hooks.routing import (
     DeclarativePackRouterHook,
     PackRouterCallback,
+    PackRouterConfig,
     PackRouterHitlResolver,
     PackRouterStateBuilder,
     TimeContextSuffixHook,
@@ -70,45 +72,53 @@ ConflictArbitratorFn = Callable[
 ]
 
 
+@dataclass(frozen=True, kw_only=True)
+class IntentGuardConfig:
+    """IntentGuardHook 声明式配置参数。"""
+
+    order: int = 10
+    blocked_keywords: Sequence[str] = ()
+    fast_allow_hints: Sequence[str] = ()
+    cross_mode_hints: Mapping[str, Sequence[str]] | None = None
+    cross_mode_messages: Mapping[str, str] | None = None
+    refuse_message: str | None = None
+    use_system1: bool = True
+    check_injection_on_fast_allow: bool = True
+    min_confidence: float = 0.85
+    extra_questions: Mapping[str, DecisionQuestion] | None = None
+    failure_policy: FailurePolicy = "fail_open"
+    prompt_catalog: PromptCatalog | None = None
+
+
 class IntentGuardHook:
     """内置前置护栏 Hook：规则快通（可选仍做 prompt_injection 复核）+ 跨模式引导 + System 1 兜底。"""
 
     def __init__(
         self,
+        config: IntentGuardConfig | None = None,
         *,
-        order: int = 10,
-        blocked_keywords: Sequence[str] = (),
-        fast_allow_hints: Sequence[str] = (),
-        cross_mode_hints: Mapping[str, Sequence[str]] | None = None,
-        cross_mode_messages: Mapping[str, str] | None = None,
-        refuse_message: str | None = None,
-        use_system1: bool = True,
-        check_injection_on_fast_allow: bool = True,
-        min_confidence: float = 0.85,
         llm_fallback: GuardFallbackFn | None = None,
-        extra_questions: Mapping[str, DecisionQuestion] | None = None,
         conflict_arbitrator: ConflictArbitratorFn | None = None,
-        failure_policy: FailurePolicy = "fail_open",
-        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
-        self.order = order
-        self.failure_policy: FailurePolicy = failure_policy
-        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
-        self._blocked_keywords = tuple(k.lower() for k in blocked_keywords if k)
-        self._fast_allow_hints = tuple(k.lower() for k in fast_allow_hints if k)
+        cfg = config or IntentGuardConfig()
+        self.order = cfg.order
+        self.failure_policy: FailurePolicy = cfg.failure_policy
+        self._catalog: PromptCatalog = cfg.prompt_catalog or DEFAULT_PROMPT_CATALOG
+        self._blocked_keywords = tuple(k.lower() for k in cfg.blocked_keywords if k)
+        self._fast_allow_hints = tuple(k.lower() for k in cfg.fast_allow_hints if k)
         self._cross_mode_hints: dict[str, tuple[str, ...]] = {
             target: tuple(k.lower() for k in hints if k)
-            for target, hints in (cross_mode_hints or {}).items()
+            for target, hints in (cfg.cross_mode_hints or {}).items()
         }
-        self._cross_mode_messages = dict(cross_mode_messages or {})
+        self._cross_mode_messages = dict(cfg.cross_mode_messages or {})
         self._refuse_message = (
-            refuse_message if refuse_message is not None else self._catalog.guard_default_refuse_message
+            cfg.refuse_message if cfg.refuse_message is not None else self._catalog.guard_default_refuse_message
         )
-        self._use_system1 = use_system1
-        self._check_injection_on_fast_allow = check_injection_on_fast_allow
-        self._min_confidence = min_confidence
+        self._use_system1 = cfg.use_system1
+        self._check_injection_on_fast_allow = cfg.check_injection_on_fast_allow
+        self._min_confidence = cfg.min_confidence
         self._llm_fallback = llm_fallback
-        self._extra_questions = dict(extra_questions or {})
+        self._extra_questions = dict(cfg.extra_questions or {})
         self._conflict_arbitrator = conflict_arbitrator
 
     async def evaluate(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
@@ -499,9 +509,11 @@ __all__ = [
     "ConflictArbitratorFn",
     "DeclarativePackRouterHook",
     "GuardFallbackFn",
+    "IntentGuardConfig",
     "IntentGuardHook",
     "OutputSanitizerExitGateHook",
     "PackRouterCallback",
+    "PackRouterConfig",
     "PackRouterHitlResolver",
     "PackRouterStateBuilder",
     "RiskApprovalBeforeToolHook",

@@ -12,6 +12,7 @@ from tidaltolabs.agent_core.subagent.runner import (
     SubagentArtifactCollector,
     SubagentResult,
     SubagentRunner,
+    SubagentRunnerConfig,
     SubagentSpec,
 )
 
@@ -22,6 +23,7 @@ __all__ = [
     "SubagentFrameProjector",
     "SubagentResult",
     "SubagentRunner",
+    "SubagentRunnerConfig",
     "SubagentSpec",
     "SubtaskCustomHandler",
 ]

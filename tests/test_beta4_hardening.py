@@ -12,6 +12,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -27,6 +28,7 @@ from tidaltolabs.agent_core import (
     LoopConfig,
     ModeSpec,
     SubagentRunner,
+    SubagentRunnerConfig,
     SubagentSpec,
     ToolResult,
     TurnFinalizeOutcome,
@@ -68,7 +70,7 @@ def _build_router(handler: Any) -> LlmRouter:
                 "chat.compactor": SlotBinding(slot="chat.compactor", kind="chat", primary="p/cmp"),
             },
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
 
 
@@ -240,7 +242,7 @@ async def test_compaction_tier1_tier2_toggles_and_tier2_error_latch() -> None:
                 "sdef": SlotBinding(slot="sdef", kind="chat", primary="p/privdef"),
             },
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
     priv_app = AgentRuntimeApp(llm=priv_router)
     priv_mode = ModeSpec(name="default", system_prompt="sys")
@@ -408,9 +410,11 @@ async def test_subagent_cancel_inheritance_emit_phase_flag_and_hitl_revise_direc
         emitted.append((ev, data))
 
     runner_no_phase = SubagentRunner(
-        registry=app.registry,
-        emit_phase_changed=False,
-        prompt_catalog=DefaultZhPromptCatalog(),
+        app.registry,
+        config=SubagentRunnerConfig(
+            emit_phase_changed=False,
+            prompt_catalog=DefaultZhPromptCatalog(),
+        ),
     )
     res_ok = await runner_no_phase.run(
         SubagentSpec(title="测试子代理", goal="总结", system_prompt="sys"),

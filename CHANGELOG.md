@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## [1.1.0-rc.2] - 2026-12-20
+
+### 破坏性变更
+- **规整五个 `>= 10` 参公开类构造器为声明式 Config 对象（零旧扁平兼容参数）**：
+  - `IntentGuardHook(config: IntentGuardConfig | None = None, *, llm_fallback=None, conflict_arbitrator=None)`，新增 `IntentGuardConfig`（`tidaltolabs.agent_core.hooks`）；
+  - `SchemaValidateAndRepairHook(config: SchemaRepairConfig | None = None, *, should_repair=None, schema_resolver=None, post_repair_validator=None)`，新增 `SchemaRepairConfig`（`tidaltolabs.agent_core.validation`）；
+  - `SubagentRunner(registry, compaction=None, pipeline=None, kernel=None, *, config: SubagentRunnerConfig | None = None)`，新增 `SubagentRunnerConfig`（`tidaltolabs.agent_core.subagent` 与顶层导出）；
+  - `McpToolAdapter(name, url, *, config: McpAdapterConfig | None = None)`，新增 `McpAdapterConfig`（`tidaltolabs.agent_core.tools`）；
+  - `DeclarativePackRouterHook(pack_questions, *, config: PackRouterConfig | None = None)`，新增 `PackRouterConfig`（`tidaltolabs.agent_core.hooks`）。
+
+### 新增与优化
+- **`TimeContextSuffixHook` 挂载自动继承语种**：`locale` 默认值改为 `None`（独立构造仍默认英文中性 `DEFAULT_PROMPT_CATALOG`），新增 `bind_prompt_catalog(catalog)`；`AgentRuntimeApp.register_hook(...)` 挂载未显式指定 `locale`/`prompt_catalog` 的 `TimeContextSuffixHook` 时自动绑定控制平面 `PromptCatalog`。
+- **锁步升版**：对齐 `tidaltolabs-agent-protocol` 与 `tidaltolabs-agent-llm` 依赖下界至 `>=1.1.0rc2,<2.0`，升版至 `1.1.0rc2`。
+
 ## [1.1.0-rc.1] - 2026-12-19
 
 ### M35a 增量重构与加固

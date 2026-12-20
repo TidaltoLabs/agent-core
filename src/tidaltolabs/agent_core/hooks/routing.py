@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -20,6 +21,21 @@ PackRouterStateBuilder = Callable[[TurnInput, ModeSpec, AgentContext], Mapping[s
 PackRouterCallback = Callable[[AgentContext, list[str], dict[str, float], bool], None]
 
 
+@dataclass(frozen=True, kw_only=True)
+class PackRouterConfig:
+    """DeclarativePackRouterHook 声明式配置参数。"""
+
+    core_packs: Sequence[str] = ("core",)
+    all_packs: Sequence[str] | None = None
+    threshold: float = 0.25
+    slot: str = "decision.router"
+    order: int = 20
+    hitl_pack_resolver: PackRouterHitlResolver | None = None
+    state_builder: PackRouterStateBuilder | None = None
+    on_routed: PackRouterCallback | None = None
+    failure_policy: FailurePolicy = "fail_open"
+
+
 class DeclarativePackRouterHook:
     """声明式 System 1 N-Pack 语义路由 Hook（Fail-Open，HITL 续跑自动跳过）。"""
 
@@ -27,30 +43,23 @@ class DeclarativePackRouterHook:
         self,
         pack_questions: Mapping[str, DecisionQuestion],
         *,
-        core_packs: Sequence[str] = ("core",),
-        all_packs: Sequence[str] | None = None,
-        threshold: float = 0.25,
-        slot: str = "decision.router",
-        order: int = 20,
-        hitl_pack_resolver: PackRouterHitlResolver | None = None,
-        state_builder: PackRouterStateBuilder | None = None,
-        on_routed: PackRouterCallback | None = None,
-        failure_policy: FailurePolicy = "fail_open",
+        config: PackRouterConfig | None = None,
     ) -> None:
-        self.order = order
-        self.failure_policy: FailurePolicy = failure_policy
+        cfg = config or PackRouterConfig()
+        self.order = cfg.order
+        self.failure_policy: FailurePolicy = cfg.failure_policy
         self._pack_questions = dict(pack_questions)
-        self._core_packs = tuple(core_packs)
-        if all_packs is not None:
-            self._all_packs = self._dedup_packs(all_packs)
+        self._core_packs = tuple(cfg.core_packs)
+        if cfg.all_packs is not None:
+            self._all_packs = self._dedup_packs(cfg.all_packs)
         else:
             self._all_packs = self._dedup_packs([*self._core_packs, *self._pack_questions.keys()])
         self._allowed_set = set(self._all_packs)
-        self._threshold = float(threshold)
-        self._slot = slot
-        self._hitl_pack_resolver = hitl_pack_resolver
-        self._state_builder = state_builder
-        self._on_routed = on_routed
+        self._threshold = float(cfg.threshold)
+        self._slot = cfg.slot
+        self._hitl_pack_resolver = cfg.hitl_pack_resolver
+        self._state_builder = cfg.state_builder
+        self._on_routed = cfg.on_routed
 
     @staticmethod
     def _dedup_packs(packs: Sequence[str]) -> list[str]:
@@ -138,7 +147,7 @@ class TimeContextSuffixHook:
         *,
         order: int = 90,
         timezone_name: str = "UTC",
-        locale: Literal["en", "zh"] = "en",
+        locale: Literal["en", "zh"] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         failure_policy: FailurePolicy = "fail_open",
         prompt_catalog: PromptCatalog | None = None,
@@ -146,7 +155,8 @@ class TimeContextSuffixHook:
         self.order = order
         self.failure_policy: FailurePolicy = failure_policy
         self._timezone_name = timezone_name
-        self._locale = locale
+        self._explicit_locale: Literal["en", "zh"] | None = locale
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
         self._now_fn = now_fn
         if prompt_catalog is not None:
             self._catalog: PromptCatalog = prompt_catalog
@@ -154,6 +164,11 @@ class TimeContextSuffixHook:
             self._catalog = DefaultZhPromptCatalog()
         else:
             self._catalog = DEFAULT_PROMPT_CATALOG
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定语种或提示词目录时，自动绑定控制平面的 PromptCatalog。"""
+        if self._explicit_catalog is None and self._explicit_locale is None:
+            self._catalog = catalog
 
     def build_block(self) -> str:
         """构造精确到天的日期与本周日历对照文本。"""
@@ -181,3 +196,13 @@ class TimeContextSuffixHook:
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
         return RouteContinue(user_directives=[self.build_block()])
+
+
+__all__ = [
+    "DeclarativePackRouterHook",
+    "PackRouterCallback",
+    "PackRouterConfig",
+    "PackRouterHitlResolver",
+    "PackRouterStateBuilder",
+    "TimeContextSuffixHook",
+]

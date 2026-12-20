@@ -13,6 +13,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -44,7 +45,7 @@ def _build_router(handler: Any) -> LlmRouter:
                 "chat.subagent": SlotBinding(slot="chat.subagent", kind="chat", primary="p/chat"),
             },
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
 
 

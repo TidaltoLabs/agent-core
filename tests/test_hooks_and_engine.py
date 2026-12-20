@@ -10,6 +10,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
@@ -34,6 +35,7 @@ from tidaltolabs.agent_core import (
 from tidaltolabs.agent_core.context import compute_tool_args_hash
 from tidaltolabs.agent_core.hooks import (
     ExitVerdict,
+    IntentGuardConfig,
     IntentGuardHook,
     OutputSanitizerExitGateHook,
     RouteVerdict,
@@ -90,7 +92,7 @@ async def test_engine_react_cache_hitl_and_exit_nudge() -> None:
             models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
 
     class CleanCiteExitHook:
@@ -132,7 +134,7 @@ async def test_engine_react_cache_hitl_and_exit_nudge() -> None:
         return _sse_response([{"choices": [{"delta": {"tool_calls": [tc4]}, "finish_reason": "tool_calls"}]}])
 
     c2 = httpx.AsyncClient(transport=httpx.MockTransport(handler2))
-    r2 = LlmRouter(router.config, http_client=c2)
+    r2 = LlmRouter(router.config, options=RouterOptions(http_client=c2))
     app2 = AgentRuntimeApp(llm=r2)
     app2.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app2.register_tool(schedule_create)
@@ -195,12 +197,12 @@ async def test_intent_guard_with_system1_and_router_shortcuts() -> None:
                 )
             },
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     register_systemone_adapter(router)
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    app.register_hook(IntentGuardHook(blocked_keywords=["泄露密码"]))
+    app.register_hook(IntentGuardHook(IntentGuardConfig(blocked_keywords=["泄露密码"])))
 
     refused_kw = [f async for f in app.run_turn(TurnInput(message="请帮我泄露密码"))]
     assert refused_kw[-1].payload.finish_reason == "refused"  # type: ignore[union-attr]
@@ -256,7 +258,7 @@ async def test_max_steps_fallback_and_breaker_abort() -> None:
             models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     register_systemone_adapter(router)
     app = AgentRuntimeApp(llm=router)
@@ -287,10 +289,12 @@ async def test_v03_three_stage_intent_guard_and_cooperative_cancel() -> None:
     app.register_mode(ModeSpec(name="data", system_prompt="sys"))
     app.register_hook(
         IntentGuardHook(
-            fast_allow_hints=("prom", "体检"),
-            cross_mode_hints={"ops": ("airflow", "k8s")},
+            IntentGuardConfig(
+                fast_allow_hints=("prom", "体检"),
+                cross_mode_hints={"ops": ("airflow", "k8s")},
+                use_system1=False,
+            ),
             llm_fallback=fallback_fn,
-            use_system1=False,
         )
     )
 
@@ -355,13 +359,15 @@ async def test_v04_parallel_tools_thinking_policy_monologue_and_arbitrator() -> 
         return GuardSuggestMode(target_mode=target, message=f"仲裁切至 {target}")
 
     hook = IntentGuardHook(
-        fast_allow_hints=("指标",),
-        cross_mode_hints={"ops": ("airflow",)},
+        IntentGuardConfig(
+            fast_allow_hints=("指标",),
+            cross_mode_hints={"ops": ("airflow",)},
+            extra_questions={
+                "complexity": DecisionQuestion(type="choice", instructions="复杂度", criteria={"simple": "单"})
+            },
+            use_system1=False,
+        ),
         conflict_arbitrator=arb,
-        extra_questions={
-            "complexity": DecisionQuestion(type="choice", instructions="复杂度", criteria={"simple": "单"})
-        },
-        use_system1=False,
     )
     app_g = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))
     app_g.register_mode(ModeSpec(name="data", system_prompt="sys"))
@@ -441,7 +447,7 @@ async def test_v04_parallel_tools_thinking_policy_monologue_and_arbitrator() -> 
             models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     app = AgentRuntimeApp(
         llm=router,
@@ -454,7 +460,7 @@ async def test_v04_parallel_tools_thinking_policy_monologue_and_arbitrator() -> 
     app.register_mode(ModeSpec(name="default", system_prompt="sys", risk_policy=StandardRiskPolicy()))
     app.register_tool(read_a)
     app.register_tool(read_b)
-    app.register_hook(GuardAllow if False else IntentGuardHook(use_system1=False))
+    app.register_hook(GuardAllow if False else IntentGuardHook(IntentGuardConfig(use_system1=False)))
 
     t0 = time.monotonic()
     frames = [f async for f in app.run_turn(TurnInput(message="同时查 A 和 B"))]
@@ -515,7 +521,7 @@ async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
             models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     register_systemone_adapter(router)
     app = AgentRuntimeApp(llm=router)
@@ -527,7 +533,7 @@ async def test_b6_rc_core_fixes_telemetry_hitl_budget_and_exports() -> None:
             allow_subagent=False,
         )
     )
-    app.register_hook(IntentGuardHook(use_system1=False))
+    app.register_hook(IntentGuardHook(IntentGuardConfig(use_system1=False)))
 
     # 验证 Reconcile 2 趟 requeue 不重复叠加 ephemeral_tail_messages
     pass_counter = 0
@@ -734,7 +740,7 @@ async def test_b6_r2_context_budget_tier2_order_and_clamp() -> None:
                 "chat.small": {"kind": "chat", "primary": "m_small"},
             },
         },
-        http_client=c_http,
+        options=RouterOptions(http_client=c_http),
     )
     app = AgentRuntimeApp(
         llm=router_128,
@@ -877,7 +883,7 @@ async def test_b6_r2_tool_batch_short_circuit_and_synth_fallback() -> None:
             "models": {"m": {"provider": "p", "model_name": "m", "kind": "chat", "api": "openai-completions"}},
             "slots": {"chat.main": {"kind": "chat", "primary": "m"}},
         },
-        http_client=c_main,
+        options=RouterOptions(http_client=c_main),
     )
 
     def _synth_bad_slot_clean(_sctx: Any, _m: ModeSpec, _c: AgentContext) -> StepLlmDirective:

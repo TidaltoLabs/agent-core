@@ -15,6 +15,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
@@ -37,7 +38,7 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 from tidaltolabs.agent_core.compaction import ensure_tool_call_pairing
-from tidaltolabs.agent_core.hooks import DeclarativePackRouterHook
+from tidaltolabs.agent_core.hooks import DeclarativePackRouterHook, PackRouterConfig
 from tidaltolabs.agent_core.policy import AllowAllAccessPolicy, StandardRiskPolicy
 from tidaltolabs.agent_core.sanitizer import fenced_block, sanitize_untrusted_line, strip_tag_characters
 
@@ -164,7 +165,7 @@ async def test_declarative_pack_router_hook_and_fail_open() -> None:
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     register_systemone_adapter(router)
     hook = DeclarativePackRouterHook(
         {
@@ -172,8 +173,7 @@ async def test_declarative_pack_router_hook_and_fail_open() -> None:
             "report": DecisionQuestion(type="noul", instructions="是否涉及日报？"),
             "issue": DecisionQuestion(type="noul", instructions="是否涉及议题？"),
         },
-        core_packs=("core",),
-        threshold=0.25,
+        config=PackRouterConfig(core_packs=("core",), threshold=0.25),
     )
     mode = ModeSpec(name="m", system_prompt="sys", access_policy=AllowAllAccessPolicy(), risk_policy=ReadOnlyPolicy())
 
@@ -275,7 +275,7 @@ async def test_progressive_pack_engine_callbacks_and_ui_contract() -> None:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     register_systemone_adapter(router)
 
     app = AgentRuntimeApp(llm=router)
@@ -380,7 +380,7 @@ async def test_engine_cancel_fills_unhandled_tool_calls() -> None:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     register_systemone_adapter(router)
     registry = ToolRegistry()
     executed = 0

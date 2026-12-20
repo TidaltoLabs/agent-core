@@ -21,7 +21,7 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 from tidaltolabs.agent_core.disclosure import ProgressiveDisclosureHook, create_search_tools_spec
-from tidaltolabs.agent_core.tools import HttpApiEndpoint, HttpApiToolAdapter, McpToolAdapter
+from tidaltolabs.agent_core.tools import HttpApiEndpoint, HttpApiToolAdapter, McpAdapterConfig, McpToolAdapter
 
 
 async def test_mcp_concurrent_single_handshake_and_session_isolation() -> None:
@@ -56,10 +56,12 @@ async def test_mcp_concurrent_single_handshake_and_session_isolation() -> None:
     router = make_router(lambda _r: make_sse_text("ok"))
     mcp_client = httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler))
     mcp = McpToolAdapter(
-        name="s",
-        url="http://mcp.local/rpc",
-        http_client=mcp_client,
-        headers_provider=lambda c: {"X-User-Id": str(c.user_id if c else "1")},
+        "s",
+        "http://mcp.local/rpc",
+        config=McpAdapterConfig(
+            http_client=mcp_client,
+            headers_provider=lambda c: {"X-User-Id": str(c.user_id if c else "1")},
+        ),
     )
     ctx_u1 = make_context(router, user_id=1, username="u1", mode="d")
     ctx_u2 = make_context(router, user_id=2, username="u2", mode="d")
@@ -90,7 +92,7 @@ async def test_mcp_notifications_initialized_failure_rolls_back_state() -> None:
     router = make_router(lambda _r: make_sse_text("ok"))
     ctx = make_context(router, user_id=1, username="u", mode="missing_mode")
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    mcp = McpToolAdapter(name="b", url="http://mcp.local/rpc", http_client=client, max_sessions=2)
+    mcp = McpToolAdapter("b", "http://mcp.local/rpc", config=McpAdapterConfig(http_client=client, max_sessions=2))
     with pytest.raises(Exception, match="notifications/initialized"):
         await mcp._rpc("tools/call", {}, ctx)
     state = mcp._scope_state(mcp._scope_key(ctx))
@@ -131,7 +133,7 @@ async def test_mcp_multiline_sse_aggregation_and_strict_id_mismatch() -> None:
     router = make_router(lambda _r: make_sse_text("ok"))
     ctx = make_context(router, user_id=7, username="u7", mode="d")
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    mcp = McpToolAdapter(name="sse_m", url="http://mcp.local/rpc", http_client=client)
+    mcp = McpToolAdapter("sse_m", "http://mcp.local/rpc", config=McpAdapterConfig(http_client=client))
     res = await mcp._rpc("tools/call", {"name": "x"}, ctx)
     assert res["content"][0]["text"] == "ok"
 

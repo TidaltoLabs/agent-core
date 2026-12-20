@@ -212,6 +212,20 @@ class SubagentResult:
     artifacts: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, kw_only=True)
+class SubagentRunnerConfig:
+    """SubagentRunner 声明式运行配置参数。"""
+
+    retry_policy: OutputRetryPolicy | None = None
+    surface_guard: OutputSurfaceGuard | None = None
+    step_options_resolver: StepOptionsResolver | None = None
+    step_presentation_resolver: StepPresentationResolver | None = None
+    loop_config: LoopConfig | None = None
+    emit_phase_changed: bool = True
+    artifact_collectors: Sequence[SubagentArtifactCollector] = ()
+    prompt_catalog: PromptCatalog | None = None
+
+
 class SubagentRunner:
     """深度硬锁定为 1 的同构隔离 Subagent 执行器，复用 `ReconcileLoopKernel` 驱动每步执行。"""
 
@@ -219,54 +233,48 @@ class SubagentRunner:
 
     def __init__(
         self,
-        *,
         registry: ToolRegistry,
         compaction: ContextGovernance | None = None,
         pipeline: DecisionPipeline | None = None,
-        retry_policy: OutputRetryPolicy | None = None,
-        surface_guard: OutputSurfaceGuard | None = None,
-        step_options_resolver: StepOptionsResolver | None = None,
-        step_presentation_resolver: StepPresentationResolver | None = None,
-        loop_config: LoopConfig | None = None,
         kernel: ReconcileLoopKernel | None = None,
-        emit_phase_changed: bool = True,
-        artifact_collectors: Sequence[SubagentArtifactCollector] = (),
-        prompt_catalog: PromptCatalog | None = None,
+        *,
+        config: SubagentRunnerConfig | None = None,
     ) -> None:
+        cfg = config or SubagentRunnerConfig()
         self._registry = registry
         self._catalog: PromptCatalog = (
-            prompt_catalog
-            or (loop_config.prompt_catalog if loop_config is not None else None)
+            cfg.prompt_catalog
+            or (cfg.loop_config.prompt_catalog if cfg.loop_config is not None else None)
             or (compaction.prompt_catalog if compaction is not None else None)
             or DEFAULT_PROMPT_CATALOG
         )
         self._compaction = compaction or ContextGovernance(prompt_catalog=self._catalog)
         self._pipeline = pipeline or DecisionPipeline(prompt_catalog=self._catalog)
-        self._emit_phase_changed = emit_phase_changed
-        self._artifact_collectors = tuple(artifact_collectors)
-        if loop_config is not None:
+        self._emit_phase_changed = cfg.emit_phase_changed
+        self._artifact_collectors = tuple(cfg.artifact_collectors)
+        if cfg.loop_config is not None:
             overrides: dict[str, Any] = {}
-            if retry_policy is not None:
-                overrides["output_retry_policy"] = retry_policy
-            if surface_guard is not None:
-                overrides["surface_guard"] = surface_guard
-            if step_options_resolver is not None:
-                overrides["step_options_resolver"] = step_options_resolver
-            if step_presentation_resolver is not None:
-                overrides["step_presentation_resolver"] = step_presentation_resolver
-            if prompt_catalog is not None and loop_config.prompt_catalog is not prompt_catalog:
+            if cfg.retry_policy is not None:
+                overrides["output_retry_policy"] = cfg.retry_policy
+            if cfg.surface_guard is not None:
+                overrides["surface_guard"] = cfg.surface_guard
+            if cfg.step_options_resolver is not None:
+                overrides["step_options_resolver"] = cfg.step_options_resolver
+            if cfg.step_presentation_resolver is not None:
+                overrides["step_presentation_resolver"] = cfg.step_presentation_resolver
+            if cfg.prompt_catalog is not None and cfg.loop_config.prompt_catalog is not cfg.prompt_catalog:
                 overrides["prompt_catalog"] = self._catalog
-            self._loop_config = replace(loop_config, **overrides) if overrides else loop_config
+            self._loop_config = replace(cfg.loop_config, **overrides) if overrides else cfg.loop_config
             self._retry_policy = self._loop_config.output_retry_policy
             self._surface_guard = self._loop_config.surface_guard
         else:
-            self._retry_policy = retry_policy or OutputRetryPolicy(max_retries=1, prompt_catalog=self._catalog)
-            self._surface_guard = surface_guard or OutputSurfaceGuard(prompt_catalog=self._catalog)
+            self._retry_policy = cfg.retry_policy or OutputRetryPolicy(max_retries=1, prompt_catalog=self._catalog)
+            self._surface_guard = cfg.surface_guard or OutputSurfaceGuard(prompt_catalog=self._catalog)
             self._loop_config = LoopConfig(
                 output_retry_policy=self._retry_policy,
                 surface_guard=self._surface_guard,
-                step_options_resolver=step_options_resolver,
-                step_presentation_resolver=step_presentation_resolver,
+                step_options_resolver=cfg.step_options_resolver,
+                step_presentation_resolver=cfg.step_presentation_resolver,
                 prompt_catalog=self._catalog,
             )
         self._kernel = kernel or ReconcileLoopKernel(

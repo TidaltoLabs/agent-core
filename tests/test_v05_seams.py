@@ -7,7 +7,7 @@ import json
 
 import httpx
 import pytest
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload
 
 from tidaltolabs.agent_core import (
@@ -108,7 +108,7 @@ async def test_concurrency_group_limits_serialize_db_tools_and_parallelize_other
             models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     app = AgentRuntimeApp(
         llm=router,
@@ -189,7 +189,7 @@ async def test_after_tool_retry_warn_masked_and_post_hitl_pause() -> None:
             models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys", risk_policy=StandardRiskPolicy()))

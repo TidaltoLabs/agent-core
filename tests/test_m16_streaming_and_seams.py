@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import InvalidTransitionError
 
 from tidaltolabs.agent_core import (
@@ -73,7 +73,7 @@ async def test_emitted_task_uids_dedupe_and_terminal_phase_override() -> None:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=http_client,
+        options=RouterOptions(http_client=http_client),
     )
 
     class _ParkAndDedupeFinalizer:
@@ -139,7 +139,7 @@ async def test_emitted_task_uids_dedupe_and_terminal_phase_override() -> None:
     assert getattr(done_frames[0].payload, "telemetry", {}).get("phase") == "parked_hitl"
 
     # 非法终态覆写（如退回 ingress）必须受 ALLOWED_TRANSITIONS 严格拦截，且先校验不泄露半截终结器事件
-    bad_app = AgentRuntimeApp(llm=LlmRouter(router.config, http_client=http_client))
+    bad_app = AgentRuntimeApp(llm=LlmRouter(router.config, options=RouterOptions(http_client=http_client)))
     bad_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     bad_app.register_hook(_ParkAndDedupeFinalizer("ingress"))
     leaked_frames: list[object] = []

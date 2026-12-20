@@ -14,6 +14,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import DonePayload, TransitionRecord
@@ -51,7 +52,7 @@ from tidaltolabs.agent_core.policy import StandardRiskPolicy
 from tidaltolabs.agent_core.reconcilers import RECONCILER_ORDER_CUSTOM_DEFAULT
 from tidaltolabs.agent_core.state import ReconcileResult
 from tidaltolabs.agent_core.tool_graph import annotate_tool_parameters, build_tool_graph, rank_tools
-from tidaltolabs.agent_core.validation import SchemaValidateAndRepairHook
+from tidaltolabs.agent_core.validation import SchemaRepairConfig, SchemaValidateAndRepairHook
 
 
 def _make_sse_response(chunks: list[dict[str, Any]]) -> httpx.Response:
@@ -67,7 +68,7 @@ def _make_router(handler: Any) -> tuple[httpx.AsyncClient, LlmRouter]:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=client,
+        options=RouterOptions(http_client=client),
     )
     return client, router
 
@@ -308,6 +309,28 @@ async def test_time_context_hook_failure_policy_and_reconciler_tier3() -> None:
     hook_en = TimeContextSuffixHook(now_fn=lambda: fixed_dt, locale="en")
     assert "Today: 2026-12-16 (Wed)" in hook_en.build_block()
 
+    # 未显式指定 locale/prompt_catalog：独立构造默认英文中性
+    hook_standalone = TimeContextSuffixHook(now_fn=lambda: fixed_dt)
+    assert "Today: 2026-12-16 (Wed)" in hook_standalone.build_block()
+
+    # 挂载到中文 prompt_catalog 控制平面后自动继承中文
+    zh_app = AgentRuntimeApp(prompt_catalog=DefaultZhPromptCatalog())
+    hook_auto = TimeContextSuffixHook(now_fn=lambda: fixed_dt)
+    zh_app.register_hook(hook_auto)
+    assert "今天：2026-12-16（周三）" in hook_auto.build_block()
+
+    # 显式传 locale="en" 不被中文 app 覆盖
+    hook_keep_en = TimeContextSuffixHook(now_fn=lambda: fixed_dt, locale="en")
+    zh_app.register_hook(hook_keep_en)
+    assert "Today: 2026-12-16 (Wed)" in hook_keep_en.build_block()
+
+    # 显式传 prompt_catalog 不被中文 app 覆盖
+    from tidaltolabs.agent_core import DefaultEnPromptCatalog
+
+    hook_keep_cat = TimeContextSuffixHook(now_fn=lambda: fixed_dt, prompt_catalog=DefaultEnPromptCatalog())
+    zh_app.register_hook(hook_keep_cat)
+    assert "Today: 2026-12-16 (Wed)" in hook_keep_cat.build_block()
+
     # DecisionPipeline failure_policy 隔离测试
     pipeline = DecisionPipeline()
 
@@ -453,7 +476,7 @@ async def test_validation_and_egress_with_post_validator() -> None:
     async def _post_val(_c: Any, cand: dict[str, Any], _s: Any, _x: Any) -> str | None:
         return "x 必须 > 0" if int(cand.get("x", 0)) <= 0 else None
 
-    hook = SchemaValidateAndRepairHook(max_attempts=2, post_repair_validator=_post_val)
+    hook = SchemaValidateAndRepairHook(SchemaRepairConfig(max_attempts=2), post_repair_validator=_post_val)
     spec = await create_simple_tool()
     ctx = AgentContext(user_id=1, username="u", mode="m", principal=None, conversation_uid="c", run_id="r", llm=router)
     mode = ModeSpec(name="m", system_prompt="sys", risk_policy=StandardRiskPolicy())

@@ -23,7 +23,7 @@ from tidaltolabs.agent_core.disclosure import (
     create_search_tools_spec,
 )
 from tidaltolabs.agent_core.errors import CoreError
-from tidaltolabs.agent_core.hooks import DecisionPipeline
+from tidaltolabs.agent_core.hooks import DecisionPipeline, TimeContextSuffixHook
 from tidaltolabs.agent_core.kernel import ReconcileLoopKernel
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
@@ -36,7 +36,7 @@ from tidaltolabs.agent_core.state import (
     TransitionListener,
     TurnSpec,
 )
-from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentSpec
+from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentRunnerConfig, SubagentSpec
 from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph
 from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec, local_tool
 
@@ -193,9 +193,11 @@ class AgentRuntimeApp:
             registry=self.registry,
             compaction=self.compaction,
             pipeline=self.pipeline,
-            loop_config=eff_loop_cfg,
             kernel=self.kernel,
-            prompt_catalog=self._catalog,
+            config=SubagentRunnerConfig(
+                loop_config=eff_loop_cfg,
+                prompt_catalog=self._catalog,
+            ),
         )
         self._modes: dict[str, ModeSpec] = {}
         self._adapters: list[ToolAdapter] = []
@@ -272,7 +274,9 @@ class AgentRuntimeApp:
         return count
 
     def register_hook(self, hook: Any) -> None:
-        """挂载 System 0 决策点 Hook。"""
+        """挂载 System 0 决策点 Hook；未显式指定语种的 TimeContextSuffixHook 自动继承当前目录。"""
+        if isinstance(hook, TimeContextSuffixHook):
+            hook.bind_prompt_catalog(self._catalog)
         self.pipeline.register(hook)
 
     def register_reconciler(self, reconciler: StateReconciler) -> None:

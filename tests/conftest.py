@@ -13,6 +13,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
@@ -167,7 +168,7 @@ def make_router(
 
     cfg = LlmKitConfig(providers=eff_providers, models=eff_models, slots=eff_slots)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     if enable_systemone:
         register_systemone_adapter(router)
     _CREATED_ROUTERS.append(router)
