@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import pathlib
 import re
 import sys
@@ -20,6 +22,30 @@ def _semver_to_pep440(tag: str) -> str | None:
     if pre_kind is None:
         return base
     return f"{base}{_PRE_MAP[pre_kind]}{pre_num}"
+
+
+def _read_init_version(init_path: pathlib.Path) -> str | None:
+    """从包入口 __init__.py 的 AST 中提取顶层字符串常量 __version__。"""
+    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == "__version__"
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            return stmt.value.value.strip()
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "__version__"
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            return stmt.value.value.strip()
+    return None
 
 
 def main() -> int:
@@ -48,14 +74,42 @@ def main() -> int:
         )
         return 1
 
+    init_path = pathlib.Path("src/tidaltolabs/agent_core/__init__.py")
+    if not init_path.exists():
+        print(f"Missing {init_path}", file=sys.stderr)
+        return 1
+    init_version = _read_init_version(init_path)
+    if init_version != expected_pep440:
+        print(
+            f"Version mismatch: tag={tag!r} expects {expected_pep440!r}, "
+            f"but {init_path} __version__ has {init_version!r}",
+            file=sys.stderr,
+        )
+        return 1
+
+    map_path = pathlib.Path("src/tidaltolabs/agent_core/migration_map.json")
+    if not map_path.exists():
+        print(f"Missing {map_path}", file=sys.stderr)
+        return 1
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    map_version = str(map_data.get("version", "")).strip()
+    if map_version != expected_pep440:
+        print(
+            f"Version mismatch: tag={tag!r} expects {expected_pep440!r}, "
+            f"but {map_path} version has {map_version!r}",
+            file=sys.stderr,
+        )
+        return 1
+
     changelog_path = pathlib.Path("CHANGELOG.md")
     if not changelog_path.exists():
         print("Missing CHANGELOG.md", file=sys.stderr)
         return 1
 
     changelog = changelog_path.read_text(encoding="utf-8")
+    ver_alt = f"(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})"
     pattern = re.compile(
-        rf"^##\s+\[?(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})\]?.*?\n(.*?)(?=^##\s+|\Z)",
+        rf"^##\s+(?:\[{ver_alt}\](?=\s|$|[(:])|{ver_alt}(?=\s|$))[^\n]*\n(.*?)(?=^##\s+|\Z)",
         re.MULTILINE | re.DOTALL,
     )
     match = pattern.search(changelog)

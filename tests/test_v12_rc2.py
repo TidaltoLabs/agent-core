@@ -140,7 +140,7 @@ def test_p2_2_register_hook_returns_cloned_effective_hook() -> None:
 
 def test_p2_3_top_level_exports_and_agent_kit_profile_factories() -> None:
     """P2-3：顶层导出 LocaleProfile/AgentKitProfile，以及 3 个新工厂方法与显式覆写优先级。"""
-    assert agent_core_pkg.__version__ == "1.2.0rc2"
+    assert agent_core_pkg.__version__ == "1.2.0rc3"
     assert "LocaleProfile" in agent_core_pkg.__all__
     assert "AgentKitProfile" in agent_core_pkg.__all__
     assert agent_core_pkg.LocaleProfile is LocaleProfile

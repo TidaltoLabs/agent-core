@@ -40,13 +40,13 @@ PLACEHOLDER_RESULT_KINDS: frozenset[str] = frozenset(k for k in TOOL_RESULT_KIND
 
 
 def is_placeholder_tool_message(msg: LlmMessage) -> bool:
-    """判断 tool 消息是否为内核生成的占位结果（兼容 is_placeholder、placeholder 与 result_kind）。"""
+    """判断 tool 消息是否为内核生成的占位结果（兼容 is_placeholder、placeholder 与 result_kind/resultKind）。"""
     meta = msg.metadata
     if not isinstance(meta, Mapping):
         return False
     if meta.get("is_placeholder") is True or meta.get("placeholder") is True:
         return True
-    raw_kind = meta.get("result_kind")
+    raw_kind = meta.get("result_kind") or meta.get("resultKind")
     return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS
 
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -381,6 +381,8 @@ class AgentContext:
     # 服务端受信任的系统前缀覆盖与守卫追加字段（与外部 metadata 物理隔离）
     system_prefix_override: str | None = None
     guard_system_prefix_append: str | None = None
+    # 当前轮次 ReAct 步号（由内核每轮复位为 0，并在每步递增时与 TurnState.step 同步）
+    step: int = 0
     _approved_tool_calls: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
 
     def grant_tool_approval(self, tool_name: str, args_hash: str) -> None:

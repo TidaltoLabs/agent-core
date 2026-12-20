@@ -364,6 +364,7 @@ class AgentRuntimeApp:
             disclosure_mode if disclosure_mode is not None else self.kernel._cfg.disclosure_mode
         )
         if disclosure_mode is not None:
+            self.kernel._cfg = replace(self.kernel._cfg, disclosure_mode=disclosure_mode)
             self.kernel._visibility_reconciler.set_disclosure_mode(disclosure_mode)
         if include_result_budget:
             self.register_hook(

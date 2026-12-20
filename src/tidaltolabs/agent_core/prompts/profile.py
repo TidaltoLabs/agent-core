@@ -177,7 +177,7 @@ class AgentKitProfile:
 
         kwargs.setdefault("prompt_catalog", self.prompt_catalog)
         if kwargs.get("surface_guard") is None:
-            kwargs["surface_guard"] = self.output_surface_guard()
+            kwargs["surface_guard"] = self.output_surface_guard(prompt_catalog=kwargs["prompt_catalog"])
         return StructuredFallbackBuilder(**kwargs)
 
     def context_governance(self, *, sanitizer: TextSanitizer | None = None) -> ContextGovernance:

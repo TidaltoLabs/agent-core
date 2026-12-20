@@ -117,11 +117,20 @@ def _is_non_none_expr(node: ast.AST) -> bool:
     return not (isinstance(node, ast.Constant) and node.value is None)
 
 
-def _has_effective_catalog_or_profile(call: ast.Call) -> bool:
-    return any(
-        kw.arg in ("prompt_catalog", "profile") and _is_non_none_expr(kw.value)
-        for kw in call.keywords
-    )
+def _has_non_none_kw(call: ast.Call, names: tuple[str, ...]) -> bool:
+    return any(kw.arg in names and _is_non_none_expr(kw.value) for kw in call.keywords)
+
+
+def _is_exempt_loop_config_container(call: ast.Call) -> bool:
+    """判断构造调用是否已携带有效语种参数并接管传入的 LoopConfig。"""
+    target = _call_target_name(call)
+    if target == "AgentRuntimeApp":
+        return _has_non_none_kw(call, ("prompt_catalog", "profile"))
+    if target == "AgentKitProfile":
+        return _has_non_none_kw(call, ("locale_profile",))
+    if target == "SubagentRunnerConfig":
+        return _has_non_none_kw(call, ("prompt_catalog",))
+    return False
 
 
 def _is_loop_config_call(node: ast.AST) -> bool:
@@ -131,7 +140,8 @@ def _is_loop_config_call(node: ast.AST) -> bool:
 def _merge_loop_envs(target: dict[str, set[int]], branches: list[dict[str, set[int]]]) -> None:
     if not branches:
         return
-    keys: set[str] = set()
+    # 包含 target 原有键：若全部分支均重绑定并移除了某变量，须从 target 中同步清理避免死变量被误豁免
+    keys = set(target.keys())
     for branch in branches:
         keys.update(branch.keys())
     for name in keys:
@@ -140,6 +150,8 @@ def _merge_loop_envs(target: dict[str, set[int]], branches: list[dict[str, set[i
             merged.update(branch.get(name, ()))
         if merged:
             target[name] = merged
+        else:
+            target.pop(name, None)
 
 
 def _copy_loop_env(env: dict[str, set[int]]) -> dict[str, set[int]]:
@@ -147,7 +159,7 @@ def _copy_loop_env(env: dict[str, set[int]]) -> dict[str, set[int]]:
 
 
 def _collect_exempt_loop_config_ids(tree: ast.AST) -> set[int]:
-    """收集同作用域内已传入带 prompt_catalog/profile 的 AgentRuntimeApp 的 LoopConfig 调用节点。"""
+    """收集同作用域内已传入带有效语种参数的 App / AgentKitProfile / SubagentRunnerConfig 的 LoopConfig 节点。"""
     exempt_ids: set[int] = set()
 
     def _scan_expr(node: ast.AST, env: dict[str, set[int]]) -> None:
@@ -155,7 +167,7 @@ def _collect_exempt_loop_config_ids(tree: ast.AST) -> set[int]:
             _scan_expr(node.body, {})
             return
         if isinstance(node, ast.Call):
-            if _call_target_name(node) == "AgentRuntimeApp" and _has_effective_catalog_or_profile(node):
+            if _is_exempt_loop_config_container(node):
                 for kw in node.keywords:
                     if kw.arg != "loop_config":
                         continue
@@ -342,7 +354,19 @@ def scan_source(
                     )
                 if mod.startswith("tidaltolabs.agent_core"):
                     for alias in node.names:
-                        if alias.name in removed_exports:
+                        full_mod = f"{mod}.{alias.name}" if mod else alias.name
+                        if full_mod in removed_modules:
+                            findings.append(
+                                Finding(
+                                    rule="AC001",
+                                    severity="error",
+                                    path=file_path,
+                                    line=node.lineno,
+                                    message=f"Removed module imported: {full_mod}",
+                                    suggestion=removed_modules[full_mod],
+                                )
+                            )
+                        elif alias.name in removed_exports:
                             findings.append(
                                 Finding(
                                     rule="AC001",
@@ -380,7 +404,7 @@ def scan_source(
                 if target == "LoopConfig" and id(node) in exempt_loop_cfg_ids:
                     pass
                 elif target in _PROFILE_ENABLED_TARGETS:
-                    if "prompt_catalog" not in kw_names and "profile" not in kw_names:
+                    if not _has_non_none_kw(node, ("prompt_catalog", "profile")):
                         findings.append(
                             Finding(
                                 rule="AC003",
@@ -391,7 +415,7 @@ def scan_source(
                                 suggestion=_APP_AC003_SUGGESTION,
                             )
                         )
-                elif "prompt_catalog" not in kw_names:
+                elif not _has_non_none_kw(node, ("prompt_catalog",)):
                     findings.append(
                         Finding(
                             rule="AC003",

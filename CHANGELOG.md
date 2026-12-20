@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## [1.2.0-rc.3] - 2026-12-21
+
+### 修复
+- **`register_progressive_disclosure` 与 `with_pipeline` 披露模式同步保真（`P1-3`）**：
+  - `AgentRuntimeApp.register_progressive_disclosure(disclosure_mode=...)` 传入非 `None` 时同步更新 `self.kernel._cfg = replace(self.kernel._cfg, disclosure_mode=disclosure_mode)` 与 `self.kernel._visibility_reconciler.set_disclosure_mode(disclosure_mode)`；
+  - `ReconcileLoopKernel.with_pipeline(...)` 克隆新内核时按 `self._visibility_reconciler._disclosure_mode` 同步配置副本，确保即使直接调用过 `set_disclosure_mode` 或子代理启用 `preserve_tool_prefix=True`，克隆后的内核与工具可见性协调器均保持当前生效模式。
+- **`compat_check` 四处误漏报修复（`P2`）**：
+  - `_collect_exempt_loop_config_ids` 同步豁免传入带有效 `locale_profile=` 的 `AgentKitProfile` 及带有效 `prompt_catalog=` 的 `SubagentRunnerConfig` 的 `LoopConfig`；
+  - `_merge_loop_envs` 将 `target.keys()` 纳入合并键集合，当 if/else 等全部分支均重绑定同一变量时正确清理旧 `LoopConfig` 绑定；
+  - `AC003` 复用 `_is_non_none_expr` 校验 `profile=` / `prompt_catalog=` 非 `None`，检出 `AgentRuntimeApp(profile=None)` 等漏报；
+  - `AC001` 处理 `ImportFrom` 时同步检查 `f"{mod}.{alias.name}" in removed_modules`，检出 `from tidaltolabs.agent_core import egress_guards`。
+- **`AgentKitProfile.fallback_builder` 显式语种目录一致透传（`P2`）**：未显式传 `surface_guard` 时向 `self.output_surface_guard(prompt_catalog=kwargs["prompt_catalog"])` 透传显式目录，确保 `fb._catalog` 与 `fb._surface_guard._catalog` 同语种。
+- **Step 1 `step_options_resolver` 消除首次建指纹固定双调（`P2`）**：`phases/loop_steps.py` 仅在 `bool(pre_fp) and pre_fp != post_fp` 或思考/预算档/禁用工具/槽位/压缩/外插消息/Token 偏移等字段发生变化时失效 `run.cached_step_llm`；Step 1 首次建立指纹时回填缓存指纹，使 `CallLlmPhaseHandler` 仍可检测后续变更。
+- **结构化占位读侧兼容 camelCase `resultKind`（`P2`）**：`context.is_placeholder_tool_message` 与 `tool_batch_types.get_tool_message_result_kind` 同步支持 `meta.get("result_kind") or meta.get("resultKind")`（保持写侧 `make_tool_msg` 既有结构不变）。
+- **发版校验脚本收紧（`P1-9` + `P2`）**：`.github/scripts/release_check.py` 收紧 CHANGELOG 版本节标题边界正则（杜绝 `1.2.0` 误匹配 `## [1.2.0-rc.2]`），并新增校验 `src/tidaltolabs/agent_core/__init__.py` `__version__` 与 `src/tidaltolabs/agent_core/migration_map.json` `"version"` 均与目标 PEP 440 版本严格一致。
+- **`AgentContext.step` 步号同步与跨轮复位（支撑 `P1-12`）**：`AgentContext` 新增 `step: int = 0`，`ReconcileLoopKernel.stream_spec` 每轮启动复位 `ctx.step = 0`，`ReconcilePhaseHandler` 在 `state.step += 1` 后同步写入 `state.ctx.step = state.step`，供 `before_tool` 等钩子准确读取当前轮次步号且跨轮复用上下文不残留旧值。
+
+### 测试
+- 更新 `tests/test_subagent_and_app.py`、`tests/test_v12_rc2.py` 版本断言至 `1.2.0rc3`，调整 `tests/test_v12_rc1.py` 中 Step 1 消除双调后的 `step_options_resolver` 调用次数预期。
+- 新增 `tests/test_v12_rc3.py`，覆盖 `frozen_prefix_guard` 透传与 `SubagentSpec(preserve_tool_prefix=True)` 工具前缀保真、`compat_check` 四处边界、`fallback_builder` 显式语种目录覆写一致性、Step 1 `step_options_resolver` 单调与 Step 2 指纹变更重解析、`resultKind` camelCase 读取兼容，以及 `release_check.py` 节边界正则与双文件版本校验。
+
 ## [1.2.0-rc.2] - 2026-12-20
 
 ### 新增

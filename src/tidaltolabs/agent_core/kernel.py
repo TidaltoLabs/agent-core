@@ -9,6 +9,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 from tidaltolabs.agent_llm import ChatOptions
@@ -160,11 +161,17 @@ class ReconcileLoopKernel:
 
     def with_pipeline(self, pipeline: DecisionPipeline) -> ReconcileLoopKernel:
         """基于当前内核完整继承注册表、配置、ToolGraph、监听器与自定义协调器，仅替换 Hook 责任链。"""
+        eff_mode = self._visibility_reconciler._disclosure_mode
+        eff_cfg = (
+            replace(self._cfg, disclosure_mode=eff_mode)
+            if self._cfg.disclosure_mode != eff_mode
+            else self._cfg
+        )
         return ReconcileLoopKernel(
             registry=self._registry,
             pipeline=pipeline,
             compaction=self._compaction,
-            config=self._cfg,
+            config=eff_cfg,
             reconcilers=tuple(self._custom_reconcilers),
             transition_listeners=tuple(self._transition_listeners),
             tool_graph=self._tool_graph,
@@ -337,6 +344,8 @@ class ReconcileLoopKernel:
         # 每轮创建全新共享 TurnUsageState 绑定至 ctx.usage 与 state.usage，finally 不覆写回旧空对象
         turn_usage = TurnUsageState()
         ctx.usage = turn_usage
+        # 每轮启动时复位步号，避免跨轮复用 AgentContext 时残留上一轮步号
+        ctx.step = 0
         init_thinking = spec.enable_thinking if spec.enable_thinking is not None else self._cfg.enable_thinking
         state = TurnState(
             spec=spec,

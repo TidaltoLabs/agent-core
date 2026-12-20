@@ -423,8 +423,8 @@ async def test_p1_5_resolver_single_call_and_requeue_dedup() -> None:
 
     app.register_tool(noop)
     frames = await collect_turn_frames(app.run_turn(TurnInput(message="go")))
-    # Step 1 因 pre_fp="" -> 初始工具指纹变更会重解析 1 次（2 次），Step 2 指纹未变命中缓存仅调 1 次（共 3 次）
-    assert resolver_calls == 3
+    # Step 1 首次建指纹（"" -> 哈希）不触发重解析（1 次），Step 2 指纹未变命中缓存（1 次），共 2 次
+    assert resolver_calls == 2
     assert nudge_calls == 1
     assert sum(1 for f in frames if f.event == "custom_artifact") == 1
 
@@ -887,8 +887,8 @@ async def test_redteam_p1_2_step_resolver_cache_invalidates_on_fp_or_disable_for
 
     app.register_tool(ping)
     _ = await collect_turn_frames(app.run_turn(TurnInput(message="go")))
-    # Step 1：指纹从 "" 变为哈希（2 次）；Step 2：disable_for_step 由 False -> True（2 次）
-    assert calls == 4
+    # Step 1：首次建指纹（"" -> 哈希）仅调 1 次；Step 2：disable_for_step 由 False -> True（2 次）
+    assert calls == 3
 
 
 def test_redteam_p1_3_p1_4_explicit_lock_and_shared_instance_isolation() -> None:

@@ -42,6 +42,7 @@ class ReconcilePhaseHandler:
             return
 
         state.step += 1
+        state.ctx.step = state.step
         step = state.step
 
         if run.before_step_fn is not None:
@@ -80,7 +81,7 @@ class ReconcilePhaseHandler:
 
         reconcile_results = await run.kernel._reconcile_all(state)
 
-        # P1-2：恢复 resolved_fingerprint 比较，并纳入 disable_for_step、active_llm_slot、外部消息与收紧后的 token 阈值
+        # P1-2：恢复 resolved_fingerprint 比较（仅在已有非空指纹变化时失效，避免 Step 1 首次建指纹固定双调）
         if run.cached_step_llm is not None:
             post_est = estimate_messages_tokens(state.messages) + estimate_messages_tokens(
                 state.ephemeral_tail_messages
@@ -91,6 +92,8 @@ class ReconcilePhaseHandler:
             post_disabled = state.tools.disable_for_step
             post_slot = state.active_llm_slot or run.main_slot
             pre_est = run.cached_step_llm[1]
+            pre_think, pre_tier, pre_fp, pre_disabled, pre_slot = run.cached_step_llm[2:7]
+            fp_changed = bool(pre_fp) and pre_fp != post_fp
             compacted = any(ev_type == "context_compacted" for res in reconcile_results for ev_type, _ in res.events)
             external_injected = any(res.reason == "external_messages_injected" for res in reconcile_results)
             est_shifted = abs(post_est - pre_est) > max(256, pre_est // 5)
@@ -98,9 +101,25 @@ class ReconcilePhaseHandler:
                 compacted
                 or external_injected
                 or est_shifted
-                or run.cached_step_llm[2:7] != (post_think, post_tier, post_fp, post_disabled, post_slot)
+                or fp_changed
+                or (pre_think, pre_tier, pre_disabled, pre_slot) != (post_think, post_tier, post_disabled, post_slot)
             ):
                 run.cached_step_llm = None
+            elif not pre_fp and post_fp:
+                # Step 1 首次建指纹未触发失效时回填指纹，确保 CallLlmPhaseHandler 仍能检测后续变动
+                c_step, c_est, c_think, c_tier, _, c_disabled, c_slot, c_llm, c_opts, c_eff_slot = run.cached_step_llm
+                run.cached_step_llm = (
+                    c_step,
+                    c_est,
+                    c_think,
+                    c_tier,
+                    post_fp,
+                    c_disabled,
+                    c_slot,
+                    c_llm,
+                    c_opts,
+                    c_eff_slot,
+                )
 
         for res in reconcile_results:
             for ev_type, ev_payload in res.events:

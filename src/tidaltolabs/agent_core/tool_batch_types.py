@@ -280,9 +280,9 @@ def make_tool_msg(
 
 
 def get_tool_message_result_kind(msg: LlmMessage) -> ToolResultKind:
-    """读取 tool 消息的结构化 result_kind 标记；未标记的历史消息保守视为 executed。"""
+    """读取 tool 消息的结构化 result_kind 标记（兼容 resultKind）；未标记的历史消息保守视为 executed。"""
     meta = msg.metadata
-    raw = meta.get("result_kind") if isinstance(meta, Mapping) else None
+    raw = (meta.get("result_kind") or meta.get("resultKind")) if isinstance(meta, Mapping) else None
     if isinstance(raw, str) and raw in TOOL_RESULT_KINDS:
         return cast(ToolResultKind, raw)
     return "executed"
