@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from tidaltolabs.agent_core.context import RESERVED_METADATA_KEYS, AgentContext, ToolResult, TurnUsageState
+from tidaltolabs.agent_core.memory import LoopWorkingMemory
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.prompts import PromptCatalog
 from tidaltolabs.agent_core.subagent.projector import SubagentEventCallback
@@ -27,7 +28,13 @@ SubtaskCustomHandler = Callable[[str, str, dict[str, Any], ModeSpec, AgentContex
 
 
 def _has_recorded_usage(usage: TurnUsageState) -> bool:
-    return bool(usage.prompt_tokens or usage.completion_tokens or usage.cached_tokens or usage.llm_calls)
+    return bool(
+        usage.prompt_tokens
+        or usage.completion_tokens
+        or usage.cached_tokens
+        or usage.reasoning_tokens
+        or usage.llm_calls
+    )
 
 
 class PolymorphicSubtaskDispatcher:
@@ -158,6 +165,7 @@ class PolymorphicSubtaskDispatcher:
             conversation_uid=ctx.conversation_uid,
             run_id=ctx.run_id,
             llm=ctx.llm,
+            working_memory=LoopWorkingMemory(prompt_catalog=self._catalog),
             depth=ctx.depth + 1,
             metadata=clone_isolated_dict(ctx.metadata, drop_keys=RESERVED_METADATA_KEYS),
             extras=clone_isolated_dict(ctx.extras),
@@ -219,6 +227,7 @@ class PolymorphicSubtaskDispatcher:
                     prompt_tokens=int((handler_res.usage or {}).get("promptTokens") or 0),
                     completion_tokens=int((handler_res.usage or {}).get("completionTokens") or 0),
                     cached_tokens=int((handler_res.usage or {}).get("cachedTokens") or 0),
+                    reasoning_tokens=int((handler_res.usage or {}).get("reasoningTokens") or 0),
                     llm_calls=int(handler_res.llm_calls or 0),
                 )
                 if _has_recorded_usage(fallback_child):

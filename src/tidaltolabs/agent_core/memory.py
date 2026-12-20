@@ -6,9 +6,29 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_core.compaction import (
+        MIN_COMPACT_GAIN_RATIO,
+        TIGHTENED_KEEP_TOOL_ROUNDS,
+        BudgetAccount,
+        BudgetTier,
+        CompactionConfig,
+        CompactionOutcome,
+        ContextGovernance,
+        apply_active_window_pruning,
+        compaction_helped,
+        decide_budget_tier,
+        ensure_tool_call_pairing,
+        estimate_messages_tokens,
+        estimate_text_tokens,
+        estimate_tools_tokens,
+        extract_message_text,
+        micro_compact_messages,
+    )
 
 
 @dataclass(frozen=True)
@@ -208,3 +228,57 @@ class LoopWorkingMemory:
             abort_reason=abort_reason,
             guidance_note=guidance,
         )
+
+
+_COMPACTION_EXPORTS = frozenset({
+    "MIN_COMPACT_GAIN_RATIO",
+    "TIGHTENED_KEEP_TOOL_ROUNDS",
+    "BudgetAccount",
+    "BudgetTier",
+    "CompactionConfig",
+    "CompactionOutcome",
+    "ContextGovernance",
+    "apply_active_window_pruning",
+    "compaction_helped",
+    "decide_budget_tier",
+    "ensure_tool_call_pairing",
+    "estimate_messages_tokens",
+    "estimate_text_tokens",
+    "estimate_tools_tokens",
+    "extract_message_text",
+    "micro_compact_messages",
+})
+
+
+def __getattr__(name: str) -> Any:
+    """按需延迟重导出 compaction 压缩符号，避免与 context -> memory 形成循环导入。"""
+    if name in _COMPACTION_EXPORTS:
+        from tidaltolabs.agent_core import compaction
+
+        return getattr(compaction, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "MIN_COMPACT_GAIN_RATIO",
+    "TIGHTENED_KEEP_TOOL_ROUNDS",
+    "BudgetAccount",
+    "BudgetTier",
+    "CircuitBreakerDecision",
+    "CompactionConfig",
+    "CompactionOutcome",
+    "ContextGovernance",
+    "LoopPolicy",
+    "LoopWorkingMemory",
+    "apply_active_window_pruning",
+    "call_signature",
+    "canonical_args_key",
+    "compaction_helped",
+    "decide_budget_tier",
+    "ensure_tool_call_pairing",
+    "estimate_messages_tokens",
+    "estimate_text_tokens",
+    "estimate_tools_tokens",
+    "extract_message_text",
+    "micro_compact_messages",
+]

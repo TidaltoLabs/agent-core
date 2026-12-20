@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from tidaltolabs.agent_protocol import strip_dangling_chart_placeholders
 
-from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog, clone_and_bind_prompt_catalog
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 
 #: 默认英文中性内部推理草稿与未闭合工具协议标记
@@ -104,6 +104,10 @@ class OutputSurfaceGuard:
         sanitizer: TextSanitizer | None = None,
         prompt_catalog: PromptCatalog | None = None,
     ) -> None:
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
+        self._explicit_draft_header_re = draft_header_pattern
+        self._explicit_prelude_boundary_re = prelude_boundary_pattern
+        self._explicit_prelude_tech_signal_re = prelude_tech_signal_pattern
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._strip_cot_preamble = strip_cot_preamble
         self._draft_header_re = draft_header_pattern or self._catalog.draft_header_pattern
@@ -115,7 +119,25 @@ class OutputSurfaceGuard:
         }
         self._mode_term_default_replacement: dict[str, str] = dict(mode_term_default_replacement or {})
         self._mode_term_patterns: dict[str, re.Pattern[str]] = dict(mode_term_patterns or {})
-        self._sanitizer = sanitizer
+        self._sanitizer = (
+            clone_and_bind_prompt_catalog(sanitizer, prompt_catalog)
+            if (sanitizer is not None and prompt_catalog is not None)
+            else sanitizer
+        )
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时绑定目录并同步未锁定的默认正则与脱敏器副本（显式锁定绝不穿透）。"""
+        if self._explicit_catalog is not None:
+            return
+        self._catalog = catalog
+        if self._explicit_draft_header_re is None:
+            self._draft_header_re = catalog.draft_header_pattern
+        if self._explicit_prelude_boundary_re is None:
+            self._prelude_boundary_re = catalog.prelude_boundary_pattern
+        if self._explicit_prelude_tech_signal_re is None:
+            self._prelude_tech_signal_re = catalog.prelude_tech_signal_pattern
+        if self._sanitizer is not None:
+            self._sanitizer = clone_and_bind_prompt_catalog(self._sanitizer, catalog)
 
     def clean(self, text: str | None, *, mode: str = "default") -> str:
         """执行终态正文清洗：剥离 CoT 过渡前言与草稿标头，按模式脱敏偶发技术标识符。"""
@@ -181,15 +203,15 @@ class OutputSurfaceGuard:
 
 @dataclass(frozen=True)
 class ModeFallbackProfile:
-    """按运行模式隔离的收口总结约束与兜底文案配置（默认英文中性）。"""
+    """按运行模式隔离的收口总结约束与兜底文案配置（未填字段在渲染期动态回落至当前 PromptCatalog）。"""
 
     mode: str
-    completed_label: str = DEFAULT_PROMPT_CATALOG.fallback_completed_label
-    partial_data_template: str = DEFAULT_PROMPT_CATALOG.fallback_partial_data_template
-    checked_scope_template: str = DEFAULT_PROMPT_CATALOG.fallback_checked_scope_template
-    empty_abort_template: str = DEFAULT_PROMPT_CATALOG.fallback_empty_abort_template
-    reason_section_title: str = DEFAULT_PROMPT_CATALOG.fallback_reason_section_title
-    next_step_suggestion: str = DEFAULT_PROMPT_CATALOG.fallback_next_step_suggestion
+    completed_label: str | None = None
+    partial_data_template: str | None = None
+    checked_scope_template: str | None = None
+    empty_abort_template: str | None = None
+    reason_section_title: str | None = None
+    next_step_suggestion: str | None = None
     forbid_raw_identifiers: bool = False
 
 
@@ -222,10 +244,26 @@ class StructuredFallbackBuilder:
         surface_guard: OutputSurfaceGuard | None = None,
         prompt_catalog: PromptCatalog | None = None,
     ) -> None:
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
+        self._explicit_default_profile = default_profile
+        self._explicit_surface_guard = surface_guard
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._profiles = dict(profiles or {})
         self._default_profile = default_profile or build_default_fallback_profile("default", self._catalog)
-        self._surface_guard = surface_guard or OutputSurfaceGuard(prompt_catalog=self._catalog)
+        self._surface_guard = (
+            clone_and_bind_prompt_catalog(surface_guard, prompt_catalog)
+            if (surface_guard is not None and prompt_catalog is not None)
+            else (surface_guard or OutputSurfaceGuard(prompt_catalog=self._catalog))
+        )
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时绑定目录并刷新未锁定的默认档案与净化器副本（显式锁定绝不穿透）。"""
+        if self._explicit_catalog is not None:
+            return
+        self._catalog = catalog
+        if self._explicit_default_profile is None:
+            self._default_profile = build_default_fallback_profile("default", catalog)
+        self._surface_guard = clone_and_bind_prompt_catalog(self._surface_guard, catalog)
 
     def _resolve_profile(self, mode: str) -> ModeFallbackProfile:
         return self._profiles.get(mode, self._default_profile)
@@ -311,27 +349,56 @@ class StructuredFallbackBuilder:
         raw_q = user_message.strip()
         q_preview = raw_q[:60] + ("..." if len(raw_q) > 60 else "")
 
+        completed_label = (
+            profile.completed_label if profile.completed_label is not None else cat.fallback_completed_label
+        )
+        partial_tpl = (
+            profile.partial_data_template
+            if profile.partial_data_template is not None
+            else cat.fallback_partial_data_template
+        )
+        checked_tpl = (
+            profile.checked_scope_template
+            if profile.checked_scope_template is not None
+            else cat.fallback_checked_scope_template
+        )
+        empty_tpl = (
+            profile.empty_abort_template
+            if profile.empty_abort_template is not None
+            else cat.fallback_empty_abort_template
+        )
+        reason_title = (
+            profile.reason_section_title
+            if profile.reason_section_title is not None
+            else cat.fallback_reason_section_title
+        )
+        next_step = (
+            profile.next_step_suggestion
+            if profile.next_step_suggestion is not None
+            else cat.fallback_next_step_suggestion
+        )
+
         parts: list[str] = []
         if has_table or chart_ids or outcome_summaries:
             done_items = list(dict.fromkeys(item for item in outcome_summaries if item))
-            done_desc = ", ".join(done_items) if done_items else profile.completed_label
-            parts.append(profile.partial_data_template.format(question=q_preview, done_desc=done_desc))
+            done_desc = ", ".join(done_items) if done_items else completed_label
+            parts.append(partial_tpl.format(question=q_preview, done_desc=done_desc))
             if chart_ids:
                 parts.extend(f"[[chart:{cid}]]" for cid in chart_ids)
         elif checked_scopes:
             scope_items = list(dict.fromkeys(sc for sc in checked_scopes if sc))
             scope_desc = ", ".join(scope_items) if scope_items else cat.fallback_default_scope_label
-            parts.append(profile.checked_scope_template.format(question=q_preview, scope_desc=scope_desc))
+            parts.append(checked_tpl.format(question=q_preview, scope_desc=scope_desc))
         else:
-            parts.append(profile.empty_abort_template.format(question=q_preview))
+            parts.append(empty_tpl.format(question=q_preview))
 
         if failure_reasons:
             dedup_reasons = list(dict.fromkeys(r for r in failure_reasons if r))[:2]
             if dedup_reasons:
-                parts.append(f"**{profile.reason_section_title}**: " + "; ".join(dedup_reasons) + ".")
+                parts.append(f"**{reason_title}**: " + "; ".join(dedup_reasons) + ".")
 
-        if profile.next_step_suggestion:
-            parts.append(f"**{cat.fallback_next_step_label}**: {profile.next_step_suggestion}")
+        if next_step:
+            parts.append(f"**{cat.fallback_next_step_label}**: {next_step}")
 
         raw_text = "\n\n".join(parts)
         return self._surface_guard.clean(raw_text, mode=mode)

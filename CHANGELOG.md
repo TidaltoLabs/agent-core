@@ -1,5 +1,45 @@
 # CHANGELOG
 
+## [1.2.0-rc.1] - 2026-12-20
+
+### 新增
+- **HITL 结构化结果类别与决策 `D41`（选项 A）**：
+  - `context.py` 新增与 `tidaltolabs-agent-protocol>=1.2.0rc1` 完全同构的 `ToolResultKind`、`TOOL_RESULT_KINDS`、`PLACEHOLDER_RESULT_KINDS`（兼容运行期 `1.1.0` 依赖），`ToolResult` 新增 `result_kind: ToolResultKind = "executed"` 与只读派生属性 `is_placeholder`；
+  - `tool_batch_types.py` 的 `make_tool_msg(...)` 支持 `result_kind` 与 `hitl_request_id`（仅非 `executed` 占位或带请求 ID 时写入 `metadata`，默认不污染既有 `metadata`），并新增导出 `get_tool_message_result_kind(msg)` 与 `is_placeholder_tool_message(msg)`；
+  - `LoopConfig` 新增 `emit_hitl_waiting_placeholder: bool = False`（默认维持 `v1.1.0-rc.3` 对暂停工具不提前落盘占位消息的行为，开启时由内核落盘 `result_kind="hitl_waiting"` 占位）。
+- **`LocaleProfile` / `AgentKitProfile` 与全链语种自动传播**：
+  - 将 `prompts.py` 升格为 `prompts/` 包（`_en.py`、`_zh.py`、`profile.py`、`__init__.py`），彻底消除与 `prompts_zh.py` 的循环导入；保留 `prompts_zh.py` 作为向后兼容薄垫片；
+  - 新增 `LocaleProfile`（`.en()`/`.zh()`）、`AgentKitProfile`（统一派生 `time_context_hook`、`output_retry_policy`、`output_surface_guard`、`fallback_builder`、`context_governance`、`sanitizer`）及 `SupportsPromptCatalogBinding` 协议；
+  - `AgentRuntimeApp.__init__` 新增可选 `profile: AgentKitProfile | LocaleProfile | None = None`，优先级为 `显式 prompt_catalog > profile.prompt_catalog > loop_config.prompt_catalog > DEFAULT_PROMPT_CATALOG`；`register_hook` 自动识别 `SupportsPromptCatalogBinding` 传播目录并继承默认时区。
+- **语义聚合门面、官方零依赖测试双打与统一 `compat_check` CLI**：
+  - 新增 `loop.py`、`guards.py` 语义聚合门面，增强 `memory.py` 底部重导出压缩符号（保留全部既有 40 个细粒度模块路径与 `<= 75` 顶层导出约束）；
+  - 新增零额外依赖（不导入 `pytest`）的 `testing.py`：`ScriptedReply`、`FakeChatClient`、`FakeDecisionClient`、`ScriptedLlmRouter`、`make_test_context`、`collect_turn_frames`；
+  - 新增纯标准库 `compat_check.py`、`migrate.py` 及随 wheel 分发的 `migration_map.json`，实现 `AC001`~`AC004` 四类静态 AST 迁移检查规则。
+- **P2-7 编排积木（决策 `D46`）**：
+  - `ToolVisibilityReconciler` 与 `ProgressiveDisclosureHook` 新增 `disclosure_mode: Literal["dynamic_schema", "append_only_schema", "frozen_prefix_guard"] = "dynamic_schema"`；`frozen_prefix_guard` 整轮冻结工具 Schema 顺序（字节级不变），经尾注软引导与 `BeforeToolHook` 未解锁拦截兼顾渐进披露与 100% KV Prefix 命中；
+  - `hooks/routing.py` 新增零词表纯协议消歧骨架 `DisambiguationRouterHook` 与 `DisambiguationConfig`（自动跳过 HITL 恢复轮，严格遵守 `failure_policy`）。
+
+### 修复
+- **P1-1 / P1-4 — 语种目录透传断点修复**：`AgentRuntimeApp` 自动将目录传播进 `LoopConfig.output_retry_policy`、`surface_guard`、`fallback_builder`；`SubagentRunner` 与 `PolymorphicSubtaskDispatcher` 为子代理 `working_memory` 注入 `self._catalog`；全部 7 个内置 Hook 实现 `SupportsPromptCatalogBinding`（为 `OutputSanitizerExitGateHook` 补齐 `prompt_catalog`）；`ModeFallbackProfile` 六个文案字段改为 `str | None = None` 并由 `StructuredFallbackBuilder` 渲染期动态回落。
+- **P1-2 — 并发批取消双审计与丢结果修复**：`tool_batch.py` `batch_cancelled` 分支复用 `_early_exit_siblings` 先结算已短路与已完成兄弟结果，再关闭未执行兄弟并补齐 `result_kind="cancelled"` 占位。
+- **P1-3 — `before_tool` 早退覆写短路结果修复**：取消或 `ToolPauseHitl` 早退前先结算前序已 `ToolShortCircuitOk`/`Err` 的条目，不再覆写为 `blocked` 占位。
+- **P1-5 — 同一步冗余调谐与重复回调修复**：`phases/loop_steps.py` 仅在关键语义维度变化（`thinking`/`budget_tier`/压缩/显著水位变化）时作废 `step_options_resolver` 预解析缓存；`kernel.py` `_reconcile_all` 将尾注清理移至循环前并去重 `requeue=True` 二趟事件，避免重复调用 `budget_nudge_builder`。
+- **配对守卫结构化占位与择真丢假**：`ensure_tool_call_pairing` 缺失补齐写入 `metadata={"result_kind": "pairing_repaired", "is_placeholder": True}`，同窗口存在旧占位与新真实结果时优先择真并静默丢弃旧占位。
+- **Hook 透传与 P2 细节修复**：`hooks/pipeline.py` `run_after_tool` 透传 `result_kind`；`TurnFinalizeHook` 覆写 `terminal_phase_override="failed"` 且未指定 `finish_reason_override` 时自动对齐为 `circuit_breaker`；`CompactionOutcome` 携带可选 `usage` 并在 Tier 2 摘要处回加 `state.usage`；`SubagentFrameProjector` 计入 `reasoningTokens`；`McpToolAdapter._scope_state` LRU 淘汰跳过持锁初始化中的条目。
+
+- **红队审查加固（6 P1 + 高价值 P2）**：
+  - `tool_batch.py` 收口循环 4 条早退路径统一内聚 `_settle_short_circuits` 至 `_early_exit_siblings`，并给短路刷盘补齐 `try/finally` `asyncio.shield(persist(...))` 保护；`finalize_after_outcome` 与 `commit_executed_siblings` 兜底透传 `exec_res.result_kind`；
+  - `phases/loop_steps.py` 恢复 `resolved_fingerprint` 比较并将 `disable_for_step`、`active_llm_slot`、外部消息注入及收紧的 Token 偏移阈值（`max(256, pre_est // 5)`）纳入缓存失效条件；
+  - `hooks/builtins.py` & `output_guard.py` 封堵 `bind_prompt_catalog` 向下穿透越权（显式锁定 `_explicit_catalog` 绝不篡改内部子组件）；
+  - `prompts/profile.py` 新增 `clone_and_bind_prompt_catalog`，`AgentRuntimeApp.__init__`、`register_hook`、`AgentKitProfile.resolved_loop_config` 与独立 `SubagentRunner` 均改为浅拷贝副本绑定，彻底消除跨租户/跨 App 共享实例原地语种污染；
+  - `context.py` 新增 `route_initial_packs` 与共享 `resolve_effective_packs`，对齐 `frozen_prefix_guard` 软引导与 `ProgressiveDisclosureHook.before_tool` 硬拦截口径；
+  - `compaction_helpers.py` 将 `matched_real_call_ids` 升级为 `(call_id, tool_name)` 二元组（兼容无名占位），避免同 `call_id` 异名工具误删孤儿占位；
+  - `compat_check.py` 跳过 `dist`/`build`/`.ruff_cache`/`.tox`、禁用 `followlinks` 防环并容错非 UTF-8/不可读文件；`subagent/dispatcher.py` 兜底用量补传 `reasoningTokens`。
+
+### 测试
+- `dev` 依赖新增 `hypothesis>=6.100`，新增 `tests/test_state_machine_properties.py` 穷举 `12×12=144` 全跃迁与随机事件序列 6 大全局不变量；
+- 新增 `tests/test_v12_rc1.py` 全面覆盖 P1-1~P1-5、D41、D46、`LocaleProfile`/`AgentKitProfile`、语义门面、`testing.py`、`compat_check` CLI、`DisambiguationRouterHook` 与 P2 各项回归。
+
 ## [1.1.0] - 2026-12-20
 
 ### 正式版发布（GA）

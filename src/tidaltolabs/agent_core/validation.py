@@ -176,6 +176,7 @@ class SchemaValidateAndRepairHook:
         cfg = config or SchemaRepairConfig()
         self.order = cfg.order
         self.failure_policy: FailurePolicy = cfg.failure_policy
+        self._explicit_catalog: PromptCatalog | None = cfg.prompt_catalog
         self._catalog: PromptCatalog = cfg.prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._max_attempts = max(1, int(cfg.max_attempts))
         self._repair_slot = cfg.repair_slot
@@ -186,6 +187,11 @@ class SchemaValidateAndRepairHook:
         self._post_repair_validator = post_repair_validator
         self._max_tokens = max(128, int(cfg.max_tokens))
         self._use_jsonschema = cfg.use_jsonschema
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
 
     def _allow_repair(
         self,

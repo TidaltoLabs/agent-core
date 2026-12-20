@@ -62,6 +62,7 @@ class SubagentFrameProjector:
             "completionTokens": 0,
             "totalTokens": 0,
             "cachedTokens": 0,
+            "reasoningTokens": 0,
         }
         self.observations: list[str] = []
         self.failed: bool = False
@@ -251,6 +252,7 @@ class SubagentFrameProjector:
                 "completionTokens": int(raw_usage.get("completionTokens") or 0),
                 "totalTokens": int(raw_usage.get("totalTokens") or 0),
                 "cachedTokens": int(raw_usage.get("cachedTokens") or 0),
+                "reasoningTokens": int(raw_usage.get("reasoningTokens") or 0),
             }
             telem = data.get("telemetry") or {}
             if isinstance(telem.get("llmCalls"), int):

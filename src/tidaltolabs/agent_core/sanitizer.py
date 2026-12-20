@@ -205,6 +205,8 @@ class TextSanitizer:
         truncate_suffix: str | None = None,
         prompt_catalog: PromptCatalog | None = None,
     ) -> None:
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
+        self._explicit_truncate_suffix: str | None = truncate_suffix
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._rules: tuple[SanitizerRule, ...] = DEFAULT_SANITIZER_RULES + tuple(extra_rules)
         self._sensitive_exact: frozenset[str] = DEFAULT_SENSITIVE_KEY_EXACT | frozenset(
@@ -216,6 +218,13 @@ class TextSanitizer:
         self._truncate_suffix = (
             truncate_suffix if truncate_suffix is not None else self._catalog.sanitizer_truncate_suffix
         )
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
+            if self._explicit_truncate_suffix is None:
+                self._truncate_suffix = catalog.sanitizer_truncate_suffix
 
     def is_sensitive_key(self, key: str) -> bool:
         """判断字典键名是否属于凭据/密钥字段（排除已知 Token 计数字段）。"""

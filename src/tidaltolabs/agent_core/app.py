@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import time
 import uuid
@@ -27,9 +28,17 @@ from tidaltolabs.agent_core.hooks import DecisionPipeline, TimeContextSuffixHook
 from tidaltolabs.agent_core.kernel import ReconcileLoopKernel
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
-from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.prompts import (
+    DEFAULT_PROMPT_CATALOG,
+    AgentKitProfile,
+    LocaleProfile,
+    PromptCatalog,
+    SupportsPromptCatalogBinding,
+    clone_and_bind_prompt_catalog,
+)
 from tidaltolabs.agent_core.state import (
     BeforeStepCallback,
+    DisclosureMode,
     LoopConfig,
     OnStepPersistedCallback,
     StateReconciler,
@@ -167,21 +176,63 @@ class AgentRuntimeApp:
         loop_config: LoopConfig | None = None,
         dispatch_payload_store: DispatchPayloadStore | None = None,
         prompt_catalog: PromptCatalog | None = None,
+        profile: AgentKitProfile | LocaleProfile | None = None,
     ) -> None:
+        self._profile = profile
+        profile_catalog = profile.prompt_catalog if profile is not None else None
+        self._timezone_name: str | None = profile.timezone_name if profile is not None else None
+        base_compaction_cfg = (
+            compaction_config
+            if compaction_config is not None
+            else (profile.compaction_config if isinstance(profile, AgentKitProfile) else None)
+        )
+        base_loop_cfg = (
+            loop_config
+            if loop_config is not None
+            else (profile.loop_config if isinstance(profile, AgentKitProfile) else None)
+        )
+        # 优先级：显式 prompt_catalog > profile.prompt_catalog > loop_config.prompt_catalog > DEFAULT_PROMPT_CATALOG
         self._catalog: PromptCatalog = (
             prompt_catalog
-            or (loop_config.prompt_catalog if loop_config is not None else None)
+            or profile_catalog
+            or (base_loop_cfg.prompt_catalog if base_loop_cfg is not None else None)
             or DEFAULT_PROMPT_CATALOG
         )
-        eff_loop_cfg = (
-            replace(loop_config, prompt_catalog=self._catalog)
-            if (loop_config is not None and loop_config.prompt_catalog is None)
-            else (loop_config or LoopConfig(prompt_catalog=self._catalog))
-        )
+        if base_loop_cfg is not None:
+            retry_pol = base_loop_cfg.output_retry_policy
+            eff_retry = (
+                replace(retry_pol, prompt_catalog=self._catalog)
+                if retry_pol.prompt_catalog is None
+                else retry_pol
+            )
+            eff_guard = base_loop_cfg.surface_guard
+            if eff_guard is not None:
+                eff_guard = clone_and_bind_prompt_catalog(eff_guard, self._catalog)
+            eff_fb = base_loop_cfg.fallback_builder
+            if eff_fb is not None:
+                eff_fb = clone_and_bind_prompt_catalog(eff_fb, self._catalog)
+            eff_loop_cfg = replace(
+                base_loop_cfg,
+                prompt_catalog=self._catalog,
+                output_retry_policy=eff_retry,
+                surface_guard=eff_guard,
+                fallback_builder=eff_fb,
+            )
+        else:
+            eff_loop_cfg = LoopConfig(
+                prompt_catalog=self._catalog,
+                output_retry_policy=AgentKitProfile(
+                    locale_profile=LocaleProfile(
+                        locale=self._catalog.locale,
+                        timezone_name=self._timezone_name or "UTC",
+                        prompt_catalog=self._catalog,
+                    )
+                ).output_retry_policy(),
+            )
         self.llm: Any | None = llm
         self.registry = ToolRegistry(prompt_catalog=self._catalog)
         self.pipeline = DecisionPipeline(prompt_catalog=self._catalog)
-        self.compaction = ContextGovernance(compaction_config, prompt_catalog=self._catalog)
+        self.compaction = ContextGovernance(base_compaction_cfg, prompt_catalog=self._catalog)
         self.kernel = ReconcileLoopKernel(
             registry=self.registry,
             pipeline=self.pipeline,
@@ -274,10 +325,15 @@ class AgentRuntimeApp:
         return count
 
     def register_hook(self, hook: Any) -> None:
-        """挂载 System 0 决策点 Hook；未显式指定语种的 TimeContextSuffixHook 自动继承当前目录。"""
-        if isinstance(hook, TimeContextSuffixHook):
-            hook.bind_prompt_catalog(self._catalog)
-        self.pipeline.register(hook)
+        """挂载 System 0 决策点 Hook；通过浅拷贝副本绑定语种与时区，避免污染跨 App 共享实例。"""
+        eff_hook = hook
+        if isinstance(eff_hook, SupportsPromptCatalogBinding):
+            eff_hook = clone_and_bind_prompt_catalog(eff_hook, self._catalog)
+        if isinstance(eff_hook, TimeContextSuffixHook) and self._timezone_name is not None:
+            if eff_hook is hook and getattr(eff_hook, "_explicit_timezone", None) is None:
+                eff_hook = copy.copy(eff_hook)
+            eff_hook.bind_timezone(self._timezone_name)
+        self.pipeline.register(eff_hook)
 
     def register_reconciler(self, reconciler: StateReconciler) -> None:
         """向控制平面内核挂载自定义水平触发协调器 `StateReconciler`。"""
@@ -297,9 +353,15 @@ class AgentRuntimeApp:
         include_result_budget: bool = True,
         max_result_chars: int = 32_000,
         modes: Iterable[str] = (),
+        disclosure_mode: DisclosureMode | None = None,
     ) -> ToolGraph:
         """一行装配渐进式工具披露闭环并开启后续工具注册自动刷新 ToolGraph。"""
         self._auto_refresh_tool_graph = True
+        eff_disclosure_mode: DisclosureMode = (
+            disclosure_mode if disclosure_mode is not None else self.kernel._cfg.disclosure_mode
+        )
+        if disclosure_mode is not None:
+            self.kernel._visibility_reconciler.set_disclosure_mode(disclosure_mode)
         if include_result_budget:
             self.register_hook(
                 ToolResultBudgetHook(max_chars=max_result_chars, prompt_catalog=self._catalog)
@@ -309,7 +371,13 @@ class AgentRuntimeApp:
             if allowed_packs is not None
             else (list(pack_descriptions.keys()) if pack_descriptions else None)
         )
-        self.register_hook(ProgressiveDisclosureHook(allowed_packs=eff_packs, registry=self.registry))
+        self.register_hook(
+            ProgressiveDisclosureHook(
+                allowed_packs=eff_packs,
+                registry=self.registry,
+                disclosure_mode=eff_disclosure_mode,
+            )
+        )
         prev_defer = self._defer_tool_graph_refresh
         self._defer_tool_graph_refresh = True
         try:

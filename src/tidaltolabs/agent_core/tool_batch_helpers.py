@@ -274,6 +274,7 @@ async def commit_executed_siblings(
                     tc,
                     compaction.compact_tool_output(raw_fallback),
                     is_error=not exec_res.ok,
+                    result_kind=exec_res.result_kind,
                 )
                 messages.append(fallback_msg)
                 pending_tool_msgs.append(fallback_msg)

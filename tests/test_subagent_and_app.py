@@ -284,7 +284,7 @@ def test_seamless_overflow_guard_preserves_call_id() -> None:
     import tidaltolabs.agent_core as pkg
     from tidaltolabs.agent_core import CompactionConfig, ContextGovernance
 
-    assert pkg.__version__ == "1.1.0"
+    assert pkg.__version__ == "1.2.0rc1"
 
     # 验证 enforce_overflow_guard 保留 tool_result 的 call_id 与 name (S-02)
     gov = ContextGovernance(CompactionConfig(overflow_hard_limit_tokens=100))

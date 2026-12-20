@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import time
 import uuid
@@ -111,6 +112,7 @@ class ReconcileLoopKernel:
             self._registry,
             tool_graph=self._tool_graph,
             prompt_catalog=self._catalog,
+            disclosure_mode=self._cfg.disclosure_mode,
         )
         self._budget_reconciler = ContextBudgetReconciler(
             self._compaction,
@@ -203,15 +205,43 @@ class ReconcileLoopKernel:
         results: list[ReconcileResult] = []
         max_passes = max(1, int(self._cfg.max_reconcile_passes))
         pending_requeue = False
+        # P1-5：每步仅重置一次 budget_nudged_steps 并缓存其尾注；每趟清空尾注后回填，防自定义尾注叠加与重复回调
+        state.compaction.budget_nudged_steps.discard(state.step)
+        saved_budget_msgs: list[Any] = []
+        seen_events: set[tuple[str, str]] = set()
         for pass_idx in range(max_passes):
             state.ephemeral_tail_messages.clear()
-            state.compaction.budget_nudged_steps.discard(state.step)
+            if saved_budget_msgs:
+                state.ephemeral_tail_messages.extend(saved_budget_msgs)
             should_requeue = False
             for rec in self._reconcilers:
                 policy: FailurePolicy = rec.failure_policy
                 try:
+                    tail_before = len(state.ephemeral_tail_messages)
                     res = await rec.reconcile(state)
+                    if (
+                        isinstance(rec, BudgetNudgeReconciler)
+                        and len(state.ephemeral_tail_messages) > tail_before
+                    ):
+                        saved_budget_msgs.extend(state.ephemeral_tail_messages[tail_before:])
                     if res is not None:
+                        if res.events:
+                            deduped_events: list[tuple[str, dict[str, Any]]] = []
+                            for ev_type, ev_payload in res.events:
+                                ev_key = (
+                                    ev_type,
+                                    json.dumps(ev_payload, sort_keys=True, ensure_ascii=False, default=str),
+                                )
+                                if ev_key not in seen_events:
+                                    seen_events.add(ev_key)
+                                    deduped_events.append((ev_type, ev_payload))
+                            if len(deduped_events) != len(res.events):
+                                res = ReconcileResult(
+                                    changed=res.changed,
+                                    reason=res.reason,
+                                    requeue=res.requeue,
+                                    events=tuple(deduped_events),
+                                )
                         results.append(res)
                         if res.requeue:
                             should_requeue = True
@@ -328,6 +358,7 @@ class ReconcileLoopKernel:
             step_presentation_resolver=self._cfg.step_presentation_resolver,
             default_tool_timeout_sec=self._cfg.default_tool_timeout_sec,
             prompt_catalog=self._catalog,
+            emit_hitl_waiting_placeholder=self._cfg.emit_hitl_waiting_placeholder,
         )
         run_ctx = TurnRunContext(
             kernel=self,

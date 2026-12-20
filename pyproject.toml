@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-core"
-version = "1.1.0"
+version = "1.2.0rc1"
 description = "System 0/1/2 control-plane skeleton, decision hooks, KV-preserving compaction, level-triggered ReconcileLoopKernel and ReAct loop, subagent runner, and tool adapters for TidaltoLabs Agent Kit."
 readme = "README.md"
 license = "Apache-2.0"
@@ -47,6 +47,7 @@ dev = [
   "pytest-cov>=5.0",
   "pytest-asyncio>=0.24",
   "jsonschema>=4.23",
+  "hypothesis>=6.100",
   "ruff>=0.8",
   "mypy>=1.11",
 ]
@@ -58,6 +59,7 @@ Issues = "https://github.com/TidaltoLabs/agent-core/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tidaltolabs"]
+artifacts = ["src/tidaltolabs/agent_core/migration_map.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

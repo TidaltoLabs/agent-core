@@ -293,6 +293,7 @@ class DecisionPipeline:
                 error_code=cur_result.error_code,
                 error_message=eff_err_msg,
                 scope_key=cur_result.scope_key,
+                result_kind=cur_result.result_kind,
             )
         return outcome
 

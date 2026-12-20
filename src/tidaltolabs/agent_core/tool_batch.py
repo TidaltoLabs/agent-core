@@ -14,7 +14,7 @@ from tidaltolabs.agent_llm import LlmMessage, ToolCall
 from tidaltolabs.agent_protocol import SseEventFrame
 
 from tidaltolabs.agent_core.compaction import ContextGovernance
-from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult
+from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult, ToolResultKind
 from tidaltolabs.agent_core.event_stream import iter_coro_with_event_sink, make_queue_sink
 from tidaltolabs.agent_core.hooks import (
     AfterToolOutcome,
@@ -76,12 +76,14 @@ class ToolBatchExecutor:
         step_presentation_resolver: StepPresentationResolver | None = None,
         default_tool_timeout_sec: float | None = 60.0,
         prompt_catalog: PromptCatalog | None = None,
+        emit_hitl_waiting_placeholder: bool = False,
     ) -> None:
         self._registry = registry
         self._pipeline = pipeline
         self._compaction = compaction
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._default_tool_timeout_sec = default_tool_timeout_sec
+        self._emit_hitl_waiting_placeholder = emit_hitl_waiting_placeholder
         self._parallel_sem = asyncio.Semaphore(max(1, int(max_parallel_tools)))
         self._group_sems: dict[str, asyncio.Semaphore] = {
             str(grp): asyncio.Semaphore(max(1, int(lim)))
@@ -252,7 +254,11 @@ class ToolBatchExecutor:
             max_chars=after_outcome.max_observation_chars,
         )
         final_obs = compose_tool_observation(compact_body, after_outcome.guidance_note)
-        return emitted, _make_tool_msg(tc, final_obs, is_error=not exec_res.ok), after_outcome
+        return (
+            emitted,
+            _make_tool_msg(tc, final_obs, is_error=not exec_res.ok, result_kind=exec_res.result_kind),
+            after_outcome,
+        )
 
     async def execute_step(
         self,
@@ -279,7 +285,13 @@ class ToolBatchExecutor:
         outcome = ToolBatchOutcome()
         handled_call_ids: set[str] = set()
 
-        async def _fill_unhandled(reason_text: str, *, exclude_call_ids: Collection[str] = ()) -> None:
+        async def _fill_unhandled(
+            reason_text: str,
+            *,
+            exclude_call_ids: Collection[str] = (),
+            result_kind: ToolResultKind = "executed",
+            hitl_request_id: str | None = None,
+        ) -> None:
             # 排除等待 HITL 审批的 call_id，且仅将本次实际补齐的 call_id 标为已处理，避免覆盖后续恢复写回的真实结果
             excluded = set(exclude_call_ids)
             missing_ids: list[str] = []
@@ -287,11 +299,47 @@ class ToolBatchExecutor:
             for tc_item, _na in norm_calls:
                 if tc_item.id and tc_item.id not in handled_call_ids and tc_item.id not in excluded:
                     missing_ids.append(tc_item.id)
-                    missing.append(_make_tool_msg(tc_item, reason_text, is_error=True))
+                    missing.append(
+                        _make_tool_msg(
+                            tc_item,
+                            reason_text,
+                            is_error=True,
+                            result_kind=result_kind,
+                            hitl_request_id=hitl_request_id,
+                        )
+                    )
             if missing:
                 handled_call_ids.update(missing_ids)
                 messages.extend(missing)
                 await persist(missing, "tool_results")
+
+        async def _settle_short_circuits(
+            entries: Sequence[dict[str, Any]],
+            pending_msgs: list[LlmMessage],
+            remaining_out: list[dict[str, Any]],
+        ) -> AsyncIterator[SseEventFrame]:
+            # P1-3：早退前先结算前序已决定 ToolShortCircuitOk/Err 的条目，严禁被后续阻塞/取消覆写为占位
+            for ent_sc in entries:
+                bv_sc = ent_sc.get("verdict")
+                if isinstance(bv_sc, (ToolShortCircuitOk, ToolShortCircuitErr)):
+                    tc_sc = ent_sc["tc"]
+                    end_pl, tool_msg = await self._resolve_short_circuit_verdict(
+                        verdict=bv_sc,
+                        tc=tc_sc,
+                        norm_args=ent_sc["norm_args"],
+                        spec=ent_sc["spec"],
+                        step_id=ent_sc["step_id"],
+                        t0=ent_sc["t0"],
+                        ctx=ctx,
+                    )
+                    yield next_frame("step_end", end_pl)
+                    messages.append(tool_msg)
+                    pending_msgs.append(tool_msg)
+                    if tc_sc.id:
+                        handled_call_ids.add(tc_sc.id)
+                    _record_obs(tc_sc, tool_msg, observations_out)
+                else:
+                    remaining_out.append(ent_sc)
 
         async def _early_exit_siblings(
             tail_entries: Sequence[Mapping[str, Any]],
@@ -299,11 +347,17 @@ class ToolBatchExecutor:
             reject_reason: str,
             summary_text: str,
             fill_reason: str,
+            *,
+            fill_result_kind: ToolResultKind = "executed",
         ) -> AsyncIterator[SseEventFrame]:
+            # P1-1：统一先结算 tail_entries 内全部已判定 ToolShortCircuitOk/Err 的兄弟，再收口已执行与未执行条目
+            non_sc_tail: list[Mapping[str, Any]] = []
             unrun: list[Mapping[str, Any]] = []
             try:
+                async for sc_frame in _settle_short_circuits(tail_entries, pending_msgs, non_sc_tail):  # type: ignore[arg-type]
+                    yield sc_frame
                 async for ef in commit_executed_siblings(
-                    tail_entries,
+                    non_sc_tail,
                     pipeline=self._pipeline,
                     compaction=self._compaction,
                     finalize_after_outcome=self.finalize_after_outcome,
@@ -327,12 +381,12 @@ class ToolBatchExecutor:
                 reject_reason=reject_reason, summary_text=summary_text, next_frame=next_frame,
             ):
                 yield cf
-            await _fill_unhandled(fill_reason)
+            await _fill_unhandled(fill_reason, result_kind=fill_result_kind)
 
         for _is_concurrent, items in group_batches(norm_calls, self._registry):
             if await is_cancelled():
                 outcome.cancelled = True
-                await _fill_unhandled(cat.cancelled_tool_unrun_reason)
+                await _fill_unhandled(cat.cancelled_tool_unrun_reason, result_kind="cancelled")
                 outcome_box.append(outcome)
                 return
 
@@ -340,14 +394,26 @@ class ToolBatchExecutor:
             try:
                 for tc, norm_args, t_spec in items:
                     if await is_cancelled():
+                        sc_pending: list[LlmMessage] = []
+                        unrun_before_cancel: list[dict[str, Any]] = []
+                        try:
+                            async for sc_frame in _settle_short_circuits(
+                                batch_entries, sc_pending, unrun_before_cancel
+                            ):
+                                yield sc_frame
+                        finally:
+                            if sc_pending:
+                                to_flush_sc = list(sc_pending)
+                                sc_pending.clear()
+                                await asyncio.shield(persist(to_flush_sc, "tool_results"))
                         for cf in await close_unrun_entries(
-                            entries=batch_entries, registry=self._registry, ctx=ctx,
+                            entries=unrun_before_cancel, registry=self._registry, ctx=ctx,
                             reject_reason="TURN_CANCELLED",
                             summary_text=cat.cancelled_tool_unrun_reason, next_frame=next_frame,
                         ):
                             yield cf
                         outcome.cancelled = True
-                        await _fill_unhandled(cat.cancelled_tool_unrun_reason)
+                        await _fill_unhandled(cat.cancelled_tool_unrun_reason, result_kind="cancelled")
                         outcome_box.append(outcome)
                         return
 
@@ -398,8 +464,20 @@ class ToolBatchExecutor:
                                 "SUBAGENT_HITL_BLOCKED", cat.hitl_disabled_step_hint,
                             )
                         else:
+                            sc_pending_hitl: list[LlmMessage] = []
+                            unrun_before_hitl: list[dict[str, Any]] = []
+                            try:
+                                async for sc_frame in _settle_short_circuits(
+                                    batch_entries, sc_pending_hitl, unrun_before_hitl
+                                ):
+                                    yield sc_frame
+                            finally:
+                                if sc_pending_hitl:
+                                    to_flush_hitl = list(sc_pending_hitl)
+                                    sc_pending_hitl.clear()
+                                    await asyncio.shield(persist(to_flush_hitl, "tool_results"))
                             for cf in await close_unrun_entries(
-                                entries=batch_entries, registry=self._registry, ctx=ctx,
+                                entries=unrun_before_hitl, registry=self._registry, ctx=ctx,
                                 reject_reason="CONCURRENT_BATCH_HITL_PAUSED",
                                 summary_text=cat.hitl_paused_batch_summary, next_frame=next_frame,
                             ):
@@ -413,9 +491,22 @@ class ToolBatchExecutor:
                                 "latencyMs": int((time.monotonic() - t0) * 1000),
                                 "summary": cat.hitl_waiting_summary,
                             })
+                            if self._emit_hitl_waiting_placeholder and tc.id and tc.id not in handled_call_ids:
+                                waiting_msg = _make_tool_msg(
+                                    tc,
+                                    cat.hitl_waiting_summary,
+                                    is_error=False,
+                                    result_kind="hitl_waiting",
+                                    hitl_request_id=before_verdict.request.request_id,
+                                )
+                                handled_call_ids.add(tc.id)
+                                messages.append(waiting_msg)
+                                await persist([waiting_msg], "tool_results")
                             await _fill_unhandled(
                                 cat.hitl_paused_skip_reason,
                                 exclude_call_ids={tc.id} if tc.id else (),
+                                result_kind="hitl_sibling_skipped",
+                                hitl_request_id=before_verdict.request.request_id,
                             )
                             yield next_frame(
                                 "hitl_request",
@@ -501,14 +592,18 @@ class ToolBatchExecutor:
                                 await asyncio.gather(*unfinished, return_exceptions=True)
 
                     if batch_cancelled:
-                        for cf in await close_unrun_entries(
-                            entries=batch_entries, registry=self._registry, ctx=ctx,
-                            reject_reason="TURN_CANCELLED",
-                            summary_text=cat.cancelled_tool_unrun_reason, next_frame=next_frame,
+                        # P1-2：复用统一 _early_exit_siblings 先结算已短路与已真实执行完成的兄弟，再关闭未执行兄弟
+                        cancel_pending: list[LlmMessage] = []
+                        async for ef in _early_exit_siblings(
+                            batch_entries,
+                            cancel_pending,
+                            "TURN_CANCELLED",
+                            cat.cancelled_tool_unrun_reason,
+                            cat.cancelled_tool_unrun_reason,
+                            fill_result_kind="cancelled",
                         ):
-                            yield cf
+                            yield ef
                         outcome.cancelled = True
-                        await _fill_unhandled(cat.cancelled_tool_unrun_reason)
                         outcome_box.append(outcome)
                         return
 
@@ -526,6 +621,7 @@ class ToolBatchExecutor:
                             async for ef in _early_exit_siblings(
                                 batch_entries[idx:], pending_msgs, "TURN_CANCELLED",
                                 cat.cancelled_tool_unrun_reason, cat.cancelled_tool_unrun_reason,
+                                fill_result_kind="cancelled",
                             ):
                                 yield ef
                             outcome.cancelled = True
@@ -594,6 +690,7 @@ class ToolBatchExecutor:
                             async for ef in _early_exit_siblings(
                                 batch_entries[idx + 1 :], pending_msgs, "HITL_DISABLED",
                                 cat.hitl_disabled_skip_reason, cat.hitl_disabled_skip_reason,
+                                fill_result_kind="hitl_sibling_skipped",
                             ):
                                 yield ef
                             outcome_box.append(outcome)
@@ -606,6 +703,7 @@ class ToolBatchExecutor:
                             async for ef in _early_exit_siblings(
                                 batch_entries[idx + 1 :], pending_msgs, "CONCURRENT_BATCH_HITL_PAUSED",
                                 cat.hitl_paused_skip_reason, cat.hitl_paused_skip_reason,
+                                fill_result_kind="hitl_sibling_skipped",
                             ):
                                 yield ef
                             yield next_frame(
@@ -624,6 +722,7 @@ class ToolBatchExecutor:
                             async for ef in _early_exit_siblings(
                                 batch_entries[idx + 1 :], pending_msgs, "BATCH_LOOP_ABORTED",
                                 cat.batch_aborted_summary, cat.abort_tool_unrun_reason,
+                                fill_result_kind="aborted",
                             ):
                                 yield ef
                             outcome_box.append(outcome)

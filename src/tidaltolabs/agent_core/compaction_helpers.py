@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
 
-from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
-from tidaltolabs.agent_core.prompts_zh import LEGACY_MICRO_COMPACT_MARKERS
+from tidaltolabs.agent_core.context import PLACEHOLDER_RESULT_KINDS
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, LEGACY_MICRO_COMPACT_MARKERS, PromptCatalog
 
 #: 进入档位 1 时收紧保留的近期工具调用轮数
 TIGHTENED_KEEP_TOOL_ROUNDS = 2
+
+
+def _is_placeholder_msg(msg: LlmMessage) -> bool:
+    """判定 tool 消息是否为内核生成的占位结果（非真实执行结果）。"""
+    meta = msg.metadata
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("is_placeholder") is True:
+        return True
+    raw_kind = meta.get("result_kind")
+    return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS
 
 
 def extract_message_text(msg: LlmMessage) -> str:
@@ -242,16 +253,38 @@ def ensure_tool_call_pairing(
         repaired_body.append(eff_msg)
 
         consumed = [False] * len(window_results)
+        # P1-6：以 (orig_id, tool_name) 追踪真实匹配结果，防止同 call_id 异名工具误删孤儿占位
+        matched_real_pairs: set[tuple[str, str]] = set()
+        matched_real_ids: set[str] = set()
         for orig_id, eff_id, tc_name in call_mappings:
             match_i: int | None = None
             if orig_id:
-                # 优先在当前窗口内匹配 orig_id 且工具名一致的未消费结果
-                for w_i, (_sm, r_blk) in enumerate(window_results):
-                    if not consumed[w_i] and r_blk.call_id == orig_id and r_blk.name == tc_name:
+                # 四级优先级：同名真实结果 > 无名真实结果 > 同名占位结果 > 无名占位结果
+                for w_i, (sm, r_blk) in enumerate(window_results):
+                    if (
+                        not consumed[w_i]
+                        and r_blk.call_id == orig_id
+                        and r_blk.name == tc_name
+                        and not _is_placeholder_msg(sm)
+                    ):
                         match_i = w_i
                         break
                 if match_i is None:
-                    # 仅退回匹配 orig_id 一致且未填 tool name 的结果块，避免同窗口不同名重复 call_id 错配
+                    for w_i, (sm, r_blk) in enumerate(window_results):
+                        if (
+                            not consumed[w_i]
+                            and r_blk.call_id == orig_id
+                            and not r_blk.name
+                            and not _is_placeholder_msg(sm)
+                        ):
+                            match_i = w_i
+                            break
+                if match_i is None:
+                    for w_i, (_sm, r_blk) in enumerate(window_results):
+                        if not consumed[w_i] and r_blk.call_id == orig_id and r_blk.name == tc_name:
+                            match_i = w_i
+                            break
+                if match_i is None:
                     for w_i, (_sm, r_blk) in enumerate(window_results):
                         if not consumed[w_i] and r_blk.call_id == orig_id and not r_blk.name:
                             match_i = w_i
@@ -259,6 +292,9 @@ def ensure_tool_call_pairing(
             if match_i is not None:
                 consumed[match_i] = True
                 src_msg, res_blk = window_results[match_i]
+                if not _is_placeholder_msg(src_msg) and orig_id:
+                    matched_real_pairs.add((orig_id, tc_name))
+                    matched_real_ids.add(orig_id)
                 if eff_id == orig_id and len(src_msg.blocks) == 1 and res_blk.call_id == eff_id:
                     repaired_body.append(src_msg)
                 else:
@@ -289,12 +325,18 @@ def ensure_tool_call_pairing(
                                 is_error=True,
                             ),
                         ),
+                        metadata={"result_kind": "pairing_repaired", "is_placeholder": True},
                     )
                 )
 
-        # 保留当前窗口内未被消费的孤儿 tool_result 块，杜绝多块 tool 消息丢弃真实结果
+        # 保留当前窗口内未被消费的孤儿 tool_result 块；仅当同 (call_id, tool_name) 或无名占位命中真实结果时静默丢弃
         for w_i, (src_msg, res_blk) in enumerate(window_results):
             if not consumed[w_i]:
+                if _is_placeholder_msg(src_msg) and (
+                    (res_blk.call_id, res_blk.name) in matched_real_pairs
+                    or (not res_blk.name and res_blk.call_id in matched_real_ids)
+                ):
+                    continue
                 _emit_orphan_tool_result(src_msg, res_blk, repaired_body)
 
         idx = win_end

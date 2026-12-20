@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage, ToolCall
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
 from tidaltolabs.agent_core.compaction import extract_message_text
-from tidaltolabs.agent_core.context import AgentContext, EventSink, FrozenDict, FrozenList, ToolCallRequest
+from tidaltolabs.agent_core.context import (
+    PLACEHOLDER_RESULT_KINDS,
+    TOOL_RESULT_KINDS,
+    AgentContext,
+    EventSink,
+    FrozenDict,
+    FrozenList,
+    ToolCallRequest,
+    ToolResultKind,
+)
 from tidaltolabs.agent_core.policy import ModeSpec
 from tidaltolabs.agent_core.tools import ToolSpec
 
@@ -239,8 +248,21 @@ class ToolBatchOutcome:
     needs_refresh: bool = False
 
 
-def make_tool_msg(tc: ToolCall, content: str, *, is_error: bool = False) -> LlmMessage:
-    """构造单条标准 tool_result 消息。"""
+def make_tool_msg(
+    tc: ToolCall,
+    content: str,
+    *,
+    is_error: bool = False,
+    result_kind: ToolResultKind = "executed",
+    hitl_request_id: str | None = None,
+) -> LlmMessage:
+    """构造单条标准 tool_result 消息；仅非 executed 占位或带 HITL 请求 ID 时写入 metadata。"""
+    meta: dict[str, Any] = {}
+    if result_kind != "executed":
+        meta["result_kind"] = result_kind
+        meta["is_placeholder"] = True
+    if hitl_request_id:
+        meta["hitl_request_id"] = hitl_request_id
     return LlmMessage(
         role="tool",
         blocks=(
@@ -252,7 +274,28 @@ def make_tool_msg(tc: ToolCall, content: str, *, is_error: bool = False) -> LlmM
                 is_error=is_error,
             ),
         ),
+        metadata=meta,
     )
+
+
+def get_tool_message_result_kind(msg: LlmMessage) -> ToolResultKind:
+    """读取 tool 消息的结构化 result_kind 标记；未标记的历史消息保守视为 executed。"""
+    meta = msg.metadata
+    raw = meta.get("result_kind") if isinstance(meta, Mapping) else None
+    if isinstance(raw, str) and raw in TOOL_RESULT_KINDS:
+        return cast(ToolResultKind, raw)
+    return "executed"
+
+
+def is_placeholder_tool_message(msg: LlmMessage) -> bool:
+    """判断 tool 消息是否为内核生成的占位结果（兼容仅标记 is_placeholder 或仅标记 result_kind）。"""
+    meta = msg.metadata
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("is_placeholder") is True:
+        return True
+    raw_kind = meta.get("result_kind")
+    return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS
 
 
 def record_observation(tc: ToolCall, tool_msg: LlmMessage, observations_out: list[str]) -> None:

@@ -204,8 +204,13 @@ class RoutePhaseHandler:
             if isinstance(route_verdict, RouteContinue):
                 if route_verdict.candidate_hints:
                     state.route_hints = dict(route_verdict.candidate_hints)
-                    if "initial_packs" in state.route_hints and ctx.active_packs is None:
-                        ctx.active_packs = list(state.route_hints["initial_packs"])
+                    if "initial_packs" in state.route_hints:
+                        raw_init_packs = state.route_hints["initial_packs"]
+                        ctx.route_initial_packs = (
+                            list(raw_init_packs) if raw_init_packs is not None else None
+                        )
+                        if ctx.active_packs is None and raw_init_packs is not None:
+                            ctx.active_packs = list(raw_init_packs)
                 if route_verdict.user_directives:
                     run.user_directives = list(route_verdict.user_directives)
 

@@ -33,9 +33,10 @@ from tidaltolabs.agent_core.hooks import (
     ToolShortCircuitErr,
 )
 from tidaltolabs.agent_core.kernel import ReconcileLoopKernel
+from tidaltolabs.agent_core.memory import LoopWorkingMemory
 from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
 from tidaltolabs.agent_core.policy import ModeSpec
-from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog, clone_and_bind_prompt_catalog
 from tidaltolabs.agent_core.state import (
     SUBAGENT_PROFILE,
     LoopConfig,
@@ -254,22 +255,44 @@ class SubagentRunner:
         self._artifact_collectors = tuple(cfg.artifact_collectors)
         if cfg.loop_config is not None:
             overrides: dict[str, Any] = {}
-            if cfg.retry_policy is not None:
-                overrides["output_retry_policy"] = cfg.retry_policy
-            if cfg.surface_guard is not None:
-                overrides["surface_guard"] = cfg.surface_guard
+            should_propagate_catalog = self._catalog is not DEFAULT_PROMPT_CATALOG
+            eff_retry_pol = cfg.retry_policy if cfg.retry_policy is not None else cfg.loop_config.output_retry_policy
+            if should_propagate_catalog and eff_retry_pol.prompt_catalog is None:
+                eff_retry_pol = replace(eff_retry_pol, prompt_catalog=self._catalog)
+            if eff_retry_pol is not cfg.loop_config.output_retry_policy:
+                overrides["output_retry_policy"] = eff_retry_pol
+            eff_guard_base = cfg.surface_guard if cfg.surface_guard is not None else cfg.loop_config.surface_guard
+            if eff_guard_base is not None:
+                eff_guard_bound = (
+                    clone_and_bind_prompt_catalog(eff_guard_base, self._catalog)
+                    if should_propagate_catalog
+                    else eff_guard_base
+                )
+                if eff_guard_bound is not cfg.loop_config.surface_guard:
+                    overrides["surface_guard"] = eff_guard_bound
+            eff_fb_base = cfg.loop_config.fallback_builder
+            if eff_fb_base is not None and should_propagate_catalog:
+                eff_fb_bound = clone_and_bind_prompt_catalog(eff_fb_base, self._catalog)
+                if eff_fb_bound is not cfg.loop_config.fallback_builder:
+                    overrides["fallback_builder"] = eff_fb_bound
             if cfg.step_options_resolver is not None:
                 overrides["step_options_resolver"] = cfg.step_options_resolver
             if cfg.step_presentation_resolver is not None:
                 overrides["step_presentation_resolver"] = cfg.step_presentation_resolver
-            if cfg.prompt_catalog is not None and cfg.loop_config.prompt_catalog is not cfg.prompt_catalog:
+            if should_propagate_catalog and cfg.loop_config.prompt_catalog is not self._catalog:
                 overrides["prompt_catalog"] = self._catalog
             self._loop_config = replace(cfg.loop_config, **overrides) if overrides else cfg.loop_config
             self._retry_policy = self._loop_config.output_retry_policy
             self._surface_guard = self._loop_config.surface_guard
         else:
-            self._retry_policy = cfg.retry_policy or OutputRetryPolicy(max_retries=1, prompt_catalog=self._catalog)
-            self._surface_guard = cfg.surface_guard or OutputSurfaceGuard(prompt_catalog=self._catalog)
+            raw_retry = cfg.retry_policy or OutputRetryPolicy(max_retries=1, prompt_catalog=self._catalog)
+            self._retry_policy = (
+                replace(raw_retry, prompt_catalog=self._catalog)
+                if raw_retry.prompt_catalog is None
+                else raw_retry
+            )
+            raw_guard = cfg.surface_guard or OutputSurfaceGuard(prompt_catalog=self._catalog)
+            self._surface_guard = clone_and_bind_prompt_catalog(raw_guard, self._catalog)
             self._loop_config = LoopConfig(
                 output_retry_policy=self._retry_policy,
                 surface_guard=self._surface_guard,
@@ -402,6 +425,7 @@ class SubagentRunner:
             conversation_uid=parent_ctx.conversation_uid,
             run_id=parent_ctx.run_id,
             llm=parent_ctx.llm,
+            working_memory=LoopWorkingMemory(prompt_catalog=self._catalog),
             depth=parent_ctx.depth + 1,
             metadata=clone_isolated_dict(parent_ctx.metadata, drop_keys=RESERVED_METADATA_KEYS),
             extras=clone_isolated_dict(parent_ctx.extras),

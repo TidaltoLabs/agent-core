@@ -18,6 +18,26 @@ if TYPE_CHECKING:
     from tidaltolabs.agent_core.app import DispatchPayloadStore
     from tidaltolabs.agent_core.policy import ModeSpec
 
+#: 工具返回语义类别（与 `tidaltolabs-agent-protocol>=1.2.0rc1` 的 `ToolResultKind` 完全同构，兼容 `1.1.0`）
+ToolResultKind = Literal[
+    "executed",
+    "hitl_waiting",
+    "hitl_sibling_skipped",
+    "cancelled",
+    "aborted",
+    "pairing_repaired",
+]
+TOOL_RESULT_KINDS: tuple[ToolResultKind, ...] = (
+    "executed",
+    "hitl_waiting",
+    "hitl_sibling_skipped",
+    "cancelled",
+    "aborted",
+    "pairing_repaired",
+)
+#: 内核生成的非真实执行占位结果类别集合
+PLACEHOLDER_RESULT_KINDS: frozenset[str] = frozenset(k for k in TOOL_RESULT_KINDS if k != "executed")
+
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 ResourceExtractor = Callable[[SseEventFrame], Iterable[tuple[str, str]]]
 
@@ -304,6 +324,12 @@ class ToolResult:
     error_message: str | None = None
     scope_key: str = "default"
     extra_events: list[dict[str, Any]] = field(default_factory=list)
+    result_kind: ToolResultKind = "executed"
+
+    @property
+    def is_placeholder(self) -> bool:
+        """标识当前结果是否为内核生成的占位结果（非真实执行结果）。"""
+        return self.result_kind != "executed"
 
 
 @dataclass
@@ -326,6 +352,7 @@ class AgentContext:
     latest_user_text: str = ""
     active_mode: ModeSpec | None = None
     active_packs: list[str] | None = None
+    route_initial_packs: list[str] | None = None
     extra_tool_names: list[str] = field(default_factory=list)
     usage: TurnUsageState = field(default_factory=TurnUsageState)
     emitted_resources: EmittedResourceTracker = field(default_factory=EmittedResourceTracker)
@@ -404,3 +431,18 @@ class AgentContext:
         if metadata is not None:
             payload["metadata"] = dict(metadata)
         await self.emit_event("custom_artifact", payload)
+
+
+def resolve_effective_packs(
+    ctx: AgentContext,
+    route_hints: Mapping[str, Any] | None = None,
+) -> tuple[list[str] | None, tuple[str, ...]]:
+    """统一解析当前有效工具包与额外解锁工具名（对齐软引导与 frozen_prefix_guard 硬拦截口径）。"""
+    packs = ctx.active_packs
+    if packs is None:
+        raw_packs = route_hints.get("initial_packs") if route_hints is not None else None
+        if raw_packs is not None:
+            packs = list(raw_packs)
+        elif ctx.route_initial_packs is not None:
+            packs = list(ctx.route_initial_packs)
+    return packs, tuple(ctx.extra_tool_names)

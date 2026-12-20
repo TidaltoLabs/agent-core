@@ -58,17 +58,29 @@ class ReconcilePhaseHandler:
             pre_think = state.effective_enable_thinking
             pre_tier = int(state.compaction.budget_tier)
             pre_fp = state.tools.resolved_fingerprint
+            pre_disabled = state.tools.disable_for_step
             c_llm, opts_llm, resolved_slot = await run.kernel._resolve_step_llm(
                 state=state,
                 is_synthesis=False,
                 default_slot=run.main_slot,
             )
             state.active_llm_slot = resolved_slot
-            run.cached_step_llm = (step, pre_est, pre_think, pre_tier, pre_fp, c_llm, opts_llm, resolved_slot)
+            run.cached_step_llm = (
+                step,
+                pre_est,
+                pre_think,
+                pre_tier,
+                pre_fp,
+                pre_disabled,
+                resolved_slot,
+                c_llm,
+                opts_llm,
+                resolved_slot,
+            )
 
         reconcile_results = await run.kernel._reconcile_all(state)
 
-        # 任一协调器发生变更或关键缓存维度变化时立即作废预解析缓存
+        # P1-2：恢复 resolved_fingerprint 比较，并纳入 disable_for_step、active_llm_slot、外部消息与收紧后的 token 阈值
         if run.cached_step_llm is not None:
             post_est = estimate_messages_tokens(state.messages) + estimate_messages_tokens(
                 state.ephemeral_tail_messages
@@ -76,8 +88,18 @@ class ReconcilePhaseHandler:
             post_think = state.effective_enable_thinking
             post_tier = int(state.compaction.budget_tier)
             post_fp = state.tools.resolved_fingerprint
-            any_changed = any(res.changed for res in reconcile_results)
-            if any_changed or run.cached_step_llm[:5] != (step, post_est, post_think, post_tier, post_fp):
+            post_disabled = state.tools.disable_for_step
+            post_slot = state.active_llm_slot or run.main_slot
+            pre_est = run.cached_step_llm[1]
+            compacted = any(ev_type == "context_compacted" for res in reconcile_results for ev_type, _ in res.events)
+            external_injected = any(res.reason == "external_messages_injected" for res in reconcile_results)
+            est_shifted = abs(post_est - pre_est) > max(256, pre_est // 5)
+            if (
+                compacted
+                or external_injected
+                or est_shifted
+                or run.cached_step_llm[2:7] != (post_think, post_tier, post_fp, post_disabled, post_slot)
+            ):
                 run.cached_step_llm = None
 
         for res in reconcile_results:
@@ -111,10 +133,17 @@ class CallLlmPhaseHandler:
         post_think = state.effective_enable_thinking
         post_tier = int(state.compaction.budget_tier)
         post_fp = state.tools.resolved_fingerprint
+        post_disabled = state.tools.disable_for_step
+        post_slot = state.active_llm_slot or run.main_slot
         cached_llm = run.cached_step_llm
         run.cached_step_llm = None
-        if cached_llm is not None and cached_llm[:5] == (step, post_est, post_think, post_tier, post_fp):
-            _, _, _, _, _, chat_client, step_options, eff_slot = cached_llm
+        if (
+            cached_llm is not None
+            and cached_llm[0] == step
+            and cached_llm[2:7] == (post_think, post_tier, post_fp, post_disabled, post_slot)
+            and abs(post_est - cached_llm[1]) <= max(256, cached_llm[1] // 5)
+        ):
+            _, _, _, _, _, _, _, chat_client, step_options, eff_slot = cached_llm
         else:
             chat_client, step_options, eff_slot = await run.kernel._resolve_step_llm(
                 state=state,
@@ -272,6 +301,8 @@ class CallLlmPhaseHandler:
                             history=non_sys,
                             force=True,
                         )
+                        if outcome.usage is not None:
+                            state.usage.add_usage(outcome.usage)
                         if outcome.compacted and outcome.summary:
                             cat = run.kernel._catalog
                             compacted_msgs = [

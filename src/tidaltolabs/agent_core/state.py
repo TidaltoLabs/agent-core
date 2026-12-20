@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from tidaltolabs.agent_llm import ChatOptions, LlmContentBlock, LlmMessage, ToolCall
 from tidaltolabs.agent_protocol import (
@@ -92,6 +92,10 @@ class CompactionState:
     context_overflow_retried: bool = False
 
 
+#: 工具披露策略（动态重排 / 仅末尾追加 / 整轮冻结前缀字节不变）
+DisclosureMode = Literal["dynamic_schema", "append_only_schema", "frozen_prefix_guard"]
+
+
 @dataclass
 class ToolVisibilityState:
     """单轮可见工具集与指纹缓存正交子对象。"""
@@ -102,6 +106,7 @@ class ToolVisibilityState:
     desired_fingerprint: str = ""
     resolved_fingerprint: str = ""
     disable_for_step: bool = False
+    frozen_initialized: bool = False
 
 
 @dataclass
@@ -216,6 +221,10 @@ class LoopConfig:
     stream_synthesis: bool = False
     max_reconcile_passes: int = 2
     prompt_catalog: PromptCatalog | None = None
+    # 决策 D41（选项 A）：默认 False，保持 v1.1.0-rc.3 对暂停工具不提前落盘占位消息的行为
+    emit_hitl_waiting_placeholder: bool = False
+    # 决策 D46：工具披露模式（dynamic_schema / append_only_schema / frozen_prefix_guard）
+    disclosure_mode: DisclosureMode = "dynamic_schema"
 
     def __post_init__(self) -> None:
         # 使用兼容 stdlib/jsonschema 的 FrozenDict 冻结，防止运行期跨租户污染

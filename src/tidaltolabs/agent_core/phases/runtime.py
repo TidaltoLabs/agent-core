@@ -37,8 +37,8 @@ class TurnRunContext:
     user_directives: list[str] = field(default_factory=list)
     guard_system_prefix_append: str | None = None
     persist_final_answer: bool = True
-    #: 缓存键：(step, est_tokens, enable_thinking, budget_tier, resolved_fingerprint)
-    cached_step_llm: tuple[int, int, bool, int, str, Any, Any, str] | None = None
+    #: 缓存键：(step, est_tokens, enable_thinking, budget_tier, resolved_fingerprint, disable_for_step, active_slot)
+    cached_step_llm: tuple[int, int, bool, int, str, bool, str, Any, Any, str] | None = None
 
     def next_frame(self, event_name: str, payload: dict[str, Any]) -> SseEventFrame:
         """分配单调递增 seq、构造强类型 SSE 帧并由开放式追踪器自动登记资源 ID。"""
@@ -177,6 +177,9 @@ class TurnRunContext:
                     eff_finish_reason = "hitl_paused"
                 elif terminal_phase == "cancelled":
                     eff_finish_reason = "cancelled"
+                elif terminal_phase == "failed" and eff_finish_reason != "circuit_breaker":
+                    # FinishReason 枚举无 error 项，failed 终态默认对齐为 circuit_breaker 并自动标 status="error"
+                    eff_finish_reason = "circuit_breaker"
             elif fin_out.finish_reason_override is not None:
                 eff_finish_reason = fin_out.finish_reason_override
 

@@ -21,10 +21,11 @@ from tidaltolabs.agent_core.compaction import (
     estimate_messages_tokens,
     estimate_tools_tokens,
 )
-from tidaltolabs.agent_core.context import thaw_json_value
+from tidaltolabs.agent_core.context import resolve_effective_packs, thaw_json_value
 from tidaltolabs.agent_core.hooks import FailurePolicy
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
 from tidaltolabs.agent_core.state import (
+    DisclosureMode,
     LoopConfig,
     MicroCompactedCallback,
     ReconcileResult,
@@ -114,11 +115,17 @@ class ToolVisibilityReconciler:
         *,
         tool_graph: ToolGraph | None = None,
         prompt_catalog: PromptCatalog | None = None,
+        disclosure_mode: DisclosureMode = "dynamic_schema",
     ) -> None:
         self._registry = registry
         self._tool_graph = tool_graph
         self._graph_version: int = 0
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
+        self._disclosure_mode: DisclosureMode = disclosure_mode
+
+    def set_disclosure_mode(self, disclosure_mode: DisclosureMode) -> None:
+        """动态更新工具披露模式（dynamic_schema / append_only_schema / frozen_prefix_guard）。"""
+        self._disclosure_mode = disclosure_mode
 
     def set_tool_graph(self, tool_graph: ToolGraph | None) -> None:
         """动态更新控制平面工具关联图谱并递增图谱版本号。"""
@@ -126,12 +133,10 @@ class ToolVisibilityReconciler:
         self._graph_version += 1
 
     def _read_packs_and_extra(self, state: TurnState) -> tuple[list[str] | None, tuple[str, ...]]:
-        packs = state.ctx.active_packs
-        if packs is None:
+        if state.ctx.active_packs is None and "initial_packs" in state.route_hints:
             raw_packs = state.route_hints.get("initial_packs")
-            packs = list(raw_packs) if raw_packs is not None else None
-        extra_names = tuple(state.ctx.extra_tool_names)
-        return packs, extra_names
+            state.ctx.route_initial_packs = list(raw_packs) if raw_packs is not None else None
+        return resolve_effective_packs(state.ctx, state.route_hints)
 
     @staticmethod
     def _hash_locked_tools(locked_tools: Any) -> str | None:
@@ -192,15 +197,9 @@ class ToolVisibilityReconciler:
                     seen.add(item.name)
         return selected
 
-    async def reconcile(self, state: TurnState) -> ReconcileResult | None:
-        fp = self._compute_fingerprint(state)
-        state.tools.desired_fingerprint = fp
-        if not state.tools.dirty and fp == state.tools.resolved_fingerprint:
-            return None
-        specs = self._resolve_visible_specs(state)
-        state.tools.visible_specs = specs
+    def _build_openai_tools(self, state: TurnState, specs: list[ToolSpec]) -> list[dict[str, Any]]:
         if self._tool_graph is not None and state.spec.annotate_tool_graph:
-            state.tools.openai_tools = [
+            return [
                 {
                     "type": "function",
                     "function": {
@@ -215,8 +214,67 @@ class ToolVisibilityReconciler:
                 }
                 for s in specs
             ]
+        return self._registry.to_openai_tools(specs)
+
+    def _resolve_frozen_all_specs(self, state: TurnState) -> list[ToolSpec]:
+        spec = state.spec
+        excluded = set(spec.excluded_tool_names)
+        if spec.locked_tools is not None:
+            specs = [s for s in spec.locked_tools if s.name not in excluded]
         else:
-            state.tools.openai_tools = self._registry.to_openai_tools(specs)
+            specs = self._registry.list_tools(state.mode, state.ctx, exclude_names=excluded)
+        return sorted(specs, key=lambda s: s.name)
+
+    def _append_frozen_guidance_tail(self, state: TurnState) -> None:
+        packs, extra_names = self._read_packs_and_extra(state)
+        if packs is None and not extra_names:
+            return
+        unlocked_specs = self._resolve_visible_specs(state)
+        unlocked_names = sorted(s.name for s in unlocked_specs)
+        summary = ", ".join(unlocked_names) if unlocked_names else "(none)"
+        state.ephemeral_tail_messages.append(
+            LlmMessage.text(
+                "user",
+                f"[Tool disclosure notice] Currently unlocked tools: {summary}. "
+                "Do not invoke locked tools; call search_tools or expand_tool_access to unlock them first.",
+            )
+        )
+
+    async def reconcile(self, state: TurnState) -> ReconcileResult | None:
+        fp = self._compute_fingerprint(state)
+        state.tools.desired_fingerprint = fp
+        if self._disclosure_mode == "frozen_prefix_guard":
+            # 整轮冻结工具 Schema 顺序与内容（字节级不变），仅经尾注软引导提示已解锁集合
+            if not state.tools.frozen_initialized:
+                frozen_specs = self._resolve_frozen_all_specs(state)
+                state.tools.visible_specs = frozen_specs
+                state.tools.openai_tools = self._build_openai_tools(state, frozen_specs)
+                state.tools.resolved_fingerprint = fp
+                state.tools.dirty = False
+                state.tools.frozen_initialized = True
+                self._append_frozen_guidance_tail(state)
+                return ReconcileResult(changed=True, reason="tools_schema_frozen")
+            self._append_frozen_guidance_tail(state)
+            state.tools.dirty = False
+            return None
+
+        if not state.tools.dirty and fp == state.tools.resolved_fingerprint:
+            return None
+        specs = self._resolve_visible_specs(state)
+        if self._disclosure_mode == "append_only_schema":
+            # 保留已有顺序不重排，仅将新解锁工具按稳定键追加到末尾
+            if state.tools.visible_specs:
+                existing_names = {s.name for s in state.tools.visible_specs}
+                new_items = sorted((s for s in specs if s.name not in existing_names), key=lambda s: s.name)
+                if not new_items:
+                    state.tools.resolved_fingerprint = fp
+                    state.tools.dirty = False
+                    return None
+                specs = [*state.tools.visible_specs, *new_items]
+            else:
+                specs = sorted(specs, key=lambda s: s.name)
+        state.tools.visible_specs = specs
+        state.tools.openai_tools = self._build_openai_tools(state, specs)
         state.tools.resolved_fingerprint = fp
         state.tools.dirty = False
         return ReconcileResult(changed=True, reason="tools_schema_refreshed")
@@ -414,6 +472,9 @@ class ContextBudgetReconciler:
                 comp.tier2_helped_last = False
                 comp.last_compacted_msg_count = len(state.messages)
                 outcome = None
+
+            if outcome is not None and outcome.usage is not None:
+                state.usage.add_usage(outcome.usage)
 
             if outcome is not None and outcome.llm_failed:
                 logger.warning(

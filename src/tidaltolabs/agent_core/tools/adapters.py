@@ -122,7 +122,16 @@ class McpToolAdapter:
         st = self._sessions.get(scope_key)
         if st is None:
             while len(self._sessions) >= self._max_sessions:
-                self._sessions.popitem(last=False)
+                # LRU 淘汰跳过正在初始化或持锁的会话条目，避免并发初始化竞态
+                evict_key: str | None = None
+                for k, entry in self._sessions.items():
+                    lock = entry.get("lock")
+                    if lock is None or not lock.locked():
+                        evict_key = k
+                        break
+                if evict_key is None:
+                    break
+                self._sessions.pop(evict_key, None)
             st = {"session_id": None, "initialized": False, "lock": asyncio.Lock()}
             self._sessions[scope_key] = st
         else:

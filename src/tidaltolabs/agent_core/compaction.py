@@ -14,6 +14,7 @@ from tidaltolabs.agent_llm import (
     LlmMessage,
     LlmRouter,
     SupportsJudgmentRouter,
+    TokenUsage,
     coerce_llm_message,
     run_judgment,
 )
@@ -124,6 +125,7 @@ class CompactionOutcome:
     before_tokens: int
     after_tokens: int
     llm_failed: bool = False
+    usage: TokenUsage | None = None
 
 
 class ContextGovernance:
@@ -272,6 +274,7 @@ class ContextGovernance:
         eff_prompt = self._cfg.summary_prompt or cat.rolling_summary_prompt
         summary_text: str | None = None
         llm_failed = False
+        summary_usage: TokenUsage | None = None
         spec = JudgmentSpec(
             name="context_summary",
             output="text",
@@ -295,6 +298,8 @@ class ContextGovernance:
                 router=llm,
                 slot=compactor_slot,
             )
+            if j_res.raw is not None and j_res.raw.usage is not None:
+                summary_usage = j_res.raw.usage
             if j_res.outcome == "ok" and isinstance(j_res.value, str) and j_res.value.strip():
                 summary_text = self._sanitizer.sanitize_text(j_res.value.strip(), max_len=6000)
             else:
@@ -314,6 +319,7 @@ class ContextGovernance:
             before_tokens=before_tokens,
             after_tokens=after_tokens,
             llm_failed=llm_failed,
+            usage=summary_usage,
         )
 
     def enforce_overflow_guard(

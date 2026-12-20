@@ -1,0 +1,105 @@
+{
+  "version": "1.2.0rc1",
+  "removed_modules": {
+    "tidaltolabs.agent_core.egress_guards": "Moved to tidaltolabs.agent_plugins.egress"
+  },
+  "removed_exports": {
+    "DEFAULT_BUSINESS_FALLBACK_PROFILE": "Moved to tidaltolabs.agent_plugins.egress.build_business_fallback_profile",
+    "DEFAULT_TECHNICAL_FALLBACK_PROFILE": "Moved to tidaltolabs.agent_plugins.egress.build_technical_fallback_profile",
+    "ReplyLanguageExitGateHook": "Moved to tidaltolabs.agent_plugins.egress",
+    "is_english_dominant": "Moved to tidaltolabs.agent_plugins.egress",
+    "SqlSafetyExitGateHook": "Moved to tidaltolabs.agent_plugins.egress",
+    "build_business_fallback_profile": "Moved to tidaltolabs.agent_plugins.egress",
+    "build_technical_fallback_profile": "Moved to tidaltolabs.agent_plugins.egress"
+  },
+  "deprecated_flat_ctors": {
+    "IntentGuardHook": {
+      "config_class": "IntentGuardConfig",
+      "params": [
+        "order",
+        "blocked_keywords",
+        "fast_allow_hints",
+        "cross_mode_hints",
+        "cross_mode_messages",
+        "refuse_message",
+        "use_system1",
+        "check_injection_on_fast_allow",
+        "min_confidence",
+        "extra_questions",
+        "failure_policy",
+        "prompt_catalog"
+      ]
+    },
+    "SchemaValidateAndRepairHook": {
+      "config_class": "SchemaRepairConfig",
+      "params": [
+        "order",
+        "failure_policy",
+        "max_attempts",
+        "repair_slot",
+        "enable_repair",
+        "tolerate_name_drift",
+        "max_tokens",
+        "use_jsonschema",
+        "prompt_catalog"
+      ]
+    },
+    "SubagentRunner": {
+      "config_class": "SubagentRunnerConfig",
+      "params": [
+        "retry_policy",
+        "surface_guard",
+        "step_options_resolver",
+        "step_presentation_resolver",
+        "loop_config",
+        "emit_phase_changed",
+        "artifact_collectors",
+        "prompt_catalog"
+      ]
+    },
+    "McpToolAdapter": {
+      "config_class": "McpAdapterConfig",
+      "params": [
+        "modes",
+        "pack",
+        "tool_prefix",
+        "risk_level",
+        "headers_provider",
+        "timeout_sec",
+        "http_client",
+        "isolate_session_per_user",
+        "max_sessions"
+      ]
+    },
+    "DeclarativePackRouterHook": {
+      "config_class": "PackRouterConfig",
+      "params": [
+        "core_packs",
+        "all_packs",
+        "threshold",
+        "slot",
+        "order",
+        "hitl_pack_resolver",
+        "state_builder",
+        "on_routed",
+        "failure_policy"
+      ]
+    }
+  },
+  "cjk_prompt_catalog_targets": [
+    "AgentRuntimeApp",
+    "ContextGovernance",
+    "LoopConfig",
+    "SubagentRunnerConfig",
+    "LoopWorkingMemory"
+  ],
+  "placeholder_string_patterns": [
+    "Paused because a sibling tool requested interactive confirmation",
+    "did not finish or was cancelled",
+    "cancelled before this tool call ran",
+    "hitl_paused_skip_reason",
+    "missing_tool_result_placeholder",
+    "\u56e0\u540c\u6279\u524d\u5e8f\u5de5\u5177",
+    "\u672a\u5b8c\u6210\u6216\u5df2\u53d6\u6d88"
+  ]
+}

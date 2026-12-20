@@ -313,11 +313,14 @@ async def test_time_context_hook_failure_policy_and_reconciler_tier3() -> None:
     hook_standalone = TimeContextSuffixHook(now_fn=lambda: fixed_dt)
     assert "Today: 2026-12-16 (Wed)" in hook_standalone.build_block()
 
-    # 挂载到中文 prompt_catalog 控制平面后自动继承中文
+    # 挂载到中文 prompt_catalog 控制平面后，挂载副本自动继承中文且原共享实例不被原地篡改
     zh_app = AgentRuntimeApp(prompt_catalog=DefaultZhPromptCatalog())
     hook_auto = TimeContextSuffixHook(now_fn=lambda: fixed_dt)
     zh_app.register_hook(hook_auto)
-    assert "今天：2026-12-16（周三）" in hook_auto.build_block()
+    bound_auto = zh_app.pipeline.turn_routers[-1]
+    assert isinstance(bound_auto, TimeContextSuffixHook)
+    assert "今天：2026-12-16（周三）" in bound_auto.build_block()
+    assert "Today: 2026-12-16 (Wed)" in hook_auto.build_block()
 
     # 显式传 locale="en" 不被中文 app 覆盖
     hook_keep_en = TimeContextSuffixHook(now_fn=lambda: fixed_dt, locale="en")

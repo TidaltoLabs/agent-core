@@ -9,10 +9,17 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult
-from tidaltolabs.agent_core.hooks import AfterToolOutcome, FailurePolicy
+from tidaltolabs.agent_core.context import AgentContext, ToolCallRequest, ToolResult, resolve_effective_packs
+from tidaltolabs.agent_core.hooks import (
+    AfterToolOutcome,
+    BeforeToolVerdict,
+    FailurePolicy,
+    ToolProceed,
+    ToolShortCircuitErr,
+)
 from tidaltolabs.agent_core.policy import ModeSpec, ToolRiskLevel
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.state import DisclosureMode
 from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph, extract_consumed_entities, rank_tools
 from tidaltolabs.agent_core.tools import DisclosureDelta, ToolRegistry, ToolSpec, local_tool
 
@@ -47,9 +54,15 @@ class ToolResultBudgetHook:
     ) -> None:
         self.order = order
         self.failure_policy: FailurePolicy = failure_policy
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._max_chars = max(800, int(max_chars))
         self._dedup_min_chars = max(128, int(dedup_min_chars))
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
 
     async def after_tool(
         self,
@@ -83,20 +96,49 @@ class ToolResultBudgetHook:
 
 
 class ProgressiveDisclosureHook:
-    """AfterToolHook（默认 order=30）：消费 `ToolSpec.effect` 或 `result.summary.disclosure_delta`。"""
+    """AfterToolHook（默认 order=30）及 frozen_prefix_guard 未解锁工具拦截 BeforeToolHook（order=15）。"""
 
     def __init__(
         self,
         *,
         order: int = 30,
+        before_tool_order: int = 15,
         allowed_packs: Iterable[str] | None = None,
         registry: ToolRegistry | None = None,
         failure_policy: FailurePolicy = "fail_open",
+        disclosure_mode: DisclosureMode = "dynamic_schema",
     ) -> None:
         self.order = order
+        self.before_tool_order = before_tool_order
+        self.after_tool_order = order
         self.failure_policy: FailurePolicy = failure_policy
         self._allowed_packs = frozenset(allowed_packs) if allowed_packs is not None else None
         self._registry = registry
+        self._disclosure_mode: DisclosureMode = disclosure_mode
+
+    async def before_tool(
+        self,
+        call: ToolCallRequest,
+        spec: ToolSpec | None,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> BeforeToolVerdict:
+        """在 frozen_prefix_guard 模式下硬拦截尚未解锁的工具调用，避免重排工具 Schema 前缀。"""
+        _ = mode
+        if self._disclosure_mode != "frozen_prefix_guard" or spec is None or spec.is_meta:
+            return ToolProceed()
+        packs, extra_names = resolve_effective_packs(ctx)
+        if packs is None and not extra_names:
+            return ToolProceed()
+        unlocked_packs = set(packs or ())
+        unlocked_extras = set(extra_names)
+        if spec.pack in unlocked_packs or spec.name in unlocked_extras:
+            return ToolProceed()
+        return ToolShortCircuitErr(
+            "TOOL_NOT_UNLOCKED",
+            f"Tool '{call.name}' is locked in the current step. "
+            "Unlock it via search_tools or expand_tool_access first.",
+        )
 
     async def after_tool(
         self,
@@ -174,14 +216,15 @@ class ProgressiveDisclosureHook:
             ctx.active_packs = cur_packs
         if added_tools:
             ctx.extra_tool_names = cur_extra
+        should_refresh = self._disclosure_mode != "frozen_prefix_guard"
         return AfterToolOutcome(
             observation_text=obs,
             result_summary={
-                "refreshTools": True,
+                "refreshTools": should_refresh,
                 "addedPacks": added_packs,
                 "addedTools": added_tools,
             },
-            refresh_tools=True,
+            refresh_tools=should_refresh,
         )
 
 

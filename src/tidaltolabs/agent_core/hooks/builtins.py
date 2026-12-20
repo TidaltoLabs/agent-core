@@ -7,7 +7,7 @@ import hmac
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from tidaltolabs.agent_llm import DecisionQuestion
@@ -43,6 +43,10 @@ from tidaltolabs.agent_core.hooks.contracts import (
 )
 from tidaltolabs.agent_core.hooks.routing import (
     DeclarativePackRouterHook,
+    DisambiguationConfig,
+    DisambiguationEvaluator,
+    DisambiguationRequestBuilder,
+    DisambiguationRouterHook,
     PackRouterCallback,
     PackRouterConfig,
     PackRouterHitlResolver,
@@ -51,7 +55,7 @@ from tidaltolabs.agent_core.hooks.routing import (
 )
 from tidaltolabs.agent_core.output_guard import OutputRetryPolicy, OutputSurfaceGuard
 from tidaltolabs.agent_core.policy import ModeSpec
-from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog, clone_and_bind_prompt_catalog
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 from tidaltolabs.agent_core.tools import ToolSpec
 
@@ -103,6 +107,8 @@ class IntentGuardHook:
         cfg = config or IntentGuardConfig()
         self.order = cfg.order
         self.failure_policy: FailurePolicy = cfg.failure_policy
+        self._explicit_catalog: PromptCatalog | None = cfg.prompt_catalog
+        self._explicit_refuse_message: str | None = cfg.refuse_message
         self._catalog: PromptCatalog = cfg.prompt_catalog or DEFAULT_PROMPT_CATALOG
         self._blocked_keywords = tuple(k.lower() for k in cfg.blocked_keywords if k)
         self._fast_allow_hints = tuple(k.lower() for k in cfg.fast_allow_hints if k)
@@ -120,6 +126,13 @@ class IntentGuardHook:
         self._llm_fallback = llm_fallback
         self._extra_questions = dict(cfg.extra_questions or {})
         self._conflict_arbitrator = conflict_arbitrator
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
+            if self._explicit_refuse_message is None:
+                self._refuse_message = catalog.guard_default_refuse_message
 
     async def evaluate(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
         cat = self._catalog
@@ -307,7 +320,13 @@ class WorkingMemoryToolHook:
         self.before_tool_order = before_order if before_order is not None else (order if order is not None else 20)
         self.after_tool_order = after_order if after_order is not None else (order if order is not None else 10)
         self.failure_policy: FailurePolicy = failure_policy
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
 
     async def before_tool(
         self,
@@ -386,7 +405,13 @@ class RiskApprovalBeforeToolHook:
     ) -> None:
         self.order = order
         self.failure_policy: FailurePolicy = failure_policy
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
         self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时自动绑定控制平面提示词目录。"""
+        if self._explicit_catalog is None:
+            self._catalog = catalog
 
     def _build_approval_request(
         self,
@@ -476,12 +501,42 @@ class OutputSanitizerExitGateHook:
         retry_policy: OutputRetryPolicy | None = None,
         surface_guard: OutputSurfaceGuard | None = None,
         failure_policy: FailurePolicy = "fail_open",
+        prompt_catalog: PromptCatalog | None = None,
     ) -> None:
         self.order = order
         self.failure_policy: FailurePolicy = failure_policy
-        self._sanitizer = sanitizer or TextSanitizer()
-        self._retry_policy = retry_policy
-        self._surface_guard = surface_guard
+        self._explicit_catalog: PromptCatalog | None = prompt_catalog
+        self._catalog: PromptCatalog = prompt_catalog or DEFAULT_PROMPT_CATALOG
+        self._explicit_sanitizer = sanitizer
+        if sanitizer is not None:
+            self._sanitizer = (
+                clone_and_bind_prompt_catalog(sanitizer, prompt_catalog)
+                if prompt_catalog is not None
+                else sanitizer
+            )
+        else:
+            self._sanitizer = TextSanitizer(prompt_catalog=self._catalog)
+        if retry_policy is not None and prompt_catalog is not None and retry_policy.prompt_catalog is None:
+            self._retry_policy: OutputRetryPolicy | None = replace(retry_policy, prompt_catalog=prompt_catalog)
+        else:
+            self._retry_policy = retry_policy
+        if surface_guard is not None and prompt_catalog is not None:
+            self._surface_guard: OutputSurfaceGuard | None = clone_and_bind_prompt_catalog(
+                surface_guard, prompt_catalog
+            )
+        else:
+            self._surface_guard = surface_guard
+
+    def bind_prompt_catalog(self, catalog: PromptCatalog) -> None:
+        """在未显式指定 prompt_catalog 时绑定目录并克隆传播至未锁定子组件（显式锁定绝不穿透）。"""
+        if self._explicit_catalog is not None:
+            return
+        self._catalog = catalog
+        self._sanitizer = clone_and_bind_prompt_catalog(self._sanitizer, catalog)
+        if self._retry_policy is not None and self._retry_policy.prompt_catalog is None:
+            self._retry_policy = replace(self._retry_policy, prompt_catalog=catalog)
+        if self._surface_guard is not None:
+            self._surface_guard = clone_and_bind_prompt_catalog(self._surface_guard, catalog)
 
     async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
         if self._retry_policy is not None:
@@ -508,6 +563,10 @@ class OutputSanitizerExitGateHook:
 __all__ = [
     "ConflictArbitratorFn",
     "DeclarativePackRouterHook",
+    "DisambiguationConfig",
+    "DisambiguationEvaluator",
+    "DisambiguationRequestBuilder",
+    "DisambiguationRouterHook",
     "GuardFallbackFn",
     "IntentGuardConfig",
     "IntentGuardHook",
