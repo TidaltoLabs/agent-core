@@ -40,11 +40,11 @@ PLACEHOLDER_RESULT_KINDS: frozenset[str] = frozenset(k for k in TOOL_RESULT_KIND
 
 
 def is_placeholder_tool_message(msg: LlmMessage) -> bool:
-    """判断 tool 消息是否为内核生成的占位结果（兼容仅标记 is_placeholder 或仅标记 result_kind）。"""
+    """判断 tool 消息是否为内核生成的占位结果（兼容 is_placeholder、placeholder 与 result_kind）。"""
     meta = msg.metadata
     if not isinstance(meta, Mapping):
         return False
-    if meta.get("is_placeholder") is True:
+    if meta.get("is_placeholder") is True or meta.get("placeholder") is True:
         return True
     raw_kind = meta.get("result_kind")
     return isinstance(raw_kind, str) and raw_kind in PLACEHOLDER_RESULT_KINDS

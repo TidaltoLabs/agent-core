@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [1.2.0-rc.2] - 2026-12-20
+
+### 新增
+- **顶层导出与 `AgentKitProfile` 高频工厂补齐（`P2-3`）**：
+  - `tidaltolabs.agent_core` 顶层导出 `LocaleProfile` 与 `AgentKitProfile`（`__all__` 约束同步放宽为 `<= 80`，当前 77 项）；
+  - `AgentKitProfile` 新增 `working_memory(**kwargs)`、`subagent_runner_config(**kwargs)` 与 `micro_compact_messages(messages, **kwargs)` 三个工厂方法，默认注入 `self.prompt_catalog` 且显式参数优先级最高。
+
+### 修复
+- **占位工具消息判定兼容旧键（`P1-1`）**：`context.py` 的 `is_placeholder_tool_message(msg)` 兼容识别 `meta.get("is_placeholder") is True`、`meta.get("placeholder") is True` 及 `meta.get("result_kind") in PLACEHOLDER_RESULT_KINDS`。
+- **`compat_check` 误报与建议文案修复（`P2-1`）**：
+  - 区分支持 `profile=` 的目标（仅 `AgentRuntimeApp`）与仅支持 `prompt_catalog=` 的目标（`LoopConfig`/`LoopWorkingMemory`/`ContextGovernance`/`SubagentRunnerConfig` 等），避免对后者错误提示 `profile=`；
+  - 同一作用域内已作为 `loop_config=` 传入带有效 `prompt_catalog=` 或 `profile=` 的 `AgentRuntimeApp(...)` 的 `LoopConfig(...)`（支持内联与简单变量引用）自动免报 `AC003`；
+  - `migration_map.json` 的 `placeholder_string_patterns` 补充 `"本轮因人工确认请求已暂停"`、`"因人工确认暂停暂未执行"`、`"因人工确认请求已暂停"`。
+- **`register_hook` 返回实际挂载实例（`P2-2`）**：`AgentRuntimeApp.register_hook(hook: _HookT) -> _HookT` 返回浅拷贝绑定语种/时区后的 `eff_hook`，忽略返回值的既有调用方完全向后兼容。
+
+### 测试
+- 新增 `v1.2.0-rc.2` 专项回归单测，覆盖 `is_placeholder_tool_message` 兼容判定、`compat_check` 区分文案与上下文免报及新增 `AC004` 中文暂停前缀、`register_hook` 返回拷贝实例、顶层导出与 `AgentKitProfile` 3 个新工厂方法（含显式覆写 `prompt_catalog` 优先级）。
+
 ## [1.2.0-rc.1] - 2026-12-20
 
 ### 新增

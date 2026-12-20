@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from tidaltolabs.agent_core.compaction import CompactionConfig, ContextGovernance
     from tidaltolabs.agent_core.hooks.contracts import FailurePolicy
     from tidaltolabs.agent_core.hooks.routing import TimeContextSuffixHook
+    from tidaltolabs.agent_core.memory import LoopWorkingMemory
     from tidaltolabs.agent_core.output_guard import (
         OutputRetryPolicy,
         OutputSurfaceGuard,
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     )
     from tidaltolabs.agent_core.sanitizer import TextSanitizer
     from tidaltolabs.agent_core.state import LoopConfig
+    from tidaltolabs.agent_core.subagent import SubagentRunnerConfig
 
 
 @runtime_checkable
@@ -187,6 +189,27 @@ class AgentKitProfile:
             sanitizer=sanitizer,
             prompt_catalog=self.prompt_catalog,
         )
+
+    def working_memory(self, **kwargs: Any) -> LoopWorkingMemory:
+        """派生已绑定当前语种目录的 LoopWorkingMemory。"""
+        from tidaltolabs.agent_core.memory import LoopWorkingMemory
+
+        kwargs.setdefault("prompt_catalog", self.prompt_catalog)
+        return LoopWorkingMemory(**kwargs)
+
+    def subagent_runner_config(self, **kwargs: Any) -> SubagentRunnerConfig:
+        """派生已绑定当前语种目录的 SubagentRunnerConfig。"""
+        from tidaltolabs.agent_core.subagent import SubagentRunnerConfig
+
+        kwargs.setdefault("prompt_catalog", self.prompt_catalog)
+        return SubagentRunnerConfig(**kwargs)
+
+    def micro_compact_messages(self, messages: Any, **kwargs: Any) -> Any:
+        """按当前语种目录执行 Layer 1b 微压缩（显式传入 prompt_catalog 时优先使用显式参数）。"""
+        from tidaltolabs.agent_core.compaction import micro_compact_messages as _micro_compact_messages
+
+        kwargs.setdefault("prompt_catalog", self.prompt_catalog)
+        return _micro_compact_messages(messages, **kwargs)
 
     def resolved_loop_config(self) -> LoopConfig:
         """生成已将当前语种目录传播至子策略的 LoopConfig 副本。"""

@@ -1,4 +1,4 @@
-"""TidaltoLabs Agent Core 精简核心对外导出入口（<= 75 符号）。"""
+"""TidaltoLabs Agent Core 精简核心对外导出入口（<= 80 符号）。"""
 
 from tidaltolabs.agent_core.app import (
     AgentRuntimeApp,
@@ -64,7 +64,12 @@ from tidaltolabs.agent_core.policy import (
     RoleBasedAccessPolicy,
     ToolRiskLevel,
 )
-from tidaltolabs.agent_core.prompts import DefaultEnPromptCatalog, PromptCatalog
+from tidaltolabs.agent_core.prompts import (
+    AgentKitProfile,
+    DefaultEnPromptCatalog,
+    LocaleProfile,
+    PromptCatalog,
+)
 from tidaltolabs.agent_core.prompts_zh import DefaultZhPromptCatalog
 from tidaltolabs.agent_core.sanitizer import TextSanitizer
 from tidaltolabs.agent_core.state import (
@@ -91,7 +96,7 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
-__version__ = "1.2.0rc1"
+__version__ = "1.2.0rc2"
 
 __all__ = [
     "__version__",
@@ -100,6 +105,7 @@ __all__ = [
     "AfterToolHook",
     "AfterToolOutcome",
     "AgentContext",
+    "AgentKitProfile",
     "AgentRuntimeApp",
     "ArtifactResult",
     "AsyncExecutionHandler",
@@ -121,6 +127,7 @@ __all__ = [
     "GuardSuggestMode",
     "HitlResolution",
     "InMemoryDispatchPayloadStore",
+    "LocaleProfile",
     "LoopConfig",
     "LoopPolicy",
     "LoopWorkingMemory",

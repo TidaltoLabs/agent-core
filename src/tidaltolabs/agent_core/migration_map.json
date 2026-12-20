@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0rc1",
+  "version": "1.2.0rc2",
   "removed_modules": {
     "tidaltolabs.agent_core.egress_guards": "Moved to tidaltolabs.agent_plugins.egress"
   },
@@ -100,6 +100,9 @@
     "hitl_paused_skip_reason",
     "missing_tool_result_placeholder",
     "\u56e0\u540c\u6279\u524d\u5e8f\u5de5\u5177",
-    "\u672a\u5b8c\u6210\u6216\u5df2\u53d6\u6d88"
+    "\u672a\u5b8c\u6210\u6216\u5df2\u53d6\u6d88",
+    "\u672c\u8f6e\u56e0\u4eba\u5de5\u786e\u8ba4\u8bf7\u6c42\u5df2\u6682\u505c",
+    "\u56e0\u4eba\u5de5\u786e\u8ba4\u6682\u505c\u6682\u672a\u6267\u884c",
+    "\u56e0\u4eba\u5de5\u786e\u8ba4\u8bf7\u6c42\u5df2\u6682\u505c"
   ]
 }

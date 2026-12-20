@@ -7,7 +7,7 @@ import ast
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -47,7 +47,7 @@ def load_migration_map(map_path: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def _has_cjk_literal(tree: ast.AST) -> bool:
+def _docstring_node_ids(tree: ast.AST) -> set[int]:
     doc_ids: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
@@ -58,11 +58,28 @@ def _has_cjk_literal(tree: ast.AST) -> bool:
                 and isinstance(first.value.value, str)
             ):
                 doc_ids.add(id(first.value))
+    return doc_ids
+
+
+def _has_cjk_literal(tree: ast.AST) -> bool:
+    doc_ids = _docstring_node_ids(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
             if any("\u4e00" <= ch <= "\u9fff" for ch in node.value):
                 return True
     return False
+
+
+def _iter_literal_strings(node: ast.AST) -> Iterable[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield node.value
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        for elt in node.elts:
+            yield from _iter_literal_strings(elt)
+    elif isinstance(node, ast.Dict):
+        for val in node.values:
+            if val is not None:
+                yield from _iter_literal_strings(val)
 
 
 def _call_target_name(node: ast.Call) -> str | None:
@@ -83,6 +100,182 @@ def _const_bool(node: ast.AST) -> bool | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, bool):
         return node.value
     return None
+
+
+_PROFILE_ENABLED_TARGETS = frozenset({"AgentRuntimeApp"})
+_APP_AC003_SUGGESTION = (
+    "Pass profile=LocaleProfile.zh() or prompt_catalog=DefaultZhPromptCatalog() "
+    "(from tidaltolabs.agent_core)"
+)
+_CATALOG_ONLY_AC003_SUGGESTION = (
+    "Pass prompt_catalog=DefaultZhPromptCatalog() or build via AgentKitProfile "
+    "(from tidaltolabs.agent_core)"
+)
+
+
+def _is_non_none_expr(node: ast.AST) -> bool:
+    return not (isinstance(node, ast.Constant) and node.value is None)
+
+
+def _has_effective_catalog_or_profile(call: ast.Call) -> bool:
+    return any(
+        kw.arg in ("prompt_catalog", "profile") and _is_non_none_expr(kw.value)
+        for kw in call.keywords
+    )
+
+
+def _is_loop_config_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and _call_target_name(node) == "LoopConfig"
+
+
+def _merge_loop_envs(target: dict[str, set[int]], branches: list[dict[str, set[int]]]) -> None:
+    if not branches:
+        return
+    keys: set[str] = set()
+    for branch in branches:
+        keys.update(branch.keys())
+    for name in keys:
+        merged: set[int] = set()
+        for branch in branches:
+            merged.update(branch.get(name, ()))
+        if merged:
+            target[name] = merged
+
+
+def _copy_loop_env(env: dict[str, set[int]]) -> dict[str, set[int]]:
+    return {k: set(v) for k, v in env.items()}
+
+
+def _collect_exempt_loop_config_ids(tree: ast.AST) -> set[int]:
+    """收集同作用域内已传入带 prompt_catalog/profile 的 AgentRuntimeApp 的 LoopConfig 调用节点。"""
+    exempt_ids: set[int] = set()
+
+    def _scan_expr(node: ast.AST, env: dict[str, set[int]]) -> None:
+        if isinstance(node, ast.Lambda):
+            _scan_expr(node.body, {})
+            return
+        if isinstance(node, ast.Call):
+            if _call_target_name(node) == "AgentRuntimeApp" and _has_effective_catalog_or_profile(node):
+                for kw in node.keywords:
+                    if kw.arg != "loop_config":
+                        continue
+                    val = kw.value
+                    if _is_loop_config_call(val):
+                        exempt_ids.add(id(val))
+                    elif isinstance(val, ast.NamedExpr) and _is_loop_config_call(val.value):
+                        exempt_ids.add(id(val.value))
+                    elif isinstance(val, ast.Name) and val.id in env:
+                        exempt_ids.update(env[val.id])
+        for child in ast.iter_child_nodes(node):
+            _scan_expr(child, env)
+
+    def _scan_stmt_list(stmts: Sequence[ast.stmt], env: dict[str, set[int]]) -> None:
+        for stmt in stmts:
+            _scan_stmt(stmt, env)
+
+    def _scan_stmt(stmt: ast.stmt, env: dict[str, set[int]]) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                _scan_expr(dec, env)
+            for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
+                if default is not None:
+                    _scan_expr(default, env)
+            _scan_stmt_list(stmt.body, {})
+            return
+        if isinstance(stmt, ast.ClassDef):
+            for dec in stmt.decorator_list:
+                _scan_expr(dec, env)
+            for base in stmt.bases:
+                _scan_expr(base, env)
+            for kw in stmt.keywords:
+                _scan_expr(kw.value, env)
+            _scan_stmt_list(stmt.body, {})
+            return
+        if isinstance(stmt, ast.Assign):
+            _scan_expr(stmt.value, env)
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                name = stmt.targets[0].id
+                if _is_loop_config_call(stmt.value):
+                    env[name] = {id(stmt.value)}
+                else:
+                    env.pop(name, None)
+            return
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _scan_expr(stmt.value, env)
+                if isinstance(stmt.target, ast.Name):
+                    name = stmt.target.id
+                    if _is_loop_config_call(stmt.value):
+                        env[name] = {id(stmt.value)}
+                    else:
+                        env.pop(name, None)
+            return
+        if isinstance(stmt, ast.If):
+            _scan_expr(stmt.test, env)
+            body_env = _copy_loop_env(env)
+            else_env = _copy_loop_env(env)
+            _scan_stmt_list(stmt.body, body_env)
+            _scan_stmt_list(stmt.orelse, else_env)
+            _merge_loop_envs(env, [body_env, else_env])
+            return
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _scan_expr(stmt.iter, env)
+            body_env = _copy_loop_env(env)
+            else_env = _copy_loop_env(env)
+            _scan_stmt_list(stmt.body, body_env)
+            _scan_stmt_list(stmt.orelse, else_env)
+            _merge_loop_envs(env, [body_env, else_env])
+            return
+        if isinstance(stmt, ast.While):
+            _scan_expr(stmt.test, env)
+            body_env = _copy_loop_env(env)
+            else_env = _copy_loop_env(env)
+            _scan_stmt_list(stmt.body, body_env)
+            _scan_stmt_list(stmt.orelse, else_env)
+            _merge_loop_envs(env, [body_env, else_env])
+            return
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _scan_expr(item.context_expr, env)
+            _scan_stmt_list(stmt.body, env)
+            return
+        if isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
+            body: list[ast.stmt] = getattr(stmt, "body", [])
+            handlers: list[ast.ExceptHandler] = getattr(stmt, "handlers", [])
+            orelse: list[ast.stmt] = getattr(stmt, "orelse", [])
+            finalbody: list[ast.stmt] = getattr(stmt, "finalbody", [])
+            body_env = _copy_loop_env(env)
+            _scan_stmt_list(body, body_env)
+            branch_envs = [body_env]
+            for handler in handlers:
+                h_env = _copy_loop_env(env)
+                _scan_stmt_list(handler.body, h_env)
+                branch_envs.append(h_env)
+            if orelse:
+                else_env = _copy_loop_env(body_env)
+                _scan_stmt_list(orelse, else_env)
+                branch_envs.append(else_env)
+            _merge_loop_envs(env, branch_envs)
+            if finalbody:
+                _scan_stmt_list(finalbody, env)
+            return
+        if isinstance(stmt, ast.Match):
+            _scan_expr(stmt.subject, env)
+            branch_envs = []
+            for case in stmt.cases:
+                c_env = _copy_loop_env(env)
+                if case.guard is not None:
+                    _scan_expr(case.guard, c_env)
+                _scan_stmt_list(case.body, c_env)
+                branch_envs.append(c_env)
+            _merge_loop_envs(env, branch_envs)
+            return
+        for child in ast.iter_child_nodes(stmt):
+            _scan_expr(child, env)
+
+    if isinstance(tree, ast.Module):
+        _scan_stmt_list(tree.body, {})
+    return exempt_ids
 
 
 def scan_source(
@@ -116,6 +309,7 @@ def scan_source(
     placeholder_patterns: tuple[str, ...] = tuple(rules_map.get("placeholder_string_patterns") or ())
 
     uses_zh_context = _has_cjk_literal(tree)
+    exempt_loop_cfg_ids = _collect_exempt_loop_config_ids(tree) if "AC003" in active and uses_zh_context else set()
 
     for node in ast.walk(tree):
         # AC001: 已移除模块与旧顶层导出
@@ -181,17 +375,31 @@ def scan_source(
                         )
                     )
 
-            # AC003: 中文宿主漏传 prompt_catalog / profile
+            # AC003: 中文宿主漏传 prompt_catalog / profile（仅 AgentRuntimeApp 支持 profile=）
             if "AC003" in active and uses_zh_context and target in cjk_targets:
-                if "prompt_catalog" not in kw_names and "profile" not in kw_names:
+                if target == "LoopConfig" and id(node) in exempt_loop_cfg_ids:
+                    pass
+                elif target in _PROFILE_ENABLED_TARGETS:
+                    if "prompt_catalog" not in kw_names and "profile" not in kw_names:
+                        findings.append(
+                            Finding(
+                                rule="AC003",
+                                severity="warning",
+                                path=file_path,
+                                line=node.lineno,
+                                message=f"{target}(...) in a CJK file omits prompt_catalog/profile",
+                                suggestion=_APP_AC003_SUGGESTION,
+                            )
+                        )
+                elif "prompt_catalog" not in kw_names:
                     findings.append(
                         Finding(
                             rule="AC003",
                             severity="warning",
                             path=file_path,
                             line=node.lineno,
-                            message=f"{target}(...) in a CJK file omits prompt_catalog/profile",
-                            suggestion="Pass profile=LocaleProfile.zh() or prompt_catalog=DefaultZhPromptCatalog()",
+                            message=f"{target}(...) in a CJK file omits prompt_catalog",
+                            suggestion=_CATALOG_ONLY_AC003_SUGGESTION,
                         )
                     )
 
@@ -218,7 +426,7 @@ def scan_source(
                         )
                     )
 
-        # AC004: 脆弱占位字符串匹配（Compare 与 str.startswith/endswith/find）
+        # AC004: 脆弱占位字符串匹配（Compare、str.startswith/endswith/find/index 及常量赋值）
         if "AC004" in active:
             if isinstance(node, ast.Compare) and any(
                 isinstance(op, (ast.In, ast.NotIn, ast.Eq, ast.NotEq)) for op in node.ops
@@ -243,18 +451,33 @@ def scan_source(
                 and node.func.attr in ("startswith", "endswith", "find", "index")
                 and node.args
             ):
-                text = _const_str(node.args[0])
-                if text and any(pat in text for pat in placeholder_patterns):
-                    findings.append(
-                        Finding(
-                            rule="AC004",
-                            severity="warning",
-                            path=file_path,
-                            line=node.lineno,
-                            message=f"Fragile placeholder string match detected: {text!r}",
-                            suggestion="Use get_tool_message_result_kind(msg) or is_placeholder_tool_message(msg)",
+                for text in _iter_literal_strings(node.args[0]):
+                    if text and any(pat in text for pat in placeholder_patterns):
+                        findings.append(
+                            Finding(
+                                rule="AC004",
+                                severity="warning",
+                                path=file_path,
+                                line=node.lineno,
+                                message=f"Fragile placeholder string match detected: {text!r}",
+                                suggestion="Use get_tool_message_result_kind(msg) or is_placeholder_tool_message(msg)",
+                            )
                         )
-                    )
+                        break
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                for text in _iter_literal_strings(node.value):
+                    if text and any(pat in text for pat in placeholder_patterns):
+                        findings.append(
+                            Finding(
+                                rule="AC004",
+                                severity="warning",
+                                path=file_path,
+                                line=node.lineno,
+                                message=f"Fragile placeholder string match detected: {text!r}",
+                                suggestion="Use get_tool_message_result_kind(msg) or is_placeholder_tool_message(msg)",
+                            )
+                        )
+                        break
 
     return findings
 

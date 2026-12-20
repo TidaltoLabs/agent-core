@@ -608,11 +608,11 @@ async def test_p1_p2_timeouts_guard_regex_intent_graph_exit_and_terminal_overrid
 
 
 def test_architecture_gates_pep420_loc_exports_and_english_only_runtime() -> None:
-    """静态架构门禁：PEP 420、全 src 单文件 < 800 LOC、__all__ <= 75 及非 prompts_zh 零运行期中文。"""
+    """静态架构门禁：PEP 420、全 src 单文件 < 800 LOC、__all__ <= 80 及非 prompts_zh 零运行期中文。"""
     src_root = Path(__file__).resolve().parent.parent / "src" / "tidaltolabs"
     assert not (src_root / "__init__.py").exists(), "PEP 420 violation: src/tidaltolabs/__init__.py must not exist"
     assert not (src_root / "agent_core" / "egress_guards.py").exists(), "egress_guards.py must be deleted"
-    assert len(agent_core_pkg.__all__) <= 75, f"__all__ too wide: {len(agent_core_pkg.__all__)}"
+    assert len(agent_core_pkg.__all__) <= 80, f"__all__ too wide: {len(agent_core_pkg.__all__)}"
 
     for py_file in sorted((src_root / "agent_core").rglob("*.py")):
         text = py_file.read_text(encoding="utf-8")

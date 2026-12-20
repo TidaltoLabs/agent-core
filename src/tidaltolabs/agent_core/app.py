@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar, cast
 
 from tidaltolabs.agent_protocol import SseEventFrame
 
@@ -48,6 +48,8 @@ from tidaltolabs.agent_core.state import (
 from tidaltolabs.agent_core.subagent import SubagentRunner, SubagentRunnerConfig, SubagentSpec
 from tidaltolabs.agent_core.tool_graph import ToolGraph, build_tool_graph
 from tidaltolabs.agent_core.tools import ToolAdapter, ToolRegistry, ToolSpec, local_tool
+
+_HookT = TypeVar("_HookT")
 
 
 @dataclass(frozen=True)
@@ -324,9 +326,9 @@ class AgentRuntimeApp:
             self._refresh_tool_graph()
         return count
 
-    def register_hook(self, hook: Any) -> None:
-        """挂载 System 0 决策点 Hook；通过浅拷贝副本绑定语种与时区，避免污染跨 App 共享实例。"""
-        eff_hook = hook
+    def register_hook(self, hook: _HookT) -> _HookT:
+        """挂载 System 0 决策点 Hook 并返回实际挂载实例；通过浅拷贝副本绑定语种与时区，避免污染跨 App 共享实例。"""
+        eff_hook: Any = hook
         if isinstance(eff_hook, SupportsPromptCatalogBinding):
             eff_hook = clone_and_bind_prompt_catalog(eff_hook, self._catalog)
         if isinstance(eff_hook, TimeContextSuffixHook) and self._timezone_name is not None:
@@ -334,6 +336,7 @@ class AgentRuntimeApp:
                 eff_hook = copy.copy(eff_hook)
             eff_hook.bind_timezone(self._timezone_name)
         self.pipeline.register(eff_hook)
+        return cast(_HookT, eff_hook)
 
     def register_reconciler(self, reconciler: StateReconciler) -> None:
         """向控制平面内核挂载自定义水平触发协调器 `StateReconciler`。"""
