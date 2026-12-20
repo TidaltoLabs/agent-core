@@ -38,7 +38,7 @@ jobs:
       - name: Smoke test wheel
         run: |
           WHEEL_PATH=$(ls dist/*.whl | head -n 1)
-          uv run --isolated --no-project --refresh --with "$WHEEL_PATH" python -c "import tidaltolabs.agent_core as pkg; print(pkg.__version__)"
+          uv run --isolated --no-project --refresh --default-index https://pypi.org/simple --with "$WHEEL_PATH" python -c "import tidaltolabs.agent_core as pkg; print(pkg.__version__)"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
