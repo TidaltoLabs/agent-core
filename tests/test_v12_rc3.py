@@ -276,7 +276,7 @@ def test_p2_placeholder_reader_supports_camelcase_result_kind() -> None:
 
 def test_p1_9_and_p2_release_check_regex_and_version_sync(tmp_path: Path) -> None:
     """P1-9 + P2：release_check 严格匹配版本节边界并校验 __init__.py 与 migration_map.json 版本。"""
-    assert agent_core_pkg.__version__ == "1.2.0rc3"
+    assert agent_core_pkg.__version__ == "1.2.0"
     repo_root = Path(__file__).resolve().parent.parent
     script_src = repo_root / ".github" / "scripts" / "release_check.py"
 

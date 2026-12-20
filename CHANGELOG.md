@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.2.0] - 2026-12-21
+
+### 正式版切正说明（GA）
+- 经两大生产业务宿主（`huanxi-menagement` 与 `big-data-project`）基于 `v1.2.0-rc.3` 联合复验并签字 **`Go for v1.2.0 GA`**，且通过 `agent-kit` `R07` 终局深度自审与三轮双路红队复审（**`PASS · 0 P0 / 0 P1`**），与 `v1.2.0-rc.3` **零业务逻辑差异**锁步切正发布正式版 `1.2.0`。
+- 汇总 `v1.2.0-rc.1 ~ rc.3` 核心演进：`LocaleProfile` / `AgentKitProfile`（含顶层导出与 3 新工厂、`fallback_builder` 透传）、`loop`/`guards`/`memory` 聚合门面、`testing` 双打、`compat_check`/`migrate` CLI（含 4 处误漏报修复）、`DisambiguationRouterHook`、`DisclosureMode` 三档与 `register_progressive_disclosure` / `with_pipeline` KV 前缀保真、`AgentContext.step: int = 0`、Step 1 `step_options_resolver` 单调化、占位元数据双认与 `resultKind` camelCase 兼容。
+
 ## [1.2.0-rc.3] - 2026-12-21
 
 ### 修复

@@ -96,7 +96,7 @@ from tidaltolabs.agent_core.tools import (
     local_tool,
 )
 
-__version__ = "1.2.0rc3"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
