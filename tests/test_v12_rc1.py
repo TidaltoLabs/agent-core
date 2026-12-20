@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -378,7 +378,7 @@ async def test_p1_5_resolver_single_call_and_requeue_dedup() -> None:
     class _RequeueOnceRec:
         name = "requeue_once"
         order = 25
-        failure_policy = "fail_open"
+        failure_policy: Literal["fail_open", "fail_closed"] = "fail_open"
 
         def __init__(self) -> None:
             self.n = 0
@@ -863,7 +863,7 @@ async def test_redteam_p1_2_step_resolver_cache_invalidates_on_fp_or_disable_for
     class _DisableToolsRec:
         name = "disable_tools"
         order = 35
-        failure_policy = "fail_open"
+        failure_policy: Literal["fail_open", "fail_closed"] = "fail_open"
 
         async def reconcile(self, state: TurnState) -> ReconcileResult | None:
             if state.step == 2:
