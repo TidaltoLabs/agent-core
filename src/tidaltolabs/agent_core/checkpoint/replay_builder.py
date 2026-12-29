@@ -25,6 +25,9 @@ from tidaltolabs.agent_core.checkpoint.replay import (
 )
 
 _TRUNCATED_SUFFIX = "...[TRUNCATED]"
+_DEPTH_LIMITED_MARKER = "[DEPTH_LIMITED]"
+_CIRCULAR_MARKER = "[CIRCULAR]"
+_MAX_REDACT_DEPTH = 32
 _REASON_DISALLOWED_TOOL = "disallowed_tool"
 _REASON_MISSING_RESULT = "missing_result"
 
@@ -49,24 +52,165 @@ def _normalize_redact_keys(redact_keys: Iterable[str]) -> frozenset[str]:
     return frozenset(norm for key in raw_set if (norm := _normalize_key_name(key)))
 
 
+def _dump_redacted_json(data: Any) -> str:
+    """优先使用规范化 JSON 序列化，遇到 NaN/Inf 等非标准值时回退紧凑 JSON。"""
+    try:
+        return canonical_json_dumps(data)
+    except ValueError:
+        return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _redact_json_value_with_flag(
+    value: Any,
+    redact_keys: frozenset[str],
+    placeholder: str,
+    *,
+    depth: int,
+    max_depth: int,
+    seen: set[int],
+) -> tuple[Any, bool]:
+    """递归遍历 JSON 对象/数组及嵌套 JSON 字符串，返回 `(脱敏结果, 是否发生重写)`。"""
+    if isinstance(value, Mapping):
+        if depth >= max_depth:
+            return _DEPTH_LIMITED_MARKER, True
+        obj_id = id(value)
+        if obj_id in seen:
+            return _CIRCULAR_MARKER, True
+        seen.add(obj_id)
+        try:
+            sanitized: dict[str, Any] = {}
+            changed = False
+            for raw_key, child in value.items():
+                key_str = str(raw_key)
+                if redact_keys and _normalize_key_name(key_str) in redact_keys:
+                    sanitized[key_str] = placeholder
+                    changed = True
+                else:
+                    new_child, child_changed = _redact_json_value_with_flag(
+                        child,
+                        redact_keys,
+                        placeholder,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                        seen=seen,
+                    )
+                    sanitized[key_str] = new_child
+                    if child_changed:
+                        changed = True
+            return sanitized, changed
+        finally:
+            seen.remove(obj_id)
+
+    if isinstance(value, (list, tuple)):
+        if depth >= max_depth:
+            return _DEPTH_LIMITED_MARKER, True
+        obj_id = id(value)
+        if obj_id in seen:
+            return _CIRCULAR_MARKER, True
+        seen.add(obj_id)
+        try:
+            items: list[Any] = []
+            # 序列中的 tuple 统一规整为 list，避免与 JSON 数组语义偏离
+            changed = isinstance(value, tuple)
+            for item in value:
+                new_item, item_changed = _redact_json_value_with_flag(
+                    item,
+                    redact_keys,
+                    placeholder,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    seen=seen,
+                )
+                items.append(new_item)
+                if item_changed:
+                    changed = True
+            return items, changed
+        finally:
+            seen.remove(obj_id)
+
+    if isinstance(value, str) and redact_keys:
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except RecursionError:
+                return _DEPTH_LIMITED_MARKER, True
+            except json.JSONDecodeError:
+                return value, False
+            if isinstance(parsed, (dict, list)):
+                if depth >= max_depth:
+                    return _DEPTH_LIMITED_MARKER, True
+                redacted, nested_changed = _redact_json_value_with_flag(
+                    parsed,
+                    redact_keys,
+                    placeholder,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    seen=seen,
+                )
+                if not nested_changed:
+                    return value, False
+                return _dump_redacted_json(redacted), True
+
+    return value, False
+
+
 def _redact_json_value(
     value: Any,
     redact_keys: frozenset[str],
     placeholder: str,
+    depth: int = 0,
+    max_depth: int = _MAX_REDACT_DEPTH,
+    seen: set[int] | None = None,
 ) -> Any:
-    """递归遍历 JSON 对象/数组，按归一化键名脱敏对应值。"""
-    if isinstance(value, Mapping):
-        sanitized: dict[str, Any] = {}
-        for raw_key, child in value.items():
-            key_str = str(raw_key)
-            if _normalize_key_name(key_str) in redact_keys:
-                sanitized[key_str] = placeholder
-            else:
-                sanitized[key_str] = _redact_json_value(child, redact_keys, placeholder)
-        return sanitized
-    if isinstance(value, list):
-        return [_redact_json_value(item, redact_keys, placeholder) for item in value]
-    return value
+    """递归遍历 JSON 对象/数组及嵌套 JSON 字符串，按归一化键名脱敏并防护深度与循环引用。"""
+    active_seen = seen if seen is not None else set()
+    redacted, _ = _redact_json_value_with_flag(
+        value,
+        redact_keys,
+        placeholder,
+        depth=depth,
+        max_depth=max_depth,
+        seen=active_seen,
+    )
+    return redacted
+
+
+def _pick_first_present_key(
+    mapping: Mapping[str, Any],
+    keys: tuple[str, ...],
+) -> tuple[str | None, Any]:
+    for key in keys:
+        if key in mapping:
+            return key, mapping[key]
+    return None, None
+
+
+def _safe_coerce_container_result(raw_result: Any) -> str:
+    """在交由 `_extract_trajectory_items` 序列化前防护深层嵌套与循环引用容器。"""
+    safe_value = _redact_json_value(
+        raw_result,
+        frozenset(),
+        "",
+        depth=0,
+        max_depth=_MAX_REDACT_DEPTH,
+    )
+    try:
+        return canonical_json_dumps(safe_value)
+    except ValueError:
+        return json.dumps(safe_value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _copy_mapping_with_safe_result(
+    mapping: Mapping[str, Any],
+    result_key: str | None,
+    raw_result: Any,
+) -> Mapping[str, Any]:
+    if result_key is None or not isinstance(raw_result, (Mapping, list, tuple)):
+        return mapping
+    rebuilt = dict(mapping)
+    rebuilt[result_key] = _safe_coerce_container_result(raw_result)
+    return rebuilt
 
 
 def _filter_missing_results(
@@ -101,7 +245,8 @@ def _filter_missing_results(
                     continue
 
                 call_id = str(call_item.get("id") or call_item.get("call_id") or "").strip()
-                found_res, raw_res = _pick_first_present(call_item, _RESULT_KEYS)
+                res_key, raw_res = _pick_first_present_key(call_item, _RESULT_KEYS)
+                found_res = res_key is not None
                 res_item: Any = None
                 has_paired_inline_res = False
                 if (
@@ -112,15 +257,24 @@ def _filter_missing_results(
                     res_item = nested_results[idx]
                     has_paired_inline_res = True
                     if isinstance(res_item, Mapping):
-                        found_res, raw_res = _pick_first_present(res_item, _RESULT_KEYS)
+                        nested_res_key, raw_res = _pick_first_present_key(res_item, _RESULT_KEYS)
+                        found_res = nested_res_key is not None
+                        if found_res:
+                            res_item = _copy_mapping_with_safe_result(res_item, nested_res_key, raw_res)
                     else:
                         found_res, raw_res = True, res_item
+                        if isinstance(res_item, (list, tuple)):
+                            res_item = _safe_coerce_container_result(res_item)
 
                 if found_res:
                     if raw_res is None:
                         missing_count += 1
                         continue
-                    valid_calls.append(call_item)
+                    valid_calls.append(
+                        call_item
+                        if has_paired_inline_res
+                        else _copy_mapping_with_safe_result(call_item, res_key, raw_res)
+                    )
                     if valid_results is not None and has_paired_inline_res:
                         valid_results.append(res_item)
                     elif valid_results is not None:
@@ -143,13 +297,14 @@ def _filter_missing_results(
 
         if role == "tool":
             call_id = str(step.get("tool_call_id") or step.get("call_id") or "").strip()
-            found_res, raw_res = _pick_first_present(step, _RESULT_KEYS)
+            res_key, raw_res = _pick_first_present_key(step, _RESULT_KEYS)
+            found_res = res_key is not None
             if call_id and call_id in pending_call_ids:
                 pending_call_ids.remove(call_id)
                 if not found_res or raw_res is None:
                     missing_count += 1
                     continue
-                clean_steps.append(step)
+                clean_steps.append(_copy_mapping_with_safe_result(step, res_key, raw_res))
                 continue
             # 未配对的 role=tool 若带工具名则按扁平调用记录检查结果是否缺失
             found_name, raw_name = _pick_first_present(step, _TOOL_NAME_KEYS)
@@ -157,17 +312,17 @@ def _filter_missing_results(
                 if not found_res or raw_res is None:
                     missing_count += 1
                     continue
-                clean_steps.append(step)
+                clean_steps.append(_copy_mapping_with_safe_result(step, res_key, raw_res))
             continue
 
         found_name, raw_name = _pick_first_present(step, _TOOL_NAME_KEYS)
         if not found_name or not str(raw_name).strip():
             continue
-        found_res, raw_res = _pick_first_present(step, _RESULT_KEYS)
-        if not found_res or raw_res is None:
+        res_key, raw_res = _pick_first_present_key(step, _RESULT_KEYS)
+        if res_key is None or raw_res is None:
             missing_count += 1
             continue
-        clean_steps.append(step)
+        clean_steps.append(_copy_mapping_with_safe_result(step, res_key, raw_res))
 
     missing_count += len(pending_call_ids)
     return clean_steps, missing_count
@@ -239,6 +394,14 @@ class TraceToReplayFixtureBuilder:
         self._max_output_chars: int = max_output_chars
         self._redaction_placeholder: str = redaction_placeholder
 
+    def _truncate_output(self, text: str) -> str:
+        """按 `max_output_chars` 执行硬上限截断，保证返回长度严格 <= `max_output_chars`。"""
+        if len(text) <= self._max_output_chars:
+            return text
+        if self._max_output_chars > len(_TRUNCATED_SUFFIX):
+            return text[: self._max_output_chars - len(_TRUNCATED_SUFFIX)] + _TRUNCATED_SUFFIX
+        return text[: self._max_output_chars]
+
     def _sanitize_output_text(self, text: str) -> str:
         """若为合法 JSON 对象/数组文本且配置了脱敏键，则递归脱敏并规范序列化后再执行长度截断。"""
         output = text
@@ -248,6 +411,8 @@ class TraceToReplayFixtureBuilder:
                 parsed: Any = None
                 try:
                     parsed = json.loads(stripped)
+                except RecursionError:
+                    return self._truncate_output(_DEPTH_LIMITED_MARKER)
                 except json.JSONDecodeError:
                     parsed = None
                 if isinstance(parsed, (dict, list)):
@@ -256,13 +421,8 @@ class TraceToReplayFixtureBuilder:
                         self._redact_output_keys,
                         self._redaction_placeholder,
                     )
-                    try:
-                        output = canonical_json_dumps(redacted)
-                    except ValueError:
-                        output = json.dumps(redacted, ensure_ascii=False, sort_keys=True)
-        if len(output) > self._max_output_chars:
-            return output[: self._max_output_chars] + _TRUNCATED_SUFFIX
-        return output
+                    output = _dump_redacted_json(redacted)
+        return self._truncate_output(output)
 
     def build_from_trajectories(
         self,

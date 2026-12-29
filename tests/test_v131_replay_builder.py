@@ -232,9 +232,196 @@ def test_builder_truncation_and_determinism() -> None:
     )
 
     assert r1.sha256 == r2.sha256
-    assert r1.fixture.entries[0].result_text == ("A" * 24) + "...[TRUNCATED]"
+    assert r1.fixture.entries[0].result_text == ("A" * 10) + "...[TRUNCATED]"
+    assert len(r1.fixture.entries[0].result_text) == 24
     expected_canonical_json = '{"a":1,"secret":"[REDACTED]","z":"' + ("value-" * 10) + '"}'
-    assert r1.fixture.entries[1].result_text == expected_canonical_json[:24] + "...[TRUNCATED]"
+    assert r1.fixture.entries[1].result_text == expected_canonical_json[:10] + "...[TRUNCATED]"
+    assert len(r1.fixture.entries[1].result_text) == 24
+
+
+def test_builder_truncation_hard_cap_boundaries() -> None:
+    sample = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for limit in (1, 10, 14, 15, 20):
+        res = TraceToReplayFixtureBuilder(max_output_chars=limit).build_from_trajectories(
+            [[{"tool_name": "read_text", "args": {}, "observation": sample}]]
+        )
+        out = res.fixture.entries[0].result_text
+        assert len(out) <= limit
+        if limit == 15:
+            assert out == "0...[TRUNCATED]"
+        elif limit <= 14:
+            assert out == sample[:limit]
+
+
+def test_builder_nested_json_string_recursive_redaction() -> None:
+    inner_obj = {"raw-token": "SECRET2", "PASS_WORD": "SECRET3", "ok": True}
+    double_nested = json.dumps({"wrapper": json.dumps({"apiKey": "SECRET4", "keep": "v"})})
+    payload = {
+        "deep": [
+            {
+                "apiKey": "SECRET1",
+                "nested_json": json.dumps(inner_obj),
+                "nested_arr": json.dumps([{"raw-token": "SECRET5"}, {"safe": 1}]),
+                "double_nested": double_nested,
+                "safe_json_str": ' { "keep": 1 } ',
+                "not_json": "{not-valid-json",
+                "plain": "hello",
+            }
+        ]
+    }
+    res = TraceToReplayFixtureBuilder(
+        redact_output_keys=("api_key", "raw_token", "pass_word"),
+    ).build_from_trajectories(
+        [[{"tool_name": "fetch", "args": {}, "observation": json.dumps(payload)}]]
+    )
+    out = res.fixture.entries[0].result_text
+    for leaked in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"):
+        assert leaked not in out
+
+    parsed = json.loads(out)
+    item = parsed["deep"][0]
+    assert item["apiKey"] == "[REDACTED]"
+    assert json.loads(item["nested_json"]) == {
+        "raw-token": "[REDACTED]",
+        "PASS_WORD": "[REDACTED]",
+        "ok": True,
+    }
+    assert json.loads(item["nested_arr"]) == [{"raw-token": "[REDACTED]"}, {"safe": 1}]
+    assert json.loads(json.loads(item["double_nested"])["wrapper"]) == {
+        "apiKey": "[REDACTED]",
+        "keep": "v",
+    }
+    assert item["safe_json_str"] == ' { "keep": 1 } '
+    assert item["not_json"] == "{not-valid-json"
+    assert item["plain"] == "hello"
+
+
+def test_builder_depth_limit_and_circular_reference_safety() -> None:
+    from tidaltolabs.agent_core.checkpoint.replay_builder import _redact_json_value
+
+    # 1200 层嵌套 JSON 字符串（顶层与内嵌字符串均不得触发 RecursionError）
+    deep_json_str = ('{"a":' * 1200) + "1" + ("}" * 1200)
+    deep_dict: dict[str, Any] = {"apiKey": "TOP_SECRET"}
+    cur = deep_dict
+    for _ in range(1200):
+        nxt: dict[str, Any] = {}
+        cur["child"] = nxt
+        cur = nxt
+
+    # 循环引用字典与共享 DAG 字典
+    circular: dict[str, Any] = {"apiKey": "CIRC_SECRET", "name": "root"}
+    circular["self"] = circular
+    shared_leaf = {"apiKey": "LEAF_SECRET", "ok": True}
+    dag = {"left": shared_leaf, "right": shared_leaf}
+
+    redacted_deep = _redact_json_value(deep_dict, frozenset({"api_key"}), "[REDACTED]")
+    assert redacted_deep["apiKey"] == "[REDACTED]"
+    assert "[DEPTH_LIMITED]" in json.dumps(redacted_deep)
+
+    redacted_circ = _redact_json_value(circular, frozenset({"api_key"}), "[REDACTED]")
+    assert redacted_circ == {"apiKey": "[REDACTED]", "name": "root", "self": "[CIRCULAR]"}
+
+    redacted_dag = _redact_json_value(dag, frozenset({"api_key"}), "[REDACTED]")
+    assert redacted_dag == {
+        "left": {"apiKey": "[REDACTED]", "ok": True},
+        "right": {"apiKey": "[REDACTED]", "ok": True},
+    }
+
+    # 通过 build_from_trajectories 端到端验证（含扁平、嵌套 tool_calls、tool_results 与 role=tool）
+    circular_in_list: list[Any] = []
+    circular_in_list.append(circular_in_list)
+    res = TraceToReplayFixtureBuilder(
+        redact_output_keys=("api_key",),
+    ).build_from_trajectories(
+        [
+            [
+                {"tool_name": "deep_str", "args": {"i": 1}, "observation": deep_json_str},
+                {
+                    "tool_name": "nested_deep_str",
+                    "args": {"i": 2},
+                    "observation": json.dumps({"payload": deep_json_str, "apiKey": "OUTER"}),
+                },
+                {"tool_name": "deep_obj", "args": {"i": 3}, "observation": deep_dict},
+                {"tool_name": "circ_obj", "args": {"i": 4}, "observation": circular},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "c_inline", "function": {"name": "inline_fn", "arguments": "{}"}},
+                        {"id": "c_list", "function": {"name": "list_fn", "arguments": "{}"}},
+                    ],
+                    "tool_results": [
+                        {"content": circular},
+                        circular_in_list,
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "c_pair", "function": {"name": "pair_fn", "arguments": "{}"}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c_pair", "content": circular},
+            ]
+        ]
+    )
+    assert res.recorded_calls == 7
+    # Python 3.12 的 C json 解析器可能成功解析 1200 层，此时由 max_depth=32 截断为 [DEPTH_LIMITED]
+    assert "[DEPTH_LIMITED]" in res.fixture.entries[0].result_text
+    assert res.fixture.entries[0].result_text.count('{"a":') <= 32
+    nested_deep_parsed = json.loads(res.fixture.entries[1].result_text)
+    assert nested_deep_parsed["apiKey"] == "[REDACTED]"
+    assert "[DEPTH_LIMITED]" in nested_deep_parsed["payload"]
+    assert "[DEPTH_LIMITED]" in res.fixture.entries[2].result_text
+    assert "TOP_SECRET" not in res.fixture.entries[2].result_text
+    assert json.loads(res.fixture.entries[3].result_text) == {
+        "apiKey": "[REDACTED]",
+        "name": "root",
+        "self": "[CIRCULAR]",
+    }
+    for idx in (4, 6):
+        assert "CIRC_SECRET" not in res.fixture.entries[idx].result_text
+        assert "[CIRCULAR]" in res.fixture.entries[idx].result_text
+    assert res.fixture.entries[5].result_text == '["[CIRCULAR]"]'
+    # 验证未修改调用方传入的原始循环字典
+    assert circular["self"] is circular
+    assert circular["apiKey"] == "CIRC_SECRET"
+
+    # 验证 call_item 内联 result 为循环字典时的防护，以及深度预算边界上的内嵌 JSON 字符串
+    inline_res = TraceToReplayFixtureBuilder(redact_output_keys=("api_key",)).build_from_trajectories(
+        [[{"role": "assistant", "tool_calls": [{"name": "inline_call", "result": circular}]}]]
+    )
+    assert inline_res.recorded_calls == 1
+    assert "CIRC_SECRET" not in inline_res.fixture.entries[0].result_text
+    assert "[CIRCULAR]" in inline_res.fixture.entries[0].result_text
+
+    assert (
+        _redact_json_value(
+            '{"apiKey": "DEEP_SECRET"}',
+            frozenset({"api_key"}),
+            "[REDACTED]",
+            depth=32,
+            max_depth=32,
+        )
+        == "[DEPTH_LIMITED]"
+    )
+
+
+def test_builder_json_loads_recursion_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tidaltolabs.agent_core.checkpoint.replay_builder import _redact_json_value
+
+    def _boom(_text: str) -> Any:
+        raise RecursionError("max recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", _boom)
+
+    assert (
+        _redact_json_value('{"apiKey": "SECRET"}', frozenset({"api_key"}), "[REDACTED]")
+        == "[DEPTH_LIMITED]"
+    )
+    res = TraceToReplayFixtureBuilder(redact_output_keys=("api_key",)).build_from_trajectories(
+        [[{"tool_name": "deep", "args": {}, "observation": '{"apiKey": "SECRET"}'}]]
+    )
+    assert res.fixture.entries[0].result_text == "[DEPTH_LIMITED]"
 
 
 def test_builder_no_redact_keys_preserves_valid_json_whitespace() -> None:
@@ -327,14 +514,20 @@ async def test_builder_integrates_with_replay_interceptor_fail_closed() -> None:
     built = TraceToReplayFixtureBuilder(
         allowed_tools=("read_metric",),
         ignore_arg_keys=("trace_id",),
-        redact_output_keys=("api_key",),
+        redact_output_keys=("api_key", "raw_token"),
     ).build_from_trajectories(
         [
             [
                 {
                     "tool_name": "read_metric",
                     "args": {"id": "m1", "trace_id": "prod-trace-1"},
-                    "observation": json.dumps({"value": 42, "apiKey": "live-secret"}),
+                    "observation": json.dumps(
+                        {
+                            "value": 42,
+                            "apiKey": "live-secret",
+                            "nested_json": json.dumps({"raw-token": "live-nested-secret"}),
+                        }
+                    ),
                 },
                 {
                     "tool_name": "write_metric",
@@ -384,4 +577,5 @@ async def test_builder_integrates_with_replay_interceptor_fail_closed() -> None:
     assert step_ends["miss1"]["status"] == "blocked"
     assert step_ends["miss1"]["errorCode"] == "REPLAY_FIXTURE_MISS"
     assert "live-secret" not in json.dumps(built.fixture.to_dict())
+    assert "live-nested-secret" not in json.dumps(built.fixture.to_dict())
     assert "[REDACTED]" in built.fixture.entries[0].result_text
