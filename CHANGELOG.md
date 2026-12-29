@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [1.3.2] - 2026-12-30
+
+### 新增与加固
+- `ToolRecordReplayInterceptor` 新增只读 `stats_dict()` 导出离线录播命中/未命中统计（严守顶层 `__all__ == 80`）。
+- `TraceToReplayFixtureBuilder._truncate_output` 新增 `_rollback_cut_for_markers()`，在按 `max_output_chars` 截断时自动回退避免切碎 `[REDACTED]`、自定义占位符、`[DEPTH_LIMITED]` 与 `[CIRCULAR]` 哨兵。
+- 同步锁步升级内部依赖边界 `tidaltolabs-agent-protocol>=1.3.2,<2.0`、`tidaltolabs-agent-llm>=1.3.2,<2.0`。
+
 ## [1.3.1] - 2026-12-30
 
 ### 新增与修复
