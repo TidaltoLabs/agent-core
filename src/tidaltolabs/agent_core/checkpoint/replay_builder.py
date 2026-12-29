@@ -32,6 +32,31 @@ _REASON_DISALLOWED_TOOL = "disallowed_tool"
 _REASON_MISSING_RESULT = "missing_result"
 
 
+def _rollback_cut_for_markers(text: str, cut: int, markers: tuple[str, ...]) -> int:
+    """将截断位置向前迭代回退，避免把脱敏占位符或安全哨兵截断为半截。"""
+    # 去重并忽略空串及单字符哨兵（单字符不存在跨界劈断）
+    active_markers = tuple(dict.fromkeys(marker for marker in markers if len(marker) > 1))
+    text_len = len(text)
+    if not active_markers or cut <= 0 or cut >= text_len:
+        return max(0, min(cut, text_len))
+
+    current = cut
+    while current > 0:
+        min_pos: int | None = None
+        for marker in active_markers:
+            marker_len = len(marker)
+            start = max(0, current - marker_len + 1)
+            end = min(text_len, current + marker_len - 1)
+            pos = text.find(marker, start, end)
+            if pos != -1 and pos < current < pos + marker_len:
+                if min_pos is None or pos < min_pos:
+                    min_pos = pos
+        if min_pos is None:
+            break
+        current = min_pos
+    return current
+
+
 def _normalize_string_set(values: Iterable[str], *, param_name: str) -> frozenset[str]:
     """规范化字符串集合，拒绝裸 `str`/`bytes` 与非字符串元素。"""
     if isinstance(values, (str, bytes)):
@@ -395,12 +420,25 @@ class TraceToReplayFixtureBuilder:
         self._redaction_placeholder: str = redaction_placeholder
 
     def _truncate_output(self, text: str) -> str:
-        """按 `max_output_chars` 执行硬上限截断，保证返回长度严格 <= `max_output_chars`。"""
+        """按 `max_output_chars` 执行硬上限截断，并回退避开脱敏占位符与安全哨兵。"""
         if len(text) <= self._max_output_chars:
             return text
+        markers = tuple(
+            dict.fromkeys(
+                m
+                for m in (self._redaction_placeholder, _DEPTH_LIMITED_MARKER, _CIRCULAR_MARKER)
+                if m
+            )
+        )
         if self._max_output_chars > len(_TRUNCATED_SUFFIX):
-            return text[: self._max_output_chars - len(_TRUNCATED_SUFFIX)] + _TRUNCATED_SUFFIX
-        return text[: self._max_output_chars]
+            cut = _rollback_cut_for_markers(
+                text,
+                self._max_output_chars - len(_TRUNCATED_SUFFIX),
+                markers,
+            )
+            return text[:cut] + _TRUNCATED_SUFFIX
+        cut = _rollback_cut_for_markers(text, self._max_output_chars, markers)
+        return text[:cut]
 
     def _sanitize_output_text(self, text: str) -> str:
         """若为合法 JSON 对象/数组文本且配置了脱敏键，则递归脱敏并规范序列化后再执行长度截断。"""

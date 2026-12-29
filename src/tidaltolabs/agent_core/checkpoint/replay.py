@@ -523,6 +523,14 @@ class ToolRecordReplayInterceptor:
         self._misses = 0
         self._missed_tools.clear()
 
+    def stats_dict(self) -> dict[str, Any]:
+        """导出只读离线录播回放命中统计字典（不含参数或返回值原文）。"""
+        return {
+            "hits": self._hits,
+            "misses": self._misses,
+            "missed_tools": list(self._missed_tools),
+        }
+
     async def before_tool(
         self,
         call: ToolCallRequest,
