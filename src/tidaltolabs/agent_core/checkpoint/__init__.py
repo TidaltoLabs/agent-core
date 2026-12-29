@@ -24,6 +24,10 @@ from tidaltolabs.agent_core.checkpoint.replay import (
     ToolReplayEntry,
     ToolReplayFixture,
 )
+from tidaltolabs.agent_core.checkpoint.replay_builder import (
+    ReplayFixtureBuildResult,
+    TraceToReplayFixtureBuilder,
+)
 from tidaltolabs.agent_core.checkpoint.shadow import (
     ShadowCallRecord,
     ShadowWriteInterceptor,
@@ -56,6 +60,7 @@ __all__ = [
     "CheckpointStatus",
     "HarnessBundle",
     "HarnessCheckpoint",
+    "ReplayFixtureBuildResult",
     "ShadowCallRecord",
     "ShadowWriteInterceptor",
     "SurfaceSpec",
@@ -64,6 +69,7 @@ __all__ = [
     "ToolRecordReplayInterceptor",
     "ToolReplayEntry",
     "ToolReplayFixture",
+    "TraceToReplayFixtureBuilder",
     "ValidationIssue",
     "apply_checkpoint_overlay",
     "canonical_json_dumps",
