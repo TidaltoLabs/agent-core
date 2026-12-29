@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.3.0-rc.2] - 2026-12-29
+
+### 新增与增强
+- **`ShadowWriteInterceptor(deny_tools, deny_predicate)`（P0-E）**：新增仅收紧参数 `deny_tools` 与 `deny_predicate`，异常或非法返回一律 Fail-Closed 拦截，保持 `order=0` / `failure_policy="fail_closed"` 硬锁且绝不放宽非 READ 工具。
+- **离线录播回放 `checkpoint/replay.py`（P0-E）**：新增 `ToolReplayEntry`、`ToolReplayFixture`（支持轨迹/JSON 加载、`ignore_keys` 摘要、同参 FIFO 与可选 `matcher`）与 `ToolRecordReplayInterceptor`（硬锁 `order=1` / `fail_closed`，支持 `fail_closed`/`shadow_stub`/`passthrough` 三种未命中策略），并自 `agent_core.checkpoint` 统一导出。
+- **`SurfaceSpec.hook_param_bounds` 与 `resolve_prompt_slot`（P1-C）**：`SurfaceSpec` 新增不可变 `hook_param_bounds` 与 `check_hook_param_bounds` 校验方法（拒绝 bool/NaN/Inf/逆序区间/非法点分路径），`SurfaceValidator` 接入参数边界校验；`bundle.py` 新增纯函数 `resolve_prompt_slot` 并自 `agent_core.checkpoint` 导出。
+- 依赖对齐 `tidaltolabs-agent-protocol>=1.3.0rc2,<2.0`、`tidaltolabs-agent-llm>=1.3.0rc2,<2.0`，锁步预发布对齐 `v1.3.0-rc.2`（PEP 440 `1.3.0rc2`）。
+
 ## [1.3.0-rc.1] - 2026-12-29
 
 ### 新增与安全加固
