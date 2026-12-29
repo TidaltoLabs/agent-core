@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -61,14 +61,20 @@ def parse_risk_level(raw: Any, *, field_name: str = "max_risk_ceiling") -> ToolR
 
 
 def infer_mode_risk_ceiling(mode_spec: ModeSpec) -> ToolRiskLevel | None:
-    """依据已知内置策略推断 `ModeSpec` 当前允许的最高工具风险等级。"""
-    policy = mode_spec.risk_policy
+    """依据已知内置策略或自定义 `risk_ceiling` 属性推断 `ModeSpec` 当前允许的最高工具风险等级。"""
+    policy: Any = mode_spec.risk_policy
     if isinstance(policy, _CappedRiskPolicy):
         return policy.ceiling
     if isinstance(policy, ReadOnlyPolicy):
         return ToolRiskLevel.READ
     if isinstance(policy, StandardRiskPolicy):
         return ToolRiskLevel.APPROVAL_REQUIRED
+    try:
+        ceiling = policy.risk_ceiling
+    except AttributeError:
+        ceiling = None
+    if type(ceiling) is ToolRiskLevel:
+        return ceiling
     return None
 
 
@@ -108,25 +114,39 @@ class _CappedRiskPolicy:
 class _NarrowedAccessPolicy:
     """单调收紧的角色准入策略包装器：仅允许对允许角色集合做交集收敛。"""
 
-    def __init__(self, base: AccessPolicy, allowed_roles: frozenset[str]) -> None:
+    def __init__(
+        self,
+        base: AccessPolicy,
+        allowed_roles: frozenset[str],
+        *,
+        role_extractor: Callable[[Any], Iterable[str]] | None = None,
+    ) -> None:
         self._base = base
         self._allowed_roles = allowed_roles
+        self._role_extractor = role_extractor
 
     @property
     def allowed_roles(self) -> frozenset[str]:
         """返回收紧后的允许角色集合。"""
         return self._allowed_roles
 
+    def _extract_roles(self, principal: Any) -> set[str] | frozenset[str]:
+        if self._role_extractor is not None:
+            return frozenset(
+                str(r).strip() for r in self._role_extractor(principal) if str(r).strip()
+            )
+        return RoleBasedAccessPolicy._extract_roles(principal)
+
     def check_mode_access(self, mode: str, principal: Any) -> None:
         self._base.check_mode_access(mode, principal)
-        roles = RoleBasedAccessPolicy._extract_roles(principal)
+        roles = self._extract_roles(principal)
         if not (roles & self._allowed_roles):
             raise ToolPolicyError(f"Principal lacks narrowed role required for mode {mode!r}")
 
     def can_use_tool(self, spec: ToolSpec, ctx: AgentContext) -> bool:
         if not self._base.can_use_tool(spec, ctx):
             return False
-        roles = RoleBasedAccessPolicy._extract_roles(ctx.principal)
+        roles = self._extract_roles(ctx.principal)
         return bool(roles & self._allowed_roles)
 
 
@@ -208,7 +228,12 @@ def _apply_risk_overlay(
     return mode_spec.risk_policy
 
 
-def _apply_access_overlay(mode_spec: ModeSpec, policy_overrides: Mapping[str, Any]) -> AccessPolicy:
+def _apply_access_overlay(
+    mode_spec: ModeSpec,
+    policy_overrides: Mapping[str, Any],
+    *,
+    role_extractor: Callable[[Any], Iterable[str]] | None = None,
+) -> AccessPolicy:
     """校验准入策略不得放宽；仅允许对 `allowed_roles` 取交集收紧。"""
     for flag in _POLICY_WIDEN_FLAG_KEYS:
         if flag in policy_overrides and bool(policy_overrides[flag]):
@@ -233,15 +258,15 @@ def _apply_access_overlay(mode_spec: ModeSpec, policy_overrides: Mapping[str, An
             raise ValueError(
                 f"Checkpoint widens allowed_roles beyond existing narrowed set: {sorted(requested_roles - existing)}"
             )
-        return _NarrowedAccessPolicy(current_policy, requested_roles)
+        return _NarrowedAccessPolicy(current_policy, requested_roles, role_extractor=role_extractor)
     if isinstance(current_policy, RoleBasedAccessPolicy):
         existing_opt = current_policy._allowed_roles
         if existing_opt is not None and not requested_roles.issubset(existing_opt):
             raise ValueError(
                 f"Checkpoint widens allowed_roles beyond mode policy: {sorted(requested_roles - existing_opt)}"
             )
-        return _NarrowedAccessPolicy(current_policy, requested_roles)
-    return _NarrowedAccessPolicy(current_policy, requested_roles)
+        return _NarrowedAccessPolicy(current_policy, requested_roles, role_extractor=role_extractor)
+    return _NarrowedAccessPolicy(current_policy, requested_roles, role_extractor=role_extractor)
 
 
 def apply_checkpoint_overlay(
@@ -249,6 +274,7 @@ def apply_checkpoint_overlay(
     checkpoint: HarnessCheckpoint | HarnessBundle,
     *,
     surface_spec: SurfaceSpec | None = None,
+    role_extractor: Callable[[Any], Iterable[str]] | None = None,
 ) -> ModeSpec:
     """将纯声明式 Checkpoint 覆盖应用到 `ModeSpec`，返回新不可变副本（绝不放宽策略与预算）。"""
     if isinstance(checkpoint, HarnessCheckpoint):
@@ -272,7 +298,11 @@ def apply_checkpoint_overlay(
         validate_relative_path(script_ref, field_name="script_refs")
 
     next_risk_policy = _apply_risk_overlay(mode_spec, bundle.policy_overrides, surface_spec)
-    next_access_policy = _apply_access_overlay(mode_spec, bundle.policy_overrides)
+    next_access_policy = _apply_access_overlay(
+        mode_spec,
+        bundle.policy_overrides,
+        role_extractor=role_extractor,
+    )
 
     unknown_budgets = sorted(k for k in bundle.safety_budgets if k not in ALLOWED_SAFETY_BUDGET_KEYS)
     if unknown_budgets:

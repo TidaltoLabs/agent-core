@@ -156,6 +156,28 @@ async def test_shadow_interceptor_deny_tools_and_predicate_only_narrow() -> None
     assert isinstance(v6, ToolShortCircuitOk)
     assert v6.summary["reason"] == "non_read_risk:safe_write"
 
+    # 7. deny_predicate 返回空串或纯空白必须 Fail-Closed 拦截并回落 reason
+    for idx, blank_verdict in enumerate(("", "   ")):
+        def _blank_pred(
+            call: ToolCallRequest,
+            spec: ToolSpec,
+            context: Any,
+            _v: str = blank_verdict,
+        ) -> str:
+            _ = (call, spec, context)
+            return _v
+
+        blank_interceptor = ShadowWriteInterceptor(deny_predicate=_blank_pred)
+        v_blank = await blank_interceptor.before_tool(
+            ToolCallRequest(call_id=f"cb{idx}", name="query_db", arguments={"sql": "SELECT 1"}),
+            query_db,
+            mode,
+            ctx,
+        )
+        assert isinstance(v_blank, ToolShortCircuitOk)
+        assert v_blank.summary["reason"] == "denied_by_policy:predicate"
+        assert blank_interceptor.records[-1].reason == "denied_by_policy:predicate"
+
     # 非法构造参数拒收
     with pytest.raises(ValueError, match="not a string"):
         ShadowWriteInterceptor(deny_tools="read_doc")

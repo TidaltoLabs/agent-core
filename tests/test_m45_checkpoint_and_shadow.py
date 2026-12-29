@@ -24,6 +24,7 @@ from tidaltolabs.agent_core.checkpoint import (
     apply_checkpoint_overlay,
     canonical_json_dumps,
     glob_matches,
+    infer_mode_risk_ceiling,
     spec_from_app,
     validate_checkpoint_id,
     validate_glob_pattern,
@@ -1001,3 +1002,107 @@ def test_r08_p2_05_scan_forbidden_executable_fields_camelcase_and_script_path(
 ) -> None:
     with pytest.raises(ValueError, match="Executable content"):
         HarnessBundle.from_dict({"metadata": bad_metadata})
+
+
+# ---------------------------------------------------------------------------
+# v1.3.0-ga polish 回归测试：自定义 risk_ceiling 与 role_extractor
+# ---------------------------------------------------------------------------
+
+
+def test_infer_mode_risk_ceiling_supports_custom_risk_ceiling_protocol() -> None:
+    class _CustomCeilingPolicy:
+        def __init__(self, risk_ceiling: Any) -> None:
+            self.risk_ceiling = risk_ceiling
+
+        def validate_registration(self, spec: ToolSpec) -> None:
+            _ = spec
+
+        def check_execution(self, spec: ToolSpec, args: dict[str, Any], ctx: Any) -> Any:
+            _ = (spec, args, ctx)
+            return "allow"
+
+    class _NoCeilingPolicy:
+        def validate_registration(self, spec: ToolSpec) -> None:
+            _ = spec
+
+        def check_execution(self, spec: ToolSpec, args: dict[str, Any], ctx: Any) -> Any:
+            _ = (spec, args, ctx)
+            return "allow"
+
+    mode_read = ModeSpec(
+        name="custom_ro",
+        system_prompt="base",
+        risk_policy=_CustomCeilingPolicy(ToolRiskLevel.READ),
+    )
+    assert infer_mode_risk_ceiling(mode_read) is ToolRiskLevel.READ
+
+    mode_safe = ModeSpec(
+        name="custom_sw",
+        system_prompt="base",
+        risk_policy=_CustomCeilingPolicy(ToolRiskLevel.SAFE_WRITE),
+    )
+    assert infer_mode_risk_ceiling(mode_safe) is ToolRiskLevel.SAFE_WRITE
+
+    # 非真实 ToolRiskLevel（字符串/None/自定义伪造对象）必须返回 None
+    class _FakeLevel:
+        value = "read"
+
+    for invalid_ceiling in ("read", None, 123, _FakeLevel()):
+        mode_invalid = ModeSpec(
+            name="custom_bad",
+            system_prompt="base",
+            risk_policy=_CustomCeilingPolicy(invalid_ceiling),
+        )
+        assert infer_mode_risk_ceiling(mode_invalid) is None
+
+    # 缺少 risk_ceiling 属性的自定义策略保持返回 None
+    mode_none = ModeSpec(name="custom_none", system_prompt="base", risk_policy=_NoCeilingPolicy())
+    assert infer_mode_risk_ceiling(mode_none) is None
+
+
+def test_apply_checkpoint_overlay_custom_role_extractor() -> None:
+    registry, _ = _make_registry()
+    read_tool = registry.get("read_metric")
+    assert read_tool is not None
+
+    base_mode = ModeSpec(
+        name="custom_access",
+        system_prompt="base",
+        risk_policy=StandardRiskPolicy(),
+    )
+    bundle = HarnessBundle(policy_overrides={"allowed_roles": ["ANALYST"]})
+
+    # 默认路径仍按 role_codes / roles 提取，无法识别自定义 caller_roles 字段
+    default_overlaid = apply_checkpoint_overlay(base_mode, bundle)
+    custom_principal = {"caller_roles": [" ANALYST ", "  ", "VIEWER"]}
+    custom_ctx = make_test_context(mode="custom_access", principal=custom_principal)
+    with pytest.raises(ToolPolicyError):
+        default_overlaid.access_policy.check_mode_access("custom_access", custom_principal)
+    assert default_overlaid.access_policy.can_use_tool(read_tool, custom_ctx) is False
+    std_ctx = make_test_context(mode="custom_access", principal={"role_codes": ["ANALYST"]})
+    default_overlaid.access_policy.check_mode_access("custom_access", {"role_codes": ["ANALYST"]})
+    assert default_overlaid.access_policy.can_use_tool(read_tool, std_ctx) is True
+
+    # 传入 role_extractor 后读取并归一化 caller_roles 生效
+    extracted_overlaid = apply_checkpoint_overlay(
+        base_mode,
+        bundle,
+        role_extractor=lambda p: p.get("caller_roles", ()) if isinstance(p, dict) else (),
+    )
+    extracted_overlaid.access_policy.check_mode_access("custom_access", custom_principal)
+    assert extracted_overlaid.access_policy.can_use_tool(read_tool, custom_ctx) is True
+
+    denied_principal = {"caller_roles": ["VIEWER", " "]}
+    denied_ctx = make_test_context(mode="custom_access", principal=denied_principal)
+    with pytest.raises(ToolPolicyError):
+        extracted_overlaid.access_policy.check_mode_access("custom_access", denied_principal)
+    assert extracted_overlaid.access_policy.can_use_tool(read_tool, denied_ctx) is False
+
+    # 嵌套 _NarrowedAccessPolicy 场景同样透传 role_extractor
+    re_narrowed = apply_checkpoint_overlay(
+        extracted_overlaid,
+        HarnessBundle(policy_overrides={"allowed_roles": ["ANALYST"]}),
+        role_extractor=lambda p: p.get("caller_roles", ()) if isinstance(p, dict) else (),
+    )
+    re_narrowed.access_policy.check_mode_access("custom_access", custom_principal)
+    assert re_narrowed.access_policy.can_use_tool(read_tool, custom_ctx) is True

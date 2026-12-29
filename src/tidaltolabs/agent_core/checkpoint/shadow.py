@@ -205,18 +205,13 @@ class ShadowWriteInterceptor:
             if verdict is not None:
                 if isinstance(verdict, str):
                     cleaned = verdict.strip()
-                    if cleaned:
-                        return self._intercept(
-                            call,
-                            ToolRiskLevel.READ.value,
-                            f"denied_by_policy:{cleaned}",
-                        )
-                else:
-                    return self._intercept(
-                        call,
-                        ToolRiskLevel.READ.value,
-                        f"denied_by_policy:invalid_predicate_return:{type(verdict).__name__}",
-                    )
+                    reason = f"denied_by_policy:{cleaned}" if cleaned else "denied_by_policy:predicate"
+                    return self._intercept(call, ToolRiskLevel.READ.value, reason)
+                return self._intercept(
+                    call,
+                    ToolRiskLevel.READ.value,
+                    f"denied_by_policy:invalid_predicate_return:{type(verdict).__name__}",
+                )
 
         return ToolProceed()
 
