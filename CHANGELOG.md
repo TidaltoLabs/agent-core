@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [1.3.1] - 2026-12-30
+
+### 新增与修复
+- **新增生产脱敏轨迹到回放夹具构建器（`agent_core.checkpoint`）**：导出 `TraceToReplayFixtureBuilder` 与不可变 `ReplayFixtureBuildResult`（保持顶层 `__all__` 80 符号不变），支持 `allowed_tools` 白名单过滤、`ignore_arg_keys` 动态键剔除、确定性 `sha256`、`skipped_reasons` 只读汇总及 `build_from_trajectories` / `build_from_cases`。
+- **嵌套 JSON 字符串递归脱敏**：按大小写不敏感及 camel/Pascal/kebab/snake 规则归一化敏感键名，并对以 `{` 或 `[` 开头的字符串尝试 `json.loads` 递归脱敏；命中敏感键或深度截断时按规范 JSON 回写，未命中保持原串。
+- **深度与循环引用防护**：递归脱敏增加 `max_depth=32` 深度限制（返回 `[DEPTH_LIMITED]`）与活动栈循环引用检测（返回 `[CIRCULAR]`），捕获 `json.loads` 的 `RecursionError` 兜底，并在过滤 `missing_result` 前安全序列化容器型结果（不修改调用方输入）。
+- **`max_output_chars` 硬上限截断**：新增硬上限截断逻辑，`max_output_chars` 大于截断标记长度时保留前缀并拼接 `...[TRUNCATED]`，否则直接截断，保证输出总长度严格不超过 `max_output_chars`。
+- **锁步依赖对齐**：锁步升版至 `1.3.1`，依赖对齐稳定版 `tidaltolabs-agent-protocol>=1.3.1,<2.0` 与 `tidaltolabs-agent-llm>=1.3.1,<2.0`。
+
 ## [1.3.0] - 2026-12-29
 
 ### 正式版切正说明（GA）
