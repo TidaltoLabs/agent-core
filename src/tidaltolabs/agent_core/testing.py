@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,9 +21,12 @@ from tidaltolabs.agent_llm import (
 )
 from tidaltolabs.agent_protocol import SseEventFrame
 
+from tidaltolabs.agent_core.checkpoint import ShadowWriteInterceptor, SurfaceSpec
 from tidaltolabs.agent_core.context import AgentContext, HitlResolution
 from tidaltolabs.agent_core.memory import LoopWorkingMemory
+from tidaltolabs.agent_core.policy import ToolRiskLevel
 from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG, PromptCatalog
+from tidaltolabs.agent_core.tools import ToolRegistry
 
 
 @dataclass(frozen=True)
@@ -460,12 +463,80 @@ async def collect_turn_frames(stream: AsyncIterable[SseEventFrame]) -> list[SseE
     return [frame async for frame in stream]
 
 
+def build_sample_surface_spec(
+    *,
+    runtime_key: str = "sample-runtime",
+    always_on_keys: Sequence[str] = ("system_0", "guardrails"),
+    always_on_max_chars: int = 8_000,
+    read_allowlist: Sequence[str] = ("surface/**",),
+    editable_surface: Sequence[str] = ("surface/prompts/**", "surface/skills/**"),
+    frozen_tools: Iterable[str] = ("search_tools",),
+    max_risk_ceiling: ToolRiskLevel = ToolRiskLevel.READ,
+    leak_globs: Sequence[str] = ("secrets/**", "holdout/**", "**/*.key"),
+    skill_trigger_required: bool = True,
+) -> SurfaceSpec:
+    """构造用于单测与宿主烟测的最小合法 `SurfaceSpec` 样例。"""
+    return SurfaceSpec(
+        runtime_key=runtime_key,
+        always_on_keys=tuple(always_on_keys),
+        always_on_max_chars=always_on_max_chars,
+        read_allowlist=tuple(read_allowlist),
+        editable_surface=tuple(editable_surface),
+        frozen_tools=frozenset(frozen_tools),
+        max_risk_ceiling=max_risk_ceiling,
+        leak_globs=tuple(leak_globs),
+        skill_trigger_required=skill_trigger_required,
+    )
+
+
+def assert_shadow_no_writes(
+    interceptor: ShadowWriteInterceptor,
+    *,
+    executed_tools: Iterable[str] = (),
+    registry: ToolRegistry | None = None,
+    allowed_shadowed: Iterable[str] | None = None,
+) -> None:
+    """断言影子写拦截器维持 Fail-Closed 最高优先级配置且未放行任何非只读工具真实执行。"""
+    if interceptor.order != 0:
+        raise AssertionError(
+            f"ShadowWriteInterceptor must run at order=0, got {interceptor.order}"
+        )
+    if interceptor.failure_policy != "fail_closed":
+        raise AssertionError(
+            f"ShadowWriteInterceptor must use failure_policy='fail_closed', got {interceptor.failure_policy!r}"
+        )
+    executed = list(executed_tools)
+    if executed:
+        if registry is None:
+            raise AssertionError("registry is required when verifying executed_tools")
+        for tool_name in executed:
+            spec = registry.get(tool_name)
+            if spec is None:
+                raise AssertionError(
+                    f"Unknown tool {tool_name!r} bypassed ShadowWriteInterceptor and executed"
+                )
+            if type(spec.risk_level) is not ToolRiskLevel or spec.risk_level is not ToolRiskLevel.READ:
+                raise AssertionError(
+                    f"Non-READ tool {tool_name!r} (risk={spec.risk_level!r}) bypassed ShadowWriteInterceptor"
+                )
+    if allowed_shadowed is not None:
+        allowed_set = set(allowed_shadowed)
+        actual_set = set(interceptor.shadowed_tool_names)
+        unexpected = sorted(actual_set - allowed_set)
+        if unexpected:
+            raise AssertionError(
+                f"Unexpected tools intercepted by ShadowWriteInterceptor: {unexpected}"
+            )
+
+
 __all__ = [
     "FakeChatClient",
     "FakeDecisionClient",
     "FakeModelInfo",
     "ScriptedLlmRouter",
     "ScriptedReply",
+    "assert_shadow_no_writes",
+    "build_sample_surface_spec",
     "collect_turn_frames",
     "make_test_context",
 ]

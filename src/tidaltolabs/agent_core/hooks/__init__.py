@@ -1,5 +1,9 @@
 """System 0 七类决策点 Hook 协议、裁决类、责任链与内置实现聚合导出。"""
 
+from tidaltolabs.agent_core.checkpoint.shadow import (
+    ShadowCallRecord,
+    ShadowWriteInterceptor,
+)
 from tidaltolabs.agent_core.hooks.builtins import (
     ConflictArbitratorFn,
     DeclarativePackRouterHook,
@@ -91,6 +95,8 @@ __all__ = [
     "RouteDispatchAsync",
     "RouteHitlPause",
     "RouteVerdict",
+    "ShadowCallRecord",
+    "ShadowWriteInterceptor",
     "TimeContextSuffixHook",
     "ToolPauseHitl",
     "ToolProceed",

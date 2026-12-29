@@ -8,6 +8,11 @@ from tidaltolabs.agent_core.app import (
     DispatchPayloadStore,
     InMemoryDispatchPayloadStore,
 )
+from tidaltolabs.agent_core.checkpoint import (
+    HarnessCheckpoint,
+    ShadowWriteInterceptor,
+    SurfaceSpec,
+)
 from tidaltolabs.agent_core.compaction import (
     CompactionConfig,
     ContextGovernance,
@@ -125,6 +130,7 @@ __all__ = [
     "GuardAllow",
     "GuardRefuse",
     "GuardSuggestMode",
+    "HarnessCheckpoint",
     "HitlResolution",
     "InMemoryDispatchPayloadStore",
     "LocaleProfile",
@@ -144,12 +150,14 @@ __all__ = [
     "RouteDirectAnswer",
     "RouteDispatchAsync",
     "RouteHitlPause",
+    "ShadowWriteInterceptor",
     "StateReconciler",
     "SubagentArtifactCollector",
     "SubagentResult",
     "SubagentRunner",
     "SubagentRunnerConfig",
     "SubagentSpec",
+    "SurfaceSpec",
     "TextSanitizer",
     "ToolAdapter",
     "ToolAuditEvent",
