@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [1.3.0-rc.1] - 2026-12-29
+
+### 新增与安全加固
+- **新增 `agent_core.checkpoint` 包**：`SurfaceSpec`、`HarnessBundle`/`HarnessCheckpoint`、`apply_checkpoint_overlay`（单调收紧）、`SurfaceValidator`、`ShadowWriteInterceptor`（旁路写拦截），以及双语 `evidence_boundary_block()` 与 `testing.py` 辅助函数；保持 `__all__` 80 符号兼容。
+- **R08 红队加固**：严格保守 fail-closed `_pattern_covered_by`；路径/glob 拒绝控制字符、`re.DOTALL` 与 `[!...]` 禁跨 `/`；`script_refs` 无条件执行 `leak_globs` 扫描；`HarnessCheckpoint` 强校验 `checkpoint_id`/`runtime_key`；常驻预算覆盖全部注入字段并对齐 `_NarrowedAccessPolicy`/`safety_budgets`/`allow_subagent`；锁死 `ShadowWriteInterceptor` 默认 `order=0` 与 `failure_policy="fail_closed"`。
+- 依赖对齐 `tidaltolabs-agent-protocol>=1.3.0rc1,<2.0`、`tidaltolabs-agent-llm>=1.3.0rc1,<2.0`，预发布对齐 `v1.3.0-rc.1`（PEP 440 `1.3.0rc1`）。
+
 ## [1.2.0] - 2026-12-21
 
 ### 正式版切正说明（GA）

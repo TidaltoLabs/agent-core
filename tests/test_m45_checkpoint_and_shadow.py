@@ -64,7 +64,7 @@ def _make_registry() -> tuple[ToolRegistry, dict[str, int]]:
     """构造含只读与各类高风险工具的测试注册表，并返回真实调用计数。"""
     counts: dict[str, int] = {}
 
-    def _mk_handler(name: str):
+    def _mk_handler(name: str) -> Any:
         async def _handler(args: dict[str, Any], ctx: Any) -> ToolResult:
             _ = (args, ctx)
             counts[name] = counts.get(name, 0) + 1
@@ -121,7 +121,7 @@ def _json_scalar() -> st.SearchStrategy[Any]:
         st.integers(min_value=-10**6, max_value=10**6),
         st.floats(allow_nan=False, allow_infinity=False, width=32),
         st.text(
-            alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters=("\x00",)),
+            alphabet=st.characters(blacklist_categories=["Cs"], blacklist_characters=("\x00",)),
             max_size=20,
         ),
     )
@@ -217,7 +217,7 @@ def test_surface_spec_editable_must_stay_within_read_allowlist() -> None:
     with pytest.raises(ValueError):
         SurfaceSpec(runtime_key="demo-rt", always_on_max_chars=0)
     with pytest.raises(ValueError):
-        SurfaceSpec(runtime_key="demo-rt", always_on_max_chars=True)  # type: ignore[arg-type]
+        SurfaceSpec(runtime_key="demo-rt", always_on_max_chars=True)
     with pytest.raises(ValueError):
         SurfaceSpec(runtime_key="demo-rt", always_on_keys=("../x",))
     with pytest.raises(ValueError):
@@ -316,13 +316,13 @@ def test_harness_bundle_rejects_executable_injection(bad_payload: dict[str, Any]
 
 def test_harness_bundle_rejects_callable_and_nan() -> None:
     with pytest.raises(ValueError):
-        HarnessBundle(hook_configs={"h1": {"fn": lambda x: x}})  # type: ignore[dict-item]
+        HarnessBundle(hook_configs={"h1": {"fn": lambda x: x}})
     with pytest.raises(ValueError, match="NaN/Infinity"):
         canonical_json_dumps({"x": float("nan")})
     with pytest.raises(ValueError, match="positive integer"):
         HarnessBundle(safety_budgets={"default_max_steps": -1})
     with pytest.raises(ValueError, match="positive integer"):
-        HarnessBundle(safety_budgets={"default_max_steps": True})  # type: ignore[dict-item]
+        HarnessBundle(safety_budgets={"default_max_steps": True})
 
 
 @given(meta=_JSON_VALUE)
@@ -628,6 +628,7 @@ async def test_shadow_write_interceptor_100_percent_fail_closed() -> None:
     assert len(interceptor.records) == len(blocked_cases)
     assert interceptor.shadowed_tool_names == tuple(name for name, _ in blocked_cases)
     # 断言参数已脱敏，严禁明文泄露凭据
+    rec: Any
     for rec in interceptor.records:
         dumped = json.dumps(dict(rec.args_summary))
         assert "super-secret-value" not in dumped
@@ -647,7 +648,7 @@ async def test_shadow_write_interceptor_100_percent_fail_closed() -> None:
     with pytest.raises(ValueError, match="order=0"):
         ShadowWriteInterceptor(order=5)
     with pytest.raises(ValueError, match="order=0"):
-        ShadowWriteInterceptor(order=False)  # type: ignore[arg-type]
+        ShadowWriteInterceptor(order=False)
     with pytest.raises(ValueError, match="fail_closed"):
         ShadowWriteInterceptor(failure_policy="fail_open")
 
