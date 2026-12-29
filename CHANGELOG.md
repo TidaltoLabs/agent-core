@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.3.0] - 2026-12-29
+
+### 正式版切正说明（GA）
+- 锁步切正发布正式版 `1.3.0`，依赖全面切换为稳定版 `tidaltolabs-agent-protocol>=1.3.0,<2.0` 与 `tidaltolabs-agent-llm>=1.3.0,<2.0`。
+- **`agent_core.checkpoint` 与单调收紧覆盖**：统一导出 `SurfaceSpec`、`SurfaceValidator`、`HarnessBundle`、`HarnessCheckpoint`、`apply_checkpoint_overlay`（单调收紧）、双语 `evidence_boundary_block()` 与 `testing.py` 辅助函数；`apply_checkpoint_overlay` 支持自定义策略的 `ToolRiskLevel` 型 `risk_ceiling` 协议识别（`infer_mode_risk_ceiling` 零 `getattr`）及可选 `role_extractor` 归一化参数。
+- **`ShadowWriteInterceptor` 与离线录播回放**：支持仅收紧参数 `deny_tools` 与 `deny_predicate`（仅返回 `None` 放行，异常、非法返回或空串/纯空白一律 Fail-Closed 拦截并记录 `denied_by_policy:predicate`，硬锁 `order=0` / `failure_policy="fail_closed"`）；新增 `ToolReplayEntry`、`ToolReplayFixture` 与 `ToolRecordReplayInterceptor`（硬锁 `order=1` / `fail_closed`）。
+- **参数边界与提示词槽位解析**：`SurfaceSpec` 新增不可变 `hook_param_bounds` 与 `check_hook_param_bounds` 并接入 `SurfaceValidator`；`bundle.py` 新增纯函数 `resolve_prompt_slot` 并自 `agent_core.checkpoint` 统一导出。
+
 ## [1.3.0-rc.2] - 2026-12-29
 
 ### 新增与增强

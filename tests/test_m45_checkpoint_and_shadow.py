@@ -133,8 +133,9 @@ _JSON_VALUE = st.recursive(
     lambda children: st.one_of(
         st.lists(children, max_size=4),
         st.dictionaries(
+            # 追加非敏感后缀，避免随机键名偶然命中可执行键后缀黑名单（如 _callback）
             st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=8).map(
-                lambda s: f"k_{s}"
+                lambda s: f"k_{s}_val"
             ),
             children,
             max_size=4,
