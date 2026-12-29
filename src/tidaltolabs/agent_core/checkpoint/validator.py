@@ -479,9 +479,18 @@ class SurfaceValidator:
                     )
                 )
 
-        # 7. Hook 参数化配置校验
+        # 7. Hook 参数化配置与数值边界校验
         for hook_name, cfg in sorted(eff_bundle.hook_configs.items()):
             _check_hook_config_entry(hook_name, cfg, registered_tools, spec.frozen_tools, issues)
+        for dotted_path, msg, suggestion in spec.check_hook_param_bounds(eff_bundle.hook_configs):
+            issues.append(
+                ValidationIssue(
+                    code="HOOK_PARAM_OUT_OF_BOUNDS",
+                    path=f"hook_configs.{dotted_path}",
+                    message=msg,
+                    suggestion=suggestion,
+                )
+            )
 
         # 8. 安全预算与权限单调收紧校验（C86，规则对齐 overlay.py）
         for budget_key, req_val in sorted(eff_bundle.safety_budgets.items()):

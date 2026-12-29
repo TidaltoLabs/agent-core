@@ -9,6 +9,7 @@ from tidaltolabs.agent_core.checkpoint.bundle import (
     HarnessBundle,
     HarnessCheckpoint,
     canonical_json_dumps,
+    resolve_prompt_slot,
     scan_forbidden_executable_fields,
 )
 from tidaltolabs.agent_core.checkpoint.overlay import (
@@ -17,6 +18,11 @@ from tidaltolabs.agent_core.checkpoint.overlay import (
     infer_mode_risk_ceiling,
     is_risk_widening,
     parse_risk_level,
+)
+from tidaltolabs.agent_core.checkpoint.replay import (
+    ToolRecordReplayInterceptor,
+    ToolReplayEntry,
+    ToolReplayFixture,
 )
 from tidaltolabs.agent_core.checkpoint.shadow import (
     ShadowCallRecord,
@@ -55,6 +61,9 @@ __all__ = [
     "SurfaceSpec",
     "SurfaceValidationReport",
     "SurfaceValidator",
+    "ToolRecordReplayInterceptor",
+    "ToolReplayEntry",
+    "ToolReplayFixture",
     "ValidationIssue",
     "apply_checkpoint_overlay",
     "canonical_json_dumps",
@@ -63,6 +72,7 @@ __all__ = [
     "is_risk_widening",
     "matches_any_glob",
     "parse_risk_level",
+    "resolve_prompt_slot",
     "scan_forbidden_executable_fields",
     "spec_from_app",
     "validate_checkpoint_id",

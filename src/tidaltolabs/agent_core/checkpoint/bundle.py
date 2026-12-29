@@ -612,6 +612,16 @@ class HarnessCheckpoint:
         )
 
 
+def resolve_prompt_slot(bundle: HarnessBundle, slot_key: str, default: str = "") -> str:
+    """安全提取 `HarnessBundle.system_prompts` 中的命名提示词槽位；空或非字符串回落 `default`。"""
+    if not isinstance(slot_key, str) or not slot_key.strip():
+        return default
+    raw = bundle.system_prompts.get(slot_key)
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    return raw
+
+
 __all__ = [
     "ALLOWED_SAFETY_BUDGET_KEYS",
     "EXECUTABLE_EXTENSIONS",
@@ -621,5 +631,6 @@ __all__ = [
     "HarnessBundle",
     "HarnessCheckpoint",
     "canonical_json_dumps",
+    "resolve_prompt_slot",
     "scan_forbidden_executable_fields",
 ]

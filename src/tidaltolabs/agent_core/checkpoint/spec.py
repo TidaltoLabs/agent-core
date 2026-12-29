@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import posixpath
 import re
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
 
 from tidaltolabs.agent_core.policy import ToolRiskLevel
 
@@ -256,9 +259,50 @@ def validate_risk_ceiling(value: ToolRiskLevel, *, field_name: str = "max_risk_c
     return value
 
 
+def _validate_bound_number(value: Any, *, field_name: str) -> float | None:
+    """校验参数上下界：允许 None 或有限 int/float（拒绝 bool/NaN/Inf）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number or None, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name} must be finite (no NaN/Infinity), got {value!r}")
+    return num
+
+
+def _validate_hook_param_bounds(
+    raw: Any,
+) -> Mapping[str, tuple[float | None, float | None]]:
+    """校验并冻结 `hook_param_bounds` 点分路径上下界映射。"""
+    if not isinstance(raw, Mapping):
+        raise ValueError("hook_param_bounds must be a mapping of dotted path -> (min, max)")
+    normalized: dict[str, tuple[float | None, float | None]] = {}
+    for raw_key, raw_pair in raw.items():
+        if not isinstance(raw_key, str) or not raw_key or raw_key != raw_key.strip():
+            raise ValueError(f"hook_param_bounds key must be a non-empty trimmed string: {raw_key!r}")
+        if _has_control_char(raw_key):
+            raise ValueError(f"hook_param_bounds key contains control character: {raw_key!r}")
+        segments = raw_key.split(".")
+        if any(not seg or seg != seg.strip() or any(ch.isspace() for ch in seg) for seg in segments):
+            raise ValueError(f"hook_param_bounds key is not a valid dotted path: {raw_key!r}")
+        if not isinstance(raw_pair, (tuple, list)) or len(raw_pair) != 2:
+            raise ValueError(
+                f"hook_param_bounds[{raw_key!r}] must be a (min_val, max_val) pair, got {raw_pair!r}"
+            )
+        min_val = _validate_bound_number(raw_pair[0], field_name=f"hook_param_bounds[{raw_key!r}][0]")
+        max_val = _validate_bound_number(raw_pair[1], field_name=f"hook_param_bounds[{raw_key!r}][1]")
+        if min_val is not None and max_val is not None and min_val > max_val:
+            raise ValueError(
+                f"hook_param_bounds[{raw_key!r}] invalid range: min {min_val} > max {max_val}"
+            )
+        normalized[raw_key] = (min_val, max_val)
+    return MappingProxyType(normalized)
+
+
 @dataclass(frozen=True, kw_only=True)
 class SurfaceSpec:
-    """声明式 Harness 表面规格：定义有限可读代码面、可编辑资产面、冻结工具与防泄密边界。"""
+    """声明式 Harness 表面规格：定义有限可读代码面、可编辑资产面、冻结工具、参数边界与防泄密边界。"""
 
     runtime_key: str
     always_on_keys: tuple[str, ...] = ()
@@ -269,6 +313,7 @@ class SurfaceSpec:
     max_risk_ceiling: ToolRiskLevel = ToolRiskLevel.READ
     leak_globs: tuple[str, ...] = ()
     skill_trigger_required: bool = True
+    hook_param_bounds: Mapping[str, tuple[float | None, float | None]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         key = validate_runtime_key(self.runtime_key)
@@ -326,6 +371,8 @@ class SurfaceSpec:
         if not isinstance(self.skill_trigger_required, bool):
             raise ValueError("skill_trigger_required must be a boolean")
 
+        object.__setattr__(self, "hook_param_bounds", _validate_hook_param_bounds(self.hook_param_bounds))
+
     def is_read_allowed(self, path: str) -> bool:
         """判断指定相对路径是否处于 `read_allowlist` 允许读取范围内。"""
         norm = validate_relative_path(path, field_name="path")
@@ -346,6 +393,45 @@ class SurfaceSpec:
         if not self.leak_globs:
             return False
         return matches_any_glob(norm, self.leak_globs)
+
+    def check_hook_param_bounds(self, hook_configs: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+        """校验 `hook_configs` 中已声明的数值参数是否落在 `hook_param_bounds` 内。
+
+        返回 `(dotted_path, message, suggestion)` 问题三元组列表。
+        """
+        violations: list[tuple[str, str, str]] = []
+        for dotted_path, (min_val, max_val) in sorted(self.hook_param_bounds.items()):
+            current: Any = hook_configs
+            found = True
+            for seg in dotted_path.split("."):
+                if not isinstance(current, Mapping) or seg not in current:
+                    found = False
+                    break
+                current = current[seg]
+            if not found:
+                continue
+            if (
+                isinstance(current, bool)
+                or not isinstance(current, (int, float))
+                or not math.isfinite(float(current))
+            ):
+                violations.append((
+                    dotted_path,
+                    f"Hook parameter {dotted_path!r} must be a finite number, got {current!r}.",
+                    "Provide a finite int or float value within configured bounds.",
+                ))
+                continue
+            num = float(current)
+            if (min_val is not None and num < min_val) or (max_val is not None and num > max_val):
+                violations.append((
+                    dotted_path,
+                    (
+                        f"Hook parameter {dotted_path!r}={current!r} is outside allowed bounds "
+                        f"[{min_val}, {max_val}]."
+                    ),
+                    f"Adjust {dotted_path!r} to stay within [{min_val}, {max_val}].",
+                ))
+        return violations
 
     def check_paths(self, paths: Iterable[str]) -> list[str]:
         """批量校验路径合法性并收集越界或逃逸描述（供静态校验器复用）。"""
