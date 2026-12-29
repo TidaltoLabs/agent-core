@@ -75,8 +75,14 @@ class ShadowWriteInterceptor:
         sanitizer: TextSanitizer | None = None,
         mock_response_prefix: str = "[SHADOW_MODE_INTERCEPTED]",
     ) -> None:
-        self.order: int = order
-        self.failure_policy: FailurePolicy = failure_policy
+        if isinstance(order, bool) or order != 0:
+            raise ValueError(f"ShadowWriteInterceptor requires order=0, got {order!r}")
+        if failure_policy != "fail_closed":
+            raise ValueError(
+                f"ShadowWriteInterceptor requires failure_policy='fail_closed', got {failure_policy!r}"
+            )
+        self.order: int = 0
+        self.failure_policy: FailurePolicy = "fail_closed"
         self._sanitizer: TextSanitizer = sanitizer or TextSanitizer()
         self._mock_prefix: str = mock_response_prefix
         self._records: list[ShadowCallRecord] = []

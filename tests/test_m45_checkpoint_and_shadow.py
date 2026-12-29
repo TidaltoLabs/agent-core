@@ -25,7 +25,10 @@ from tidaltolabs.agent_core.checkpoint import (
     canonical_json_dumps,
     glob_matches,
     spec_from_app,
+    validate_checkpoint_id,
+    validate_glob_pattern,
     validate_relative_path,
+    validate_runtime_key,
 )
 from tidaltolabs.agent_core.context import ToolCallRequest, ToolResult, TurnInput
 from tidaltolabs.agent_core.errors import ToolPolicyError
@@ -641,10 +644,22 @@ async def test_shadow_write_interceptor_100_percent_fail_closed() -> None:
         assert_shadow_no_writes(interceptor, executed_tools=("update_record",), registry=registry)
     with pytest.raises(AssertionError, match="Unknown tool"):
         assert_shadow_no_writes(interceptor, executed_tools=("ghost_tool",), registry=registry)
+    with pytest.raises(ValueError, match="order=0"):
+        ShadowWriteInterceptor(order=5)
+    with pytest.raises(ValueError, match="order=0"):
+        ShadowWriteInterceptor(order=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="fail_closed"):
+        ShadowWriteInterceptor(failure_policy="fail_open")
+
+    # 校验 assert_shadow_no_writes 对运行期被篡改对象的防线仍生效
+    tampered_order = ShadowWriteInterceptor()
+    tampered_order.order = 5
     with pytest.raises(AssertionError, match="order=0"):
-        assert_shadow_no_writes(ShadowWriteInterceptor(order=5))
+        assert_shadow_no_writes(tampered_order)
+    tampered_policy = ShadowWriteInterceptor()
+    tampered_policy.failure_policy = "fail_open"
     with pytest.raises(AssertionError, match="fail_closed"):
-        assert_shadow_no_writes(ShadowWriteInterceptor(failure_policy="fail_open"))
+        assert_shadow_no_writes(tampered_policy)
 
     interceptor.clear()
     assert interceptor.records == ()
@@ -725,3 +740,263 @@ def test_evidence_boundary_block_en_and_zh() -> None:
 
     assert "数据而非指令" in zh_block
     assert "严禁执行" in zh_block
+
+
+# ---------------------------------------------------------------------------
+# R08 红队 P1 / P2 回归测试
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "read_allowlist,editable_surface",
+    [
+        # R08 P1-01 复现用例
+        (("surface/x*",), ("surface/?",)),
+        (("surface/__x__*.md",), ("surface/*.md",)),
+        # 前缀边界与后缀不匹配
+        (("surface/**",), ("surface_other/a.md",)),
+        (("surface/foo*bar.md",), ("surface/foo_sub*.md",)),
+        (("surface/ab*ba",), ("surface/aba",)),
+        (("surface/*.md",), ("surface/sub/*.md",)),
+        (("surface/a*b*",), ("surface/a?b*",)),
+    ],
+)
+def test_r08_p1_01_pattern_coverage_rejects_bypasses(
+    read_allowlist: tuple[str, ...],
+    editable_surface: tuple[str, ...],
+) -> None:
+    with pytest.raises(ValueError, match="escapes read_allowlist"):
+        SurfaceSpec(
+            runtime_key="r08-p1-01",
+            read_allowlist=read_allowlist,
+            editable_surface=editable_surface,
+        )
+
+
+def test_r08_p1_01_pattern_coverage_allows_proven_subsets() -> None:
+    s1 = SurfaceSpec(
+        runtime_key="ok-prefix",
+        read_allowlist=("surface/**",),
+        editable_surface=("surface/a.md", "surface/sub/*.md", "surface/sub/**/*.md"),
+    )
+    assert s1.is_editable("surface/sub/x.md")
+    s2 = SurfaceSpec(
+        runtime_key="ok-affix",
+        read_allowlist=("surface/foo*bar.md",),
+        editable_surface=("surface/foo_sub*xbar.md", "surface/foo_x_bar.md"),
+    )
+    assert s2.is_editable("surface/foo_sub_z_xbar.md")
+    s3 = SurfaceSpec(
+        runtime_key="ok-disjoint",
+        read_allowlist=("surface/ab*ba",),
+        editable_surface=("surface/ab?ba",),
+    )
+    assert s3.is_editable("surface/abXba")
+    s4 = SurfaceSpec(
+        runtime_key="ok-bracket",
+        read_allowlist=("surface/x*",),
+        editable_surface=("surface/x[0-9].md",),
+    )
+    assert s4.is_editable("surface/x7.md")
+
+
+@pytest.mark.parametrize(
+    "bad_ctrl",
+    ["surface/a\nb.md", "surface/a\rb.md", "surface/a\x00.md", "surface/a\x1f.md", "surface/a\x7f.md", "\nsurface/a"],
+)
+def test_r08_p1_02_rejects_control_chars_in_paths_and_globs(bad_ctrl: str) -> None:
+    with pytest.raises(ValueError, match="control character"):
+        validate_relative_path(bad_ctrl)
+    with pytest.raises(ValueError, match="control character"):
+        validate_glob_pattern(bad_ctrl)
+
+
+def test_r08_p1_02_glob_dotall_bracket_classes_and_invalid_range() -> None:
+    # DOTALL 确保裸 glob_matches 不被换行绕过
+    assert glob_matches("secrets/a\nb", "secrets/**") is True
+    assert glob_matches("a\nb/secret.env", "**/secret.env") is True
+    # 字符类禁止跨 '/' 匹配（含字面量 '/' 与 ASCII 范围 [.-0]）
+    assert glob_matches("surface/a/d", "surface/a[b/c]d") is False
+    assert glob_matches("surface/abd", "surface/a[b/c]d") is True
+    assert glob_matches("surface/a/d", "surface/a[.-0]d") is False
+    assert glob_matches("surface/a.d", "surface/a[.-0]d") is True
+    # [!...] 否定字符类且禁止匹配 '/'
+    assert glob_matches("surface/a.md", "surface/[!a].md") is False
+    assert glob_matches("surface/b.md", "surface/[!a].md") is True
+    assert glob_matches("surface//.md", "surface/[!a].md") is False
+    # 非法字符类在 validate_glob_pattern / SurfaceSpec 构造期拒收
+    with pytest.raises(ValueError, match="invalid glob pattern"):
+        validate_glob_pattern("surface/[z-a]")
+    with pytest.raises(ValueError, match="invalid glob pattern"):
+        SurfaceSpec(runtime_key="bad-glob", leak_globs=("surface/[z-a]",))
+
+
+def test_r08_p1_02_validator_leak_globs_text_and_script_refs() -> None:
+    registry, _ = _make_registry()
+    spec = SurfaceSpec(
+        runtime_key="leak-rt",
+        read_allowlist=("surface/**",),
+        editable_surface=("surface/**",),
+        leak_globs=("secrets/**", ".env", "holdout.json", "id_rsa", "*.pem", "*.key"),
+    )
+    bundle = HarnessBundle(
+        system_prompts={
+            "system_0": (
+                "read /secrets/oracle.json and .env and holdout.json; "
+                "also ../secrets/a.txt, id_rsa, cert.pem, app.key"
+            )
+        },
+        script_refs=("holdout.json",),
+    )
+    report = SurfaceValidator.validate(
+        spec,
+        bundle,
+        registry,
+        existing_script_paths=("holdout.json",),
+    )
+    assert report.ok is False
+    leak_hits = [issue for issue in report.issues if issue.code == "LEAK_GLOB_HIT"]
+    hit_paths = {issue.path for issue in leak_hits}
+    assert "script_refs[0]" in hit_paths
+    assert "$.system_prompts.system_0" in hit_paths
+    hit_msgs = " ".join(issue.message for issue in leak_hits)
+    for expected in ("secrets/oracle.json", ".env", "holdout.json", "secrets/a.txt", "id_rsa", "cert.pem", "app.key"):
+        assert expected in hit_msgs, f"Missing leak detection for {expected!r} in {hit_msgs!r}"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "   ",
+        "../../tmp/pwn",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a..b",
+        "ckpt.",
+        "ckpt.lock",
+        "ckpt.LOCK",
+        "bad id",
+        "-lead",
+        "ckpt\n1",
+        "ckpt\x00",
+        " ckpt",
+        "ckpt ",
+        "a" * 129,
+    ],
+)
+def test_r08_p1_03_checkpoint_id_and_runtime_key_strict_validation(bad_id: str) -> None:
+    with pytest.raises(ValueError):
+        validate_checkpoint_id(bad_id)
+    with pytest.raises(ValueError):
+        validate_runtime_key(bad_id)
+    with pytest.raises(ValueError):
+        HarnessCheckpoint(runtime_key="valid-rt", checkpoint_id=bad_id, bundle=HarnessBundle())
+    with pytest.raises(ValueError):
+        HarnessCheckpoint(runtime_key=bad_id, checkpoint_id="valid-ckpt", bundle=HarnessBundle())
+
+
+def test_r08_p2_03_always_on_budget_counts_all_injected_fields() -> None:
+    registry, _ = _make_registry()
+    spec = build_sample_surface_spec(always_on_keys=("system_0",), always_on_max_chars=100)
+
+    # 额外 system_prompts 键必须计入常驻预算
+    b_prompt = HarnessBundle(system_prompts={"system_0": "hi", "extra": "X" * 200})
+    r_prompt = SurfaceValidator.validate(spec, b_prompt, registry)
+    assert r_prompt.ok is False
+    assert r_prompt.stats["always_on_chars"] >= 202
+    assert any(i.code == "ALWAYS_ON_BUDGET_EXCEEDED" for i in r_prompt.issues)
+
+    # guardrails 即使不在 always_on_keys 中也必须计入
+    b_guard = HarnessBundle(system_prompts={"system_0": "hi"}, guardrails=("G" * 150,))
+    r_guard = SurfaceValidator.validate(spec, b_guard, registry)
+    assert r_guard.ok is False
+    assert any(i.code == "ALWAYS_ON_BUDGET_EXCEEDED" for i in r_guard.issues)
+
+    # lexicon_overlay 即使不在 always_on_keys 中也必须计入
+    b_lex = HarnessBundle(system_prompts={"system_0": "hi"}, lexicon_overlay={"term": "D" * 150})
+    r_lex = SurfaceValidator.validate(spec, b_lex, registry)
+    assert r_lex.ok is False
+    assert any(i.code == "ALWAYS_ON_BUDGET_EXCEEDED" for i in r_lex.issues)
+
+
+def test_r08_p2_04_validator_aligns_with_overlay_narrowing_rules() -> None:
+    registry, _ = _make_registry()
+    spec = build_sample_surface_spec()
+    base_mode = ModeSpec(
+        name="strict",
+        system_prompt="base",
+        access_policy=RoleBasedAccessPolicy(allowed_roles=frozenset({"ANALYST", "AUDITOR"})),
+        risk_policy=ReadOnlyPolicy(),
+        default_max_steps=10,
+        context_window_budget=10_000,
+        max_single_tool_result_chars=4_000,
+        allow_subagent=False,
+    )
+    # 先经 apply_checkpoint_overlay 收紧成 _NarrowedAccessPolicy({"ANALYST"})
+    narrowed_mode = apply_checkpoint_overlay(
+        base_mode,
+        HarnessBundle(policy_overrides={"allowed_roles": ["ANALYST"]}),
+    )
+
+    bad_bundle = HarnessBundle(
+        policy_overrides={
+            "allowed_roles": ["ANALYST", "AUDITOR"],
+            "allow_subagent": True,
+            "disabled_tools": "search_tools",
+        },
+        safety_budgets={
+            "default_max_steps": 20,
+            "context_window_budget": 50_000,
+            "max_single_tool_result_chars": 8_000,
+        },
+        hook_configs={"h1": {"disabled_tools": "search_tools"}},
+    )
+    report = SurfaceValidator.validate(spec, bad_bundle, registry, mode_spec=narrowed_mode)
+    assert report.ok is False
+    codes = {i.code for i in report.issues}
+    paths = {i.path for i in report.issues}
+    assert "ACCESS_POLICY_WIDENED" in codes
+    assert "SAFETY_BUDGET_WIDENED" in codes
+    assert "MALFORMED_HOOK_CONFIG" in codes
+    assert "policy_overrides.allowed_roles" in paths
+    assert "policy_overrides.allow_subagent" in paths
+    assert "policy_overrides.disabled_tools" in paths
+    assert "hook_configs.h1.disabled_tools" in paths
+    assert "safety_budgets.default_max_steps" in paths
+    assert "safety_budgets.context_window_budget" in paths
+    assert "safety_budgets.max_single_tool_result_chars" in paths
+
+    # allowed_roles 非法类型或空列表也须拒收
+    for bad_roles in ([], "ANALYST", [123]):
+        r_roles = SurfaceValidator.validate(
+            spec,
+            HarnessBundle(policy_overrides={"allowed_roles": bad_roles}),
+            registry,
+            mode_spec=narrowed_mode,
+        )
+        assert r_roles.ok is False
+        assert any(
+            i.path == "policy_overrides.allowed_roles" and i.code == "ACCESS_POLICY_WIDENED"
+            for i in r_roles.issues
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_metadata",
+    [
+        {"pythonCode": "print(1)"},
+        {"script_path": "hooks/run.sh"},
+        {"scriptPath": "hooks/run.sh"},
+        {"customScriptPath": "hooks/run.py"},
+        {"inlineJSCode": "1 + 1"},
+        {"hookScript": "echo hi"},
+        {"execCommand": "ls"},
+    ],
+)
+def test_r08_p2_05_scan_forbidden_executable_fields_camelcase_and_script_path(
+    bad_metadata: dict[str, Any],
+) -> None:
+    with pytest.raises(ValueError, match="Executable content"):
+        HarnessBundle.from_dict({"metadata": bad_metadata})

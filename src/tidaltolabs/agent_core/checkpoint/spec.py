@@ -9,36 +9,61 @@ from dataclasses import dataclass
 
 from tidaltolabs.agent_core.policy import ToolRiskLevel
 
-#: 合法 runtime_key 字符约束（禁止路径分隔符、空白及逃逸序列）
-_RUNTIME_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+#: 合法标识符字符约束（对齐 agent-runtime：禁止路径分隔符、冒号、空白及逃逸序列）
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 #: Windows 盘符前缀匹配（如 C: 或 D:/foo）
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 #: URI scheme 前缀匹配（如 file:// 或 http://）
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 
+def _has_control_char(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
 def _validate_non_empty_str(value: str, *, field_name: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
+    if _has_control_char(value):
+        raise ValueError(f"{field_name} contains control character: {value!r}")
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{field_name} must not be empty")
     return cleaned
 
 
+def _validate_safe_identifier(value: str, *, field_name: str) -> str:
+    """严格校验安全标识符（对齐 `agent-runtime`，防路径穿越与特殊字符注入）。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if _has_control_char(value):
+        raise ValueError(f"{field_name} contains control character: {value!r}")
+    if not value or value != value.strip():
+        raise ValueError(f"{field_name} must not be empty or contain leading/trailing whitespace")
+    if ".." in value or "/" in value or "\\" in value or ":" in value:
+        raise ValueError(f"{field_name} contains forbidden path characters: {value!r}")
+    if value.endswith(".") or value.lower().endswith(".lock"):
+        raise ValueError(f"{field_name} must not end with '.' or '.lock': {value!r}")
+    if not _SAFE_ID_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    return value
+
+
 def validate_runtime_key(runtime_key: str) -> str:
-    """校验 runtime_key 非空且不包含路径分隔符或逃逸段。"""
-    cleaned = _validate_non_empty_str(runtime_key, field_name="runtime_key")
-    if ".." in cleaned or not _RUNTIME_KEY_RE.fullmatch(cleaned):
-        raise ValueError(f"Invalid runtime_key: {runtime_key!r}")
-    return cleaned
+    """校验 runtime_key 非空且不包含路径分隔符、冒号或逃逸段。"""
+    return _validate_safe_identifier(runtime_key, field_name="runtime_key")
+
+
+def validate_checkpoint_id(checkpoint_id: str) -> str:
+    """校验 checkpoint_id 非空且严格符合安全标识符规范（防路径穿越）。"""
+    return _validate_safe_identifier(checkpoint_id, field_name="checkpoint_id")
 
 
 def _reject_unsafe_path_tokens(raw: str, *, field_name: str) -> str:
     if not isinstance(raw, str):
         raise ValueError(f"{field_name} entries must be strings")
-    if "\x00" in raw:
-        raise ValueError(f"{field_name} contains NUL byte: {raw!r}")
+    if _has_control_char(raw):
+        raise ValueError(f"{field_name} contains control character: {raw!r}")
     cleaned = raw.strip()
     if not cleaned:
         raise ValueError(f"{field_name} must not contain empty paths")
@@ -69,7 +94,7 @@ def validate_relative_path(path: str, *, field_name: str = "path") -> str:
 
 
 def validate_glob_pattern(pattern: str, *, field_name: str = "pattern") -> str:
-    """校验并规范化相对 glob 模式，严格拒绝绝对路径、`~` 与 `..` 逃逸。"""
+    """校验并规范化相对 glob 模式，严格拒绝绝对路径、`~`、`..` 逃逸与非法字符类。"""
     cleaned = _reject_unsafe_path_tokens(pattern, field_name=field_name)
     # 逐段折叠 '.' 与空段，保留 '*' / '**' / '?' 通配语义
     parts = [seg for seg in cleaned.split("/") if seg not in ("", ".")]
@@ -78,11 +103,26 @@ def validate_glob_pattern(pattern: str, *, field_name: str = "pattern") -> str:
     normalized = "/".join(parts)
     if normalized.startswith("/") or ".." in parts:
         raise ValueError(f"{field_name} escapes workspace boundary: {pattern!r}")
+    try:
+        _glob_to_regex(normalized)
+    except re.error as exc:
+        raise ValueError(f"{field_name} contains invalid glob pattern: {pattern!r}: {exc}") from exc
     return normalized
 
 
+def _find_bracket_end(pattern: str, start: int) -> int:
+    """定位 `[...]` 字符类的闭合 `]` 下标；支持 `[!...]`/`[^...]` 及首字符 `]`。"""
+    length = len(pattern)
+    cursor = start + 1
+    if cursor < length and pattern[cursor] in ("!", "^"):
+        cursor += 1
+    if cursor < length and pattern[cursor] == "]":
+        cursor += 1
+    return pattern.find("]", cursor)
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-    """精确转换相对 POSIX glob（支持 `**`、`*`、`?`、`[]`），杜绝跨段逃逸误配。"""
+    """精确转换相对 POSIX glob（支持 `**`、`*`、`?`、`[]`/`[!]`），杜绝跨段 `/` 逃逸。"""
     out: list[str] = ["^"]
     idx = 0
     length = len(pattern)
@@ -100,18 +140,29 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
             out.append("[^/]")
             idx += 1
         elif pattern[idx] == "[":
-            end = pattern.find("]", idx + 1)
+            end = _find_bracket_end(pattern, idx)
             if end == -1:
                 out.append(re.escape("["))
                 idx += 1
             else:
-                out.append(pattern[idx : end + 1])
+                inner_start = idx + 1
+                negated = False
+                if inner_start < end and pattern[inner_start] in ("!", "^"):
+                    negated = True
+                    inner_start += 1
+                body = pattern[inner_start:end].replace("\\", "\\\\")
+                if negated:
+                    # 否定字符类显式排除 '/'，防止跨目录段匹配
+                    out.append(f"(?!/)[^/{body}]" if body else "[^/]")
+                else:
+                    # 前置负向前瞻禁止任何字符类（含 [b/c] 或 [.-0] 范围）匹配 '/'
+                    out.append(f"(?!/)[{body}]")
                 idx = end + 1
         else:
             out.append(re.escape(pattern[idx]))
             idx += 1
     out.append("$")
-    return re.compile("".join(out))
+    return re.compile("".join(out), re.DOTALL)
 
 
 def glob_matches(path: str, pattern: str) -> bool:
@@ -124,45 +175,76 @@ def matches_any_glob(path: str, patterns: Sequence[str]) -> bool:
     return any(glob_matches(path, pat) for pat in patterns)
 
 
-def _literal_prefix(pattern: str) -> str:
-    """提取 glob 模式首个通配符之前的目录/文件字面量前缀。"""
-    wildcard_idx = len(pattern)
-    for ch in ("*", "?", "["):
-        pos = pattern.find(ch)
-        if pos != -1 and pos < wildcard_idx:
-            wildcard_idx = pos
-    prefix = pattern[:wildcard_idx]
-    if wildcard_idx == len(pattern):
-        return prefix
-    if "/" in prefix:
-        return prefix.rsplit("/", 1)[0] + "/"
-    return ""
+def _has_wildcard(text: str) -> bool:
+    return any(ch in text for ch in ("*", "?", "["))
+
+
+def _extract_segment_literal_affixes(segment: str) -> tuple[str, str] | None:
+    """提取单段 glob 模式的 disjoint（不重叠）字面量前缀与后缀；含未闭合 `[` 时返回 None。"""
+    first_wc: int | None = None
+    last_wc_end = 0
+    idx = 0
+    length = len(segment)
+    while idx < length:
+        ch = segment[idx]
+        if ch in ("*", "?"):
+            if first_wc is None:
+                first_wc = idx
+            idx += 1
+            last_wc_end = idx
+        elif ch == "[":
+            end = _find_bracket_end(segment, idx)
+            if end == -1:
+                return None
+            if first_wc is None:
+                first_wc = idx
+            idx = end + 1
+            last_wc_end = idx
+        else:
+            idx += 1
+    if first_wc is None:
+        return None
+    return segment[:first_wc], segment[last_wc_end:]
+
+
+def _segment_covered_by(edit_seg: str, allow_seg: str) -> bool:
+    """保守判定单段模式 `edit_seg` 是否严格被 `allow_seg` 覆盖（fail-closed）。"""
+    if allow_seg == "*" or edit_seg == allow_seg:
+        return True
+    if not _has_wildcard(edit_seg):
+        return glob_matches(edit_seg, allow_seg)
+    # 仅支持 allow_seg 为单 '*' 且无 '?'/'[' 的严格前后缀子集证明
+    if allow_seg.count("*") != 1 or "?" in allow_seg or "[" in allow_seg:
+        return False
+    a_prefix, a_suffix = allow_seg.split("*", 1)
+    affixes = _extract_segment_literal_affixes(edit_seg)
+    if affixes is None:
+        return False
+    e_prefix, e_suffix = affixes
+    # e_prefix 与 e_suffix 位于首个通配符之前与末个通配符之后，天然不重叠
+    return e_prefix.startswith(a_prefix) and e_suffix.endswith(a_suffix)
 
 
 def _pattern_covered_by(candidate: str, allow_pattern: str) -> bool:
-    """保守判定可编辑 glob `candidate` 是否完全落在 `allow_pattern` 可读白名单范围内。"""
+    """严格保守（fail-closed）判定可编辑 glob `candidate` 是否为 `allow_pattern` 的子集。"""
     if candidate == allow_pattern:
         return True
-    has_wildcard = any(ch in candidate for ch in ("*", "?", "["))
-    if not has_wildcard:
+    if not _has_wildcard(candidate):
         return glob_matches(candidate, allow_pattern)
     if allow_pattern == "**":
         return True
     if allow_pattern.endswith("/**"):
         base = allow_pattern[:-3]
-        if candidate == base or candidate.startswith(base + "/"):
+        if base and not _has_wildcard(base) and candidate.startswith(base + "/"):
             return True
-    # 对于单级通配 allow_pattern，要求 candidate 的字面量前缀能覆盖在同一父目录下且不引入更宽跨目录通配
-    if "**" not in allow_pattern and "**" in candidate:
+    # 其余含 '**' 的模式一律保守拒收
+    if "**" in candidate or "**" in allow_pattern:
         return False
-    allow_prefix = _literal_prefix(allow_pattern)
-    cand_prefix = _literal_prefix(candidate)
-    if allow_prefix and not cand_prefix.startswith(allow_prefix):
+    cand_segs = candidate.split("/")
+    allow_segs = allow_pattern.split("/")
+    if len(cand_segs) != len(allow_segs):
         return False
-    # 进一步用字面量代表样本验证 allow_pattern 能覆盖 candidate 所在层级
-    sample = candidate.replace("**", "__any__/x").replace("*", "__x__").replace("?", "x")
-    sample = posixpath.normpath(sample)
-    return glob_matches(sample, allow_pattern)
+    return all(_segment_covered_by(e_seg, a_seg) for e_seg, a_seg in zip(cand_segs, allow_segs, strict=True))
 
 
 def validate_risk_ceiling(value: ToolRiskLevel, *, field_name: str = "max_risk_ceiling") -> ToolRiskLevel:
@@ -287,6 +369,7 @@ __all__ = [
     "SurfaceSpec",
     "glob_matches",
     "matches_any_glob",
+    "validate_checkpoint_id",
     "validate_glob_pattern",
     "validate_relative_path",
     "validate_risk_ceiling",

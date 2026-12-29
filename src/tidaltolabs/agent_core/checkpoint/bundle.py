@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from tidaltolabs.agent_core.checkpoint.spec import validate_runtime_key
+from tidaltolabs.agent_core.checkpoint.spec import validate_checkpoint_id, validate_runtime_key
 from tidaltolabs.agent_core.context import freeze_json_value, thaw_json_value
 
 
@@ -36,31 +36,49 @@ class CheckpointOrigin(str, Enum):
 FORBIDDEN_EXECUTABLE_KEYS: frozenset[str] = frozenset({
     "script",
     "scripts",
+    "script_path",
+    "scripts_path",
+    "script_file",
+    "script_uri",
+    "script_url",
     "python",
     "python_code",
+    "python_path",
     "py_code",
     "ts_code",
     "js_code",
     "hook_code",
     "plugin_code",
+    "plugin_path",
     "source_code",
     "code",
+    "code_path",
+    "code_file",
+    "code_uri",
     "exec",
+    "exec_path",
     "eval",
+    "eval_code",
     "compile",
     "command",
     "commands",
+    "cmd",
     "shell",
+    "shell_script",
+    "shell_cmd",
+    "shell_path",
     "bash",
     "subprocess",
     "popen",
     "handler",
+    "handler_path",
     "callable",
     "callback",
     "module_path",
     "import_path",
     "entrypoint",
     "entry_point",
+    "entrypoint_path",
     "wasm",
     "binary",
     "bytecode",
@@ -69,6 +87,29 @@ FORBIDDEN_EXECUTABLE_KEYS: frozenset[str] = frozenset({
     "inline_script",
     "hook_script",
 })
+
+#: 禁止出现在字段名末尾的可执行特征后缀（camelCase 归一化为蛇形后判定）
+_FORBIDDEN_KEY_SUFFIXES: tuple[str, ...] = (
+    "_code",
+    "_script",
+    "_scripts",
+    "_script_path",
+    "_script_file",
+    "_exec",
+    "_eval",
+    "_shell",
+    "_command",
+    "_cmd",
+    "_handler",
+    "_callable",
+    "_callback",
+    "_entrypoint",
+    "_entry_point",
+    "_module_path",
+    "_import_path",
+    "_wasm",
+    "_bytecode",
+)
 
 #: 允许出现在声明式 Checkpoint 中的合法顶层字段集合
 _BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset({
@@ -156,10 +197,16 @@ ALLOWED_SAFETY_BUDGET_KEYS: frozenset[str] = frozenset({
 })
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+#: camelCase / PascalCase 边界拆分正则（如 pythonCode -> python_code、inlineJSCode -> inline_js_code）
+_CAMEL_BOUNDARY_1_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_2_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 
 def _normalize_key_name(key: str) -> str:
-    return key.strip().lower().replace("-", "_")
+    text = key.strip().replace("-", "_")
+    text = _CAMEL_BOUNDARY_1_RE.sub(r"\1_\2", text)
+    text = _CAMEL_BOUNDARY_2_RE.sub(r"\1_\2", text)
+    return re.sub(r"_+", "_", text).lower()
 
 
 def _looks_like_executable_file(text: str) -> bool:
@@ -190,7 +237,7 @@ def scan_forbidden_executable_fields(
                 continue
             # 在 hook_configs 内部或任意键名带 _code/_script 后缀时从严检查字符串载荷
             strict_child = check_code_strings or norm_key in ("hook_configs", "policy_overrides")
-            if norm_key.endswith(("_code", "_script", "_exec", "_eval", "_shell", "_command")):
+            if norm_key.endswith(_FORBIDDEN_KEY_SUFFIXES):
                 findings.append(f"{child_path}: forbidden executable key suffix in {key_str!r}")
                 continue
             findings.extend(
@@ -463,9 +510,8 @@ class HarnessCheckpoint:
         key = validate_runtime_key(self.runtime_key)
         object.__setattr__(self, "runtime_key", key)
 
-        if not isinstance(self.checkpoint_id, str) or not self.checkpoint_id.strip():
-            raise ValueError("checkpoint_id must be a non-empty string")
-        object.__setattr__(self, "checkpoint_id", self.checkpoint_id.strip())
+        cid = validate_checkpoint_id(self.checkpoint_id)
+        object.__setattr__(self, "checkpoint_id", cid)
 
         if not isinstance(self.bundle, HarnessBundle):
             raise ValueError("bundle must be a HarnessBundle instance")

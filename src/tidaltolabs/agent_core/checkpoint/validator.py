@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_core.checkpoint.bundle import (
     ALLOWED_SAFETY_BUDGET_KEYS,
-    EXECUTABLE_EXTENSIONS,
     HarnessBundle,
     HarnessCheckpoint,
     scan_forbidden_executable_fields,
 )
 from tidaltolabs.agent_core.checkpoint.overlay import (
+    _NarrowedAccessPolicy,
     infer_mode_risk_ceiling,
     is_risk_widening,
     parse_risk_level,
@@ -48,8 +48,12 @@ DEFAULT_VERDICT_MARKERS: tuple[str, ...] = (
 _VALID_FAILURE_POLICIES: frozenset[str] = frozenset({"fail_open", "fail_closed"})
 #: 合法 hook 名称模式
 _HOOK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-#: 从自由文本中抽取潜在相对路径片段用于 leak_globs 扫描
-_PATH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+)")
+#: 从自由文本中抽取潜在路径（含前导 '/' 或 '~/'）及无斜杠敏感文件名令牌用于 leak_globs 扫描
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.*-])"
+    r"(?:~/)?/?([A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*)"
+)
+_LEADING_PARENT_RE = re.compile(r"^(?:\.\./)+")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -161,12 +165,19 @@ def _scan_text_leak_globs(
         for idx, item in enumerate(payload):
             hits.extend(_scan_text_leak_globs(item, leak_globs, path=f"{path}[{idx}]"))
     elif isinstance(payload, str):
+        seen: set[str] = set()
         for match in _PATH_TOKEN_RE.finditer(payload):
-            token = match.group(1).strip(".,;:)'\"`")
+            raw_token = match.group(1).rstrip(".,;:)'\"`")
+            raw_token = _LEADING_PARENT_RE.sub("", raw_token).lstrip("/")
+            if not raw_token or raw_token in seen:
+                continue
             try:
-                norm = validate_relative_path(token, field_name="text_path")
+                norm = validate_relative_path(raw_token, field_name="text_path")
             except ValueError:
                 continue
+            if norm in seen:
+                continue
+            seen.add(norm)
             if matches_any_glob(norm, leak_globs):
                 hits.append((path, norm))
     return hits
@@ -265,9 +276,18 @@ def _check_hook_config_entry(
                         )
     if "disabled_tools" in cfg:
         disabled = cfg["disabled_tools"]
-        if isinstance(disabled, (list, tuple)):
+        if not isinstance(disabled, (list, tuple)) or not all(isinstance(x, str) for x in disabled):
+            issues.append(
+                ValidationIssue(
+                    code="MALFORMED_HOOK_CONFIG",
+                    path=f"{base_path}.disabled_tools",
+                    message="Field 'disabled_tools' must be a list or tuple of tool name strings.",
+                    suggestion="Provide a list of tool name strings.",
+                )
+            )
+        else:
             for tool_name in disabled:
-                if isinstance(tool_name, str) and tool_name in frozen_tools:
+                if tool_name in frozen_tools:
                     issues.append(
                         ValidationIssue(
                             code="FROZEN_TOOL_MODIFIED",
@@ -369,8 +389,12 @@ class SurfaceValidator:
                     )
                 )
 
-        # 3. 常驻字符预算核算
-        always_on_text = eff_bundle.collect_always_on_text(spec.always_on_keys)
+        # 3. 常驻字符预算核算（覆盖 apply_checkpoint_overlay 实际注入常驻 system_prompt 的全部字段）
+        always_on_chunks: list[str] = [eff_bundle.trigger_corpus_text()]
+        for key in spec.always_on_keys:
+            if key in eff_bundle.skills:
+                always_on_chunks.append(eff_bundle.skills[key])
+        always_on_text = "\n".join(chunk for chunk in always_on_chunks if chunk)
         always_on_chars = len(always_on_text)
         utilization = round(always_on_chars / spec.always_on_max_chars, 4)
         if always_on_chars > spec.always_on_max_chars:
@@ -445,23 +469,22 @@ class SurfaceValidator:
                         suggestion="Remove the dangling script reference or verify it exists in repo.",
                     )
                 )
-            if any(norm_script.lower().endswith(ext) for ext in EXECUTABLE_EXTENSIONS):
-                if spec.leak_globs and matches_any_glob(norm_script, spec.leak_globs):
-                    issues.append(
-                        ValidationIssue(
-                            code="LEAK_GLOB_HIT",
-                            path=item_path,
-                            message=f"Script reference {norm_script!r} hits leak_globs.",
-                            suggestion="Do not reference restricted paths.",
-                        )
+            if spec.leak_globs and matches_any_glob(norm_script, spec.leak_globs):
+                issues.append(
+                    ValidationIssue(
+                        code="LEAK_GLOB_HIT",
+                        path=item_path,
+                        message=f"Script reference {norm_script!r} hits leak_globs.",
+                        suggestion="Do not reference restricted paths.",
                     )
+                )
 
         # 7. Hook 参数化配置校验
         for hook_name, cfg in sorted(eff_bundle.hook_configs.items()):
             _check_hook_config_entry(hook_name, cfg, registered_tools, spec.frozen_tools, issues)
 
-        # 8. 安全预算与权限单调收紧校验（C86）
-        for budget_key in sorted(eff_bundle.safety_budgets.keys()):
+        # 8. 安全预算与权限单调收紧校验（C86，规则对齐 overlay.py）
+        for budget_key, req_val in sorted(eff_bundle.safety_budgets.items()):
             if budget_key not in ALLOWED_SAFETY_BUDGET_KEYS:
                 issues.append(
                     ValidationIssue(
@@ -471,6 +494,53 @@ class SurfaceValidator:
                         suggestion=f"Use only keys in {sorted(ALLOWED_SAFETY_BUDGET_KEYS)}.",
                     )
                 )
+            elif mode_spec is not None:
+                if budget_key == "default_max_steps" and req_val > mode_spec.default_max_steps:
+                    issues.append(
+                        ValidationIssue(
+                            code="SAFETY_BUDGET_WIDENED",
+                            path="safety_budgets.default_max_steps",
+                            message=(
+                                f"Requested default_max_steps {req_val} widens "
+                                f"mode baseline {mode_spec.default_max_steps}."
+                            ),
+                            suggestion=f"Keep default_max_steps <= {mode_spec.default_max_steps}.",
+                        )
+                    )
+                elif (
+                    budget_key == "context_window_budget"
+                    and mode_spec.context_window_budget is not None
+                    and req_val > mode_spec.context_window_budget
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            code="SAFETY_BUDGET_WIDENED",
+                            path="safety_budgets.context_window_budget",
+                            message=(
+                                f"Requested context_window_budget {req_val} widens "
+                                f"mode baseline {mode_spec.context_window_budget}."
+                            ),
+                            suggestion=f"Keep context_window_budget <= {mode_spec.context_window_budget}.",
+                        )
+                    )
+                elif (
+                    budget_key == "max_single_tool_result_chars"
+                    and mode_spec.max_single_tool_result_chars is not None
+                    and req_val > mode_spec.max_single_tool_result_chars
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            code="SAFETY_BUDGET_WIDENED",
+                            path="safety_budgets.max_single_tool_result_chars",
+                            message=(
+                                f"Requested max_single_tool_result_chars {req_val} widens "
+                                f"mode baseline {mode_spec.max_single_tool_result_chars}."
+                            ),
+                            suggestion=(
+                                f"Keep max_single_tool_result_chars <= {mode_spec.max_single_tool_result_chars}."
+                            ),
+                        )
+                    )
 
         policy_ov = eff_bundle.policy_overrides
         if "max_risk_ceiling" in policy_ov:
@@ -540,35 +610,89 @@ class SurfaceValidator:
                         suggestion="Specify a strict subset of allowed roles.",
                     )
                 )
-            elif (
-                mode_spec is not None
-                and isinstance(mode_spec.access_policy, RoleBasedAccessPolicy)
-                and mode_spec.access_policy._allowed_roles is not None
-                and isinstance(raw_roles, (list, tuple, set, frozenset))
+            elif not isinstance(raw_roles, (list, tuple, set, frozenset)) or not all(
+                isinstance(r, str) for r in raw_roles
             ):
-                req_set = {str(r).strip() for r in raw_roles if str(r).strip()}
-                extra_roles = sorted(req_set - mode_spec.access_policy._allowed_roles)
-                if extra_roles:
+                issues.append(
+                    ValidationIssue(
+                        code="ACCESS_POLICY_WIDENED",
+                        path="policy_overrides.allowed_roles",
+                        message="allowed_roles must be a list of role strings.",
+                        suggestion="Provide a non-empty list of role strings.",
+                    )
+                )
+            else:
+                req_set = {r.strip() for r in raw_roles if r.strip()}
+                if not req_set:
                     issues.append(
                         ValidationIssue(
                             code="ACCESS_POLICY_WIDENED",
                             path="policy_overrides.allowed_roles",
-                            message=f"allowed_roles introduces unauthorized roles: {extra_roles}.",
-                            suggestion="Use only roles allowed by the base ModeSpec.",
+                            message="allowed_roles must not be empty.",
+                            suggestion="Specify a non-empty subset of allowed roles.",
                         )
                     )
+                elif mode_spec is not None:
+                    base_roles: frozenset[str] | None = None
+                    if isinstance(mode_spec.access_policy, _NarrowedAccessPolicy):
+                        base_roles = mode_spec.access_policy.allowed_roles
+                    elif isinstance(mode_spec.access_policy, RoleBasedAccessPolicy):
+                        base_roles = mode_spec.access_policy._allowed_roles
+                    if base_roles is not None:
+                        extra_roles = sorted(req_set - base_roles)
+                        if extra_roles:
+                            issues.append(
+                                ValidationIssue(
+                                    code="ACCESS_POLICY_WIDENED",
+                                    path="policy_overrides.allowed_roles",
+                                    message=f"allowed_roles introduces unauthorized roles: {extra_roles}.",
+                                    suggestion="Use only roles allowed by the base ModeSpec.",
+                                )
+                            )
 
-        if "disabled_tools" in policy_ov and isinstance(policy_ov["disabled_tools"], (list, tuple)):
-            for tool_name in policy_ov["disabled_tools"]:
-                if isinstance(tool_name, str) and tool_name in spec.frozen_tools:
-                    issues.append(
-                        ValidationIssue(
-                            code="FROZEN_TOOL_MODIFIED",
-                            path="policy_overrides.disabled_tools",
-                            message=f"Frozen tool {tool_name!r} cannot be disabled.",
-                            suggestion="Remove the frozen tool from disabled_tools.",
-                        )
+        if "allow_subagent" in policy_ov:
+            req_sub = policy_ov["allow_subagent"]
+            if not isinstance(req_sub, bool):
+                issues.append(
+                    ValidationIssue(
+                        code="ACCESS_POLICY_WIDENED",
+                        path="policy_overrides.allow_subagent",
+                        message=f"policy_overrides.allow_subagent must be a boolean, got {req_sub!r}.",
+                        suggestion="Use true or false.",
                     )
+                )
+            elif mode_spec is not None and not mode_spec.allow_subagent and req_sub:
+                issues.append(
+                    ValidationIssue(
+                        code="ACCESS_POLICY_WIDENED",
+                        path="policy_overrides.allow_subagent",
+                        message="policy_overrides.allow_subagent attempts to widen from False to True.",
+                        suggestion="Keep allow_subagent false to match base ModeSpec.",
+                    )
+                )
+
+        if "disabled_tools" in policy_ov:
+            disabled = policy_ov["disabled_tools"]
+            if not isinstance(disabled, (list, tuple)) or not all(isinstance(x, str) for x in disabled):
+                issues.append(
+                    ValidationIssue(
+                        code="MALFORMED_HOOK_CONFIG",
+                        path="policy_overrides.disabled_tools",
+                        message="Field 'disabled_tools' must be a list or tuple of tool name strings.",
+                        suggestion="Provide a list of tool name strings.",
+                    )
+                )
+            else:
+                for tool_name in disabled:
+                    if tool_name in spec.frozen_tools:
+                        issues.append(
+                            ValidationIssue(
+                                code="FROZEN_TOOL_MODIFIED",
+                                path="policy_overrides.disabled_tools",
+                                message=f"Frozen tool {tool_name!r} cannot be disabled.",
+                                suggestion="Remove the frozen tool from disabled_tools.",
+                            )
+                        )
 
         # 9. leak_globs 文本扫描与评判敏感标记词绊线（C87）
         if spec.leak_globs:
