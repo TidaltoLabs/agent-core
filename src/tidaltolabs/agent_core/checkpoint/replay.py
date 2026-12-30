@@ -274,8 +274,9 @@ class ToolReplayFixture:
         self._entries: tuple[ToolReplayEntry, ...] = tuple(entries)
         if raw_args is not None and len(raw_args) != len(self._entries):
             raise ValueError("raw_args length must match entries length")
+        # 递归冻结 raw_args，避免外部修改嵌套容器或 clone() 共享引用时污染回放匹配
         self._raw_args: tuple[Mapping[str, Any] | None, ...] = (
-            tuple(dict(a) if isinstance(a, Mapping) else None for a in raw_args)
+            tuple(freeze_json_value(a) if isinstance(a, Mapping) else None for a in raw_args)
             if raw_args is not None
             else (None,) * len(self._entries)
         )

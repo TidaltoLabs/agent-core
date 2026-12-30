@@ -280,3 +280,59 @@ async def test_replay_fixture_clone_dual_dimension_inv_dom_e2e_hits() -> None:
 
     assert stats["INV"] == {"hits": 1, "misses": 0, "missed_tools": []}
     assert stats["DOM"] == {"hits": 1, "misses": 0, "missed_tools": []}
+
+
+def test_replay_fixture_raw_args_deep_frozen_against_external_mutation() -> None:
+    """回归 P2-6：外部修改 nested raw_args 不得影响已构造的 orig 与 clone() 的 lookup 匹配。"""
+    original_args = {"meta": {"id": 1}, "tags": ["a"], "nonce": "n1"}
+    digest = ToolReplayFixture.canonical_args_digest("fetch", original_args)
+    data: dict[str, Any] = {
+        "entries": [
+            {
+                "tool_name": "fetch",
+                "args_digest": digest,
+                "result_text": "obs-1",
+                "ok": True,
+                "raw_args": original_args,
+            }
+        ]
+    }
+    orig = ToolReplayFixture.from_dict(data)
+    cloned = orig.clone()
+
+    # PoC：在构造与 clone() 后原地篡改调用方传入的嵌套 dict / list
+    data["entries"][0]["raw_args"]["meta"]["id"] = 999
+    data["entries"][0]["raw_args"]["tags"].append("mutated")
+
+    # 追加 ignore_keys 时走 _raw_args 重算分支，orig 与 cloned 必须仍按原值匹配
+    mutated_query = {"meta": {"id": 999}, "tags": ["a", "mutated"], "nonce": "x"}
+    assert orig.lookup("fetch", mutated_query, ignore_keys=("nonce",)) is None
+    assert cloned.lookup("fetch", mutated_query, ignore_keys=("nonce",)) is None
+
+    orig_hit = orig.lookup("fetch", {"meta": {"id": 1}, "tags": ["a"], "nonce": "other"}, ignore_keys=("nonce",))
+    cloned_hit = cloned.lookup("fetch", {"meta": {"id": 1}, "tags": ["a"], "nonce": "other"}, ignore_keys=("nonce",))
+    assert orig_hit is not None and orig_hit.result_text == "obs-1"
+    assert cloned_hit is not None and cloned_hit.result_text == "obs-1"
+
+    # to_dict() 导出隔离，原地修改返回值不影响夹具状态
+    exported = orig.to_dict()
+    assert exported["entries"][0]["raw_args"] == {"meta": {"id": 1}, "tags": ["a"], "nonce": "n1"}
+    exported["entries"][0]["raw_args"]["meta"]["id"] = 777
+    assert orig.to_dict()["entries"][0]["raw_args"]["meta"]["id"] == 1
+
+    # 内部 _raw_args 与其嵌套容器均为只读冻结态，禁止原地写入
+    stored_raw = orig._raw_args[0]
+    assert stored_raw is not None
+    with pytest.raises(TypeError):
+        stored_raw["meta"]["id"] = 123
+    with pytest.raises(TypeError):
+        stored_raw["tags"].append("x")
+
+    # 直接通过 __init__(..., raw_args=...) 构造同样深度冻结
+    direct_raw: dict[str, Any] = {"meta": {"id": 2}, "tags": ["init"]}
+    direct = ToolReplayFixture(orig.entries, raw_args=[direct_raw])
+    direct_clone = direct.clone()
+    direct_raw["meta"]["id"] = 888
+    direct_raw["tags"].append("tampered")
+    assert direct.to_dict()["entries"][0]["raw_args"] == {"meta": {"id": 2}, "tags": ["init"]}
+    assert direct_clone.to_dict()["entries"][0]["raw_args"] == {"meta": {"id": 2}, "tags": ["init"]}
