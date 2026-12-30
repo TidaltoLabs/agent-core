@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.4.0] - 2026-12-30
+
+### 新增与加固
+- `agent_core.checkpoint` 新增 `ReadonlyStubInvocationError` 与 `build_readonly_stub_registry`，校验工具名非空、无重复且符合安全标识符规范，统一注册 `ToolRiskLevel.READ` 零 I/O 阻断桩（严守顶层 `__all__ == 80` 保持兼容）。
+- `ToolReplayFixture` 新增 `clone()` 方法，共享不可变条目与索引并分配独立 `_consumed` 集合，隔离双维 `INV`/`DOM` FIFO 消费。
+- `ToolReplayFixture.__init__` 改用 `freeze_json_value` 对 `_raw_args` 进行递归深度冻结，替代顶层浅拷贝，防止外部篡改嵌套容器污染 `lookup` 匹配与 `clone()` 共享引用。
+- 同步锁步升级内部依赖边界 `tidaltolabs-agent-protocol>=1.4.0,<2.0`、`tidaltolabs-agent-llm>=1.4.0,<2.0`。
+
 ## [1.3.2] - 2026-12-30
 
 ### 新增与加固
