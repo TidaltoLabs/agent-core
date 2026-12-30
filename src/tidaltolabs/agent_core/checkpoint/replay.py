@@ -299,6 +299,16 @@ class ToolReplayFixture:
         """重置消费游标，允许在隔离回归回合中重新按序回放。"""
         self._consumed.clear()
 
+    def clone(self) -> ToolReplayFixture:
+        """克隆独立消费游标的新夹具实例，共享不可变条目与索引以防止双维探针 FIFO 串扰。"""
+        cloned: ToolReplayFixture = object.__new__(type(self))
+        cloned._ignore_keys = self._ignore_keys
+        cloned._entries = self._entries
+        cloned._raw_args = self._raw_args
+        cloned._by_key = self._by_key
+        cloned._consumed = set()
+        return cloned
+
     @staticmethod
     def canonical_args_digest(
         tool_name: str,

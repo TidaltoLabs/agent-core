@@ -19,6 +19,10 @@ from tidaltolabs.agent_core.checkpoint.overlay import (
     is_risk_widening,
     parse_risk_level,
 )
+from tidaltolabs.agent_core.checkpoint.readonly_stub import (
+    ReadonlyStubInvocationError,
+    build_readonly_stub_registry,
+)
 from tidaltolabs.agent_core.checkpoint.replay import (
     ToolRecordReplayInterceptor,
     ToolReplayEntry,
@@ -60,6 +64,7 @@ __all__ = [
     "CheckpointStatus",
     "HarnessBundle",
     "HarnessCheckpoint",
+    "ReadonlyStubInvocationError",
     "ReplayFixtureBuildResult",
     "ShadowCallRecord",
     "ShadowWriteInterceptor",
@@ -72,6 +77,7 @@ __all__ = [
     "TraceToReplayFixtureBuilder",
     "ValidationIssue",
     "apply_checkpoint_overlay",
+    "build_readonly_stub_registry",
     "canonical_json_dumps",
     "glob_matches",
     "infer_mode_risk_ceiling",
